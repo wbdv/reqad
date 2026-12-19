@@ -59,3 +59,8 @@ _test_/
 *~
 *.swp
 .DS_Store
+
+# rpm leftovers (a db/reqad.db.rpmnew slipped into 1.0.53)
+*.rpmnew
+*.rpmsave
+*.rpmorig

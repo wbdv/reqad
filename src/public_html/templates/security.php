@@ -41,7 +41,7 @@
 <div id="security">
 
 <?php if (!auth_ready()): ?>
-	<div class="alert alert-warning">The login tables are missing. Run the Reqad update (database 1037) first.</div>
+	<div class="alert alert-warning"><?= htmlspecialchars(auth_not_ready_message()) ?></div>
 <?php else: ?>
 
 <?php if ($sec_codes): ?>
@@ -279,17 +279,17 @@
 <?php $nd_switch('nd-code', $nd_code, 'Email code', 'code-on', 'code-off', array($nd_b, $nd_bc)); ?>
 				<span class="set-hint mb-3"><?=$nd_hint?></span>
 <?php $nd_switch('nd-alert', $nd_alert, 'Login alerts', 'alert-on', 'alert-off'); ?>
-				<span class="set-hint mb-3">An email after each login from a new device, with its IP address and browser.</span>
+				<span class="set-hint mb-3">An email after each login from a new device, with its IP address and browser.<?php if (count(auth_admins()) > 1): ?> Both switches are for every admin; codes and alerts go to each admin's own address.<?php endif; ?></span>
 
 				<div class="mb-3" style="max-width:32rem">
-					<label class="form-label mb-1" for="nd-email">Send to</label>
+					<label class="form-label mb-1" for="nd-email">Send to<?php if (count(auth_admins()) > 1): ?> <span class="text-muted fw-normal">(your address, <?=h($sec_p ? $sec_p['username'] : '')?>)</span><?php endif; ?></label>
 					<form method="post" action="/" class="d-flex gap-2" autocomplete="off" data-sudo>
 						<input type="hidden" name="action" value="security-email">
 						<input type="hidden" name="op" value="address">
 						<input type="email" name="email" id="nd-email" class="form-control" value="<?=h($nd_email)?>" placeholder="you@example.com" autocomplete="off" required maxlength="254">
 						<button type="submit" class="btn">Save</button>
 					</form>
-<?php if ($nd_email !== '' && $nd_email === auth_setting('auth-email-verified', '')): ?>
+<?php if ($sec_p && auth_email_is_confirmed($sec_p)): ?>
 					<span class="set-hint"><span class="text-green">Confirmed</span> - a code sent there was entered.</span>
 <?php elseif ($nd_email !== '' && $nd_smtp): ?>
 					<span class="set-hint d-flex align-items-center gap-2"><span>Not confirmed yet. Make sure the codes arrive:</span>
@@ -520,6 +520,62 @@
 		</div>
 
 	</div>
+	</div>
+
+<?php
+	/* Panel admins: read-only list. Each has its own password, 2FA and email
+	   address; adding one or changing another's is done on the server
+	   (reqad auth passwd / email). Other admins' addresses are masked. */
+	$sec_admins = auth_admins();
+	$sec_last   = array();
+	foreach (auth_rows("SELECT principal_id, MAX(ts) AS ts FROM auth_log WHERE event = 'login_ok'
+	                     AND principal_id IN (SELECT id FROM auth_principals WHERE type = 'admin') GROUP BY principal_id") as $r)
+		$sec_last[(int)$r['principal_id']] = (int)$r['ts'];
+	$sec_keys   = array();
+	foreach (auth_rows('SELECT principal_id, COUNT(*) AS n FROM auth_passkeys GROUP BY principal_id') as $r)
+		$sec_keys[(int)$r['principal_id']] = (int)$r['n'];
+	$sec_live   = array();
+	if ($sec_web)
+		foreach (auth_sessions_list() as $s)
+			$sec_live[(int)$s['principal_id']] = (isset($sec_live[(int)$s['principal_id']]) ? $sec_live[(int)$s['principal_id']] : 0) + 1;
+?>
+	<div class="card mb-3" id="admins">
+		<div class="card-header">
+			<h3 class="card-title">Panel admins</h3>
+			<span class="text-muted ms-2">each with its own password, two-factor authentication and email address</span>
+		</div>
+		<div class="table-responsive">
+			<table class="table card-table table-vcenter">
+				<thead><tr><th>User</th><th>Email</th><th>Two-factor</th><th>Passkeys</th><th>Password changed</th><th>Last login</th><?php if ($sec_web): ?><th>Sessions</th><?php endif; ?><th>Status</th></tr></thead>
+				<tbody>
+<?php foreach ($sec_admins as $a): $a_id = (int)$a['id']; $a_me = $sec_p && (int)$sec_p['id'] === $a_id; ?>
+				<tr>
+					<td><strong><?=h($a['username'])?></strong><?php if ($a_me): ?> <span class="badge bg-blue-lt ms-1">You</span><?php endif; ?></td>
+					<td>
+<?php if ($a['email'] === ''): ?>
+						<span class="text-muted">none</span>
+<?php else: ?>
+						<?=h($a_me ? $a['email'] : auth_mask_email($a['email']))?>
+						<?php if (auth_email_is_confirmed($a)): ?><span class="badge bg-green-lt ms-1">Confirmed</span><?php else: ?><span class="badge bg-yellow-lt ms-1" title="No code sent to this address has been entered yet">Not confirmed</span><?php endif; ?>
+<?php endif; ?>
+					</td>
+					<td><?=(int)$a['totp_enabled'] === 1 ? '<span class="badge bg-green-lt">On</span>' : '<span class="text-muted">off</span>'?></td>
+					<td><?=!empty($sec_keys[$a_id]) ? (int)$sec_keys[$a_id] : '<span class="text-muted">none</span>'?></td>
+					<td><?=$a['pw_changed_at'] ? h($sec_ago($a['pw_changed_at'])) : '<span class="text-muted">-</span>'?></td>
+					<td><?=!empty($sec_last[$a_id]) ? h($sec_time($sec_last[$a_id])) : '<span class="text-muted">never</span>'?></td>
+<?php if ($sec_web): ?>
+					<td><?=!empty($sec_live[$a_id]) ? (int)$sec_live[$a_id] : '<span class="text-muted">0</span>'?></td>
+<?php endif; ?>
+					<td><?=$a['status'] === 'active' ? '<span class="badge bg-green-lt">Active</span>' : '<span class="badge bg-red-lt">'.h(ucfirst($a['status'])).'</span>'?></td>
+				</tr>
+<?php endforeach; ?>
+				</tbody>
+			</table>
+		</div>
+		<div class="card-footer text-muted small">
+			Each admin changes its own password, two-factor and email address on this page. To add an admin, or set another admin's
+			password or email address, run on the server as root: <code>reqad auth passwd &lt;user&gt;</code>, <code>reqad auth email &lt;user&gt; &lt;address&gt;</code>.
+		</div>
 	</div>
 
 <?php if ($sec_web && $sec_p): $sec_sessions = auth_sessions_list($sec_p['id']); ?>

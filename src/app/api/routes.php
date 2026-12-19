@@ -45,7 +45,7 @@ function api_routes() {
 		'enabled?' => 'boolean: false = keep the filter but do not run it',
 		'stop?' => 'boolean: true = no later filter runs for a message this one matches');
 	$routes = array(
-		array('method' => 'GET', 'path' => '/v1', 'perm' => 'read', 'handler' => 'api_v1_index',
+		array('method' => 'GET', 'path' => '/v1', 'perm' => 'read', 'reseller' => true, 'handler' => 'api_v1_index',
 		      'summary' => 'This server, your token, and the list of endpoints'),
 
 		array('method' => 'GET', 'path' => '/v1/server', 'perm' => 'read', 'admin' => true, 'handler' => 'api_v1_server',
@@ -61,17 +61,16 @@ function api_routes() {
 		      'mcp' => array('name' => 'service_restart', 'args' => array('name' => 'string: Service name, as services_list shows it'),
 		                     'description' => 'Restart one service from services_list. Returns its state afterwards, with its last journal lines when it did not start.')),
 
-		array('method' => 'GET', 'path' => '/v1/accounts', 'perm' => 'read', 'handler' => 'api_v1_accounts',
-		      'summary' => 'Hosting accounts',
-		      'mcp' => array('name' => 'accounts_list', 'description' => 'The hosting accounts: user, main domain, disk quota and use, status.')),
+		array('method' => 'GET', 'path' => '/v1/accounts', 'perm' => 'read', 'reseller' => true, 'handler' => 'api_v1_accounts',
+		      'summary' => 'Hosting accounts (?domain= the one that has this domain: main, addon, alias or mail)',
+		      'mcp' => array('name' => 'accounts_list', 'args' => array('domain?' => 'string: Only the account that has this domain (main, addon, alias or mail domain)'), 'description' => 'The hosting accounts: user, main domain, IPv4 address (ip: its own, else its domain\'s outgoing-mail address, else the server\'s), contact email address (contact, \'\' = none), hosting package (package, with Hosting Pro; null = none), disk use and limit (MB, 0 = none; set by its Hosting Pro package), status.')),
 		array('method' => 'POST', 'path' => '/v1/accounts', 'perm' => 'write', 'admin' => true, 'handler' => 'api_v1_account_create',
 		      'summary' => 'Create an account',
-		      'body' => "user, domain, $pw, quota (MB), php, shell (full|jailed|none), dns, letsencrypt, email, www (true|false), package (with Hosting Pro)",
+		      'body' => "user, domain, $pw, php, shell (full|jailed|none), dns, letsencrypt, email, www (true|false), package (with Hosting Pro)",
 		      'mcp' => array('name' => 'account_create', 'args' => array(
 		          'user' => 'string: Account (system user) name: lowercase letters and digits, starting with a letter',
 		          'domain' => 'string: The main domain, e.g. example.com',
 		          'password?' => $mpw,
-		          'quota?' => 'integer: Disk quota in MB',
 		          'php?' => 'string: PHP version such as "8.3", or "off" for none',
 		          'shell?' => 'enum(full,jailed,none): Shell access (default: the server\'s setting)',
 		          'dns?' => 'boolean: Create the DNS zone at the DNS provider',
@@ -79,21 +78,20 @@ function api_routes() {
 		          'email?' => 'boolean: Enable mail for the domain',
 		          'www?' => 'boolean: Add the www. alias',
 		          'package?' => 'string: Hosting package (when the server has packages; default: the server\'s default package)'))),
-		array('method' => 'GET', 'path' => '/v1/accounts/{user}', 'perm' => 'read', 'handler' => 'api_v1_account_show',
+		array('method' => 'GET', 'path' => '/v1/accounts/{user}', 'perm' => 'read', 'reseller' => true, 'handler' => 'api_v1_account_show',
 		      'summary' => 'One account: PHP, shell, mailboxes, databases, limits',
 		      'mcp' => array('name' => 'account_show', 'args' => array('user' => 'string: Account name'),
 		                     'description' => 'One hosting account in detail: domains, PHP version, shell, mailboxes, databases, limits.')),
 		array('method' => 'PATCH', 'path' => '/v1/accounts/{user}', 'perm' => 'write', 'handler' => 'api_v1_account_edit',
 		      'summary' => 'Change an account',
-		      'body' => 'password, php ("8.3", "off"); whole-server tokens also: email (true|false), shell (full|jailed|none), contact (email address, "" removes it), quota (MB, 0 = none; when quotas are on)',
+		      'body' => 'password, php ("8.3", "off"); whole-server tokens also: email (true|false), shell (full|jailed|none), contact (email address, "" removes it)',
 		      'mcp' => array('name' => 'account_edit', 'args' => array(
 		          'user' => 'string: Account name',
 		          'password?' => 'string: New password for the account',
 		          'php?' => 'string: PHP version such as "8.3", or "off" to turn PHP off',
 		          'email?' => 'boolean: Enable or disable mail for the domain',
 		          'shell?' => 'enum(full,jailed,none): Shell access',
-		          'contact?' => 'string: Contact email address of the account (empty removes it)',
-		          'quota?' => 'integer: Disk quota in MB, 0 = none'))),
+		          'contact?' => 'string: Contact email address of the account (empty removes it)'))),
 		array('method' => 'DELETE', 'path' => '/v1/accounts/{user}', 'perm' => 'delete', 'admin' => true, 'handler' => 'api_v1_account_delete',
 		      'summary' => 'Delete an account with its files, mail and databases',
 		      'mcp' => array('name' => 'account_delete', 'args' => array('user' => 'string: Account name'),
@@ -115,10 +113,19 @@ function api_routes() {
 		          'grant?' => 'string: An existing database user (full name, e.g. bob_wp) that gets all privileges on the new database'))),
 		array('method' => 'GET', 'path' => '/v1/databases/{name}/export', 'perm' => 'read', 'handler' => 'api_v1_database_export',
 		      'summary' => 'Download a database as SQL: the file itself, not JSON (curl -OJ). mysqldump, gzip-compressed (.sql.gz); ?gzip=false = plain .sql. A complete dump ends with "-- Dump completed"'),
+		array('method' => 'GET', 'path' => '/v1/databases/{name}/import', 'perm' => 'read', 'handler' => 'api_v1_database_import',
+		      'summary' => 'The latest import into a database (state queued|running|ok|failed|stopped, step, done / total bytes, message, errors), or null'),
+		array('method' => 'POST', 'path' => '/v1/databases/{name}/import', 'perm' => 'write', 'handler' => 'api_v1_database_import_start',
+		      'summary' => 'Load an SQL dump from the owning account\'s home folder into the database, as a background job (plain, .gz, .bz2, .xz, .zst or a .zip with one dump)',
+		      'body' => 'path (relative to the home folder), empty (true = delete its tables, views and routines first), force (true = continue after SQL errors), remove (true = delete the file when the import has ended)'),
+		array('method' => 'DELETE', 'path' => '/v1/databases/{name}/import', 'perm' => 'write', 'handler' => 'api_v1_database_import_stop',
+		      'summary' => 'Stop the running import into a database (asked again after 20 s: at once)'),
 		array('method' => 'DELETE', 'path' => '/v1/databases/{name}', 'perm' => 'delete', 'handler' => 'api_v1_database_delete',
 		      'summary' => 'Drop a database (and its users that have no other database)',
 		      'mcp' => array('name' => 'database_delete', 'args' => array('name' => 'string: Full database name, e.g. bob_wp'),
 		                     'description' => 'Drop a database and its users that have no other database. Cannot be undone.')),
+		array('method' => 'GET', 'path' => '/v1/database-imports', 'perm' => 'read', 'handler' => 'api_v1_database_imports',
+		      'summary' => 'An account\'s database imports running now or ended in the last day: database => import (?account=<user>)'),
 		array('method' => 'GET', 'path' => '/v1/database-sites', 'perm' => 'read', 'handler' => 'api_v1_database_sites',
 		      'summary' => 'Which of an account\'s databases its WordPress sites use: database => sites (?account=<user>)',
 		      'mcp' => array('name' => 'database_sites', 'args' => array('account?' => 'string: The account (required with a whole-server token)'),
@@ -205,22 +212,74 @@ function api_routes() {
 		      'mcp' => array('name' => 'autoresponders_list', 'args' => array('domain?' => 'string: Only this domain\'s autoresponders'),
 		                     'description' => 'Automatic replies (away, out of office) of the mailboxes, with their dates and whether they are on now.')),
 		array('method' => 'POST', 'path' => '/v1/autoresponders', 'perm' => 'write', 'handler' => 'api_v1_autoresponder_create',
-		      'summary' => 'Create an autoresponder', 'body' => 'email, subject, message (%subject% = the subject answered), date_from, date_to (YYYY-MM-DD, optional)',
+		      'summary' => 'Create an autoresponder', 'body' => 'email, subject, message (%subject% = the subject answered) or html (formatted: b, i, u, font color/face/size, links, lists; message is then made from it), date_from, date_to (YYYY-MM-DD, optional)',
 		      'mcp' => array('name' => 'autoresponder_create', 'args' => array(
 		          'email' => 'string: A mailbox',
 		          'subject' => 'string: Subject of the reply; %subject% is replaced by the subject of the message answered',
 		          'message' => 'string: Text of the reply',
+		          'html?' => 'string: The reply with formatting, as HTML (b, i, u, font color/face/size, links, lists); its text replaces message',
 		          'date_from?' => 'string: First day, YYYY-MM-DD (left out = from today)',
 		          'date_to?' => 'string: Last day, YYYY-MM-DD (left out = until it is deleted)'))),
 		array('method' => 'PATCH', 'path' => '/v1/autoresponders/{email}', 'perm' => 'write', 'handler' => 'api_v1_autoresponder_edit',
-		      'summary' => 'Change an autoresponder', 'body' => 'subject, message, date_from, date_to ("" = no limit)',
+		      'summary' => 'Change an autoresponder', 'body' => 'subject, message (plain: drops the formatting) or html, date_from, date_to ("" = no limit)',
 		      'mcp' => array('name' => 'autoresponder_edit', 'args' => array(
 		          'email' => 'string: The mailbox',
-		          'subject?' => 'string: New subject', 'message?' => 'string: New text',
+		          'subject?' => 'string: New subject', 'message?' => 'string: New text (plain: the formatting goes)',
+		          'html?' => 'string: New text with formatting, as HTML (b, i, u, font color/face/size, links, lists)',
 		          'date_from?' => 'string: First day, YYYY-MM-DD, or "" for none', 'date_to?' => 'string: Last day, YYYY-MM-DD, or "" for none'))),
 		array('method' => 'DELETE', 'path' => '/v1/autoresponders/{email}', 'perm' => 'delete', 'handler' => 'api_v1_autoresponder_delete',
 		      'summary' => 'Delete an autoresponder',
 		      'mcp' => array('name' => 'autoresponder_delete', 'args' => array('email' => 'string: The mailbox'))),
+
+		/* mailing lists (app/functions/mailing_lists.php; off unless mailinglists=1). {list} = its
+		   address or id (name_domain). MCP: reads only, and never the members (personal data) or a
+		   held message's text (mail from outside) */
+		array('method' => 'GET', 'path' => '/v1/mailing-list-settings', 'perm' => 'read', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_settings',
+		      'summary' => 'What a mailing list\'s settings are: name => type (bool, int, float, enum, line, text, address, addresses, regexes, url), what it does, and its choices (enum) or range (numbers)'),
+		array('method' => 'GET', 'path' => '/v1/mailing-lists', 'perm' => 'read', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_list',
+		      'summary' => 'Mailing lists (?domain=, ?account= with a server token): address, name, owners, members, members_off (mail stopped), held, last_post',
+		      'mcp' => array('name' => 'mailing_lists', 'args' => array('domain?' => 'string: Only this domain\'s lists', 'account?' => 'string: The hosting account (server tokens only)'),
+		                     'description' => 'The mailing lists: address, name, owners, how many members (and how many with mail stopped), how many messages wait for an owner, the last post.')),
+		array('method' => 'POST', 'path' => '/v1/mailing-lists', 'perm' => 'write', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_create',
+		      'summary' => 'Create a mailing list',
+		      'body' => 'address (name@domain; the domain must get its mail here), owners (addresses), real_name, description, subscribe_policy (open | confirm | approve | confirm-approve), any other setting (GET /v1/mailing-list-settings), members (lines "Name <address>" or a list), welcome (send them the welcome message)'),
+		array('method' => 'GET', 'path' => '/v1/mailing-lists/{list}', 'perm' => 'read', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_show',
+		      'summary' => 'One mailing list with all its settings and its sender lists',
+		      'mcp' => array('name' => 'mailing_list', 'args' => array('list' => 'string: The list\'s address, e.g. news@example.com'),
+		                     'description' => 'One mailing list: its counts, all its settings (Mailman names) and its sender lists (accept, hold, reject, discard, ban).')),
+		array('method' => 'PATCH', 'path' => '/v1/mailing-lists/{list}', 'perm' => 'write', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_edit',
+		      'summary' => 'Change a mailing list\'s settings', 'body' => 'settings: {name: value} (or the names at the top level); GET /v1/mailing-list-settings lists them'),
+		array('method' => 'DELETE', 'path' => '/v1/mailing-lists/{list}', 'perm' => 'delete', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_delete',
+		      'summary' => 'Delete a mailing list with its members, held messages and archive'),
+		array('method' => 'GET', 'path' => '/v1/mailing-lists/{list}/members', 'perm' => 'read', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_members',
+		      'summary' => 'Members (?q= part of the address or name, ?state=on|off|moderated, ?offset=, ?limit= up to 1000, ?format=text = one "Name <address>" a line): total, members'),
+		array('method' => 'POST', 'path' => '/v1/mailing-lists/{list}/members', 'perm' => 'write', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_members_add',
+		      'summary' => 'Add members', 'body' => 'members (lines "Name <address>" or "address", or a list), welcome (true / false; not given = the list\'s send_welcome_msg)'),
+		array('method' => 'PATCH', 'path' => '/v1/mailing-lists/{list}/members', 'perm' => 'write', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_members_set',
+		      'summary' => 'Change several members at once', 'body' => 'addresses (a list), mail (true = gets the posts, false = stopped), moderated, ack, not_metoo, nodupes, conceal; name only with one address'),
+		array('method' => 'DELETE', 'path' => '/v1/mailing-lists/{list}/members', 'perm' => 'delete', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_members_remove',
+		      'summary' => 'Remove members', 'body' => 'addresses (a list or lines), goodbye (true / false; not given = the list\'s send_goodbye_msg)'),
+		array('method' => 'PATCH', 'path' => '/v1/mailing-lists/{list}/members/{address}', 'perm' => 'write', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_member_set',
+		      'summary' => 'Change one member', 'body' => 'name, mail, moderated, ack (a receipt for each own post), not_metoo (no copy of own posts), nodupes (one copy when also in To/Cc), conceal (hidden from the member list)'),
+		array('method' => 'GET', 'path' => '/v1/mailing-lists/{list}/senders', 'perm' => 'read', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_senders',
+		      'summary' => 'The sender lists: accept, hold, reject, discard (non-members\' posts) and ban (may not subscribe), each a list of addresses and ^patterns'),
+		array('method' => 'POST', 'path' => '/v1/mailing-lists/{list}/senders', 'perm' => 'write', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_senders_add',
+		      'summary' => 'Put senders in a sender list (out of the other three of accept / hold / reject / discard)', 'body' => 'kind, patterns (addresses or regular expressions starting with ^)'),
+		array('method' => 'DELETE', 'path' => '/v1/mailing-lists/{list}/senders', 'perm' => 'delete', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_senders_remove',
+		      'summary' => 'Take senders out of a sender list', 'body' => 'kind, patterns'),
+		array('method' => 'GET', 'path' => '/v1/mailing-lists/{list}/held', 'perm' => 'read', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_held',
+		      'summary' => 'Messages and (un)subscription requests waiting for an owner: id, kind (post, subscribe, unsubscribe), from, subject, reason, spam, received',
+		      'mcp' => array('name' => 'mailing_list_held', 'untrusted' => true, 'args' => array('list' => 'string: The list\'s address'),
+		                     'description' => 'Messages and subscription requests of a mailing list waiting for an owner: sender, subject, why it was held. Subjects come from outside senders.')),
+		array('method' => 'GET', 'path' => '/v1/mailing-lists/{list}/held/{id}', 'perm' => 'read', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_held_show',
+		      'summary' => 'A held message to look at: its headers and the text of its first text part (mail from outside: escape it)'),
+		array('method' => 'POST', 'path' => '/v1/mailing-lists/{list}/held', 'perm' => 'write', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_held_action',
+		      'summary' => 'Approve, reject or discard held items',
+		      'body' => 'ids (a list), action (approve | reject | discard), reason (reject: the text sent back), notify (discard: tell the poster), sender (put each post\'s sender in this sender list first: accept | hold | reject | discard | ban)'),
+		array('method' => 'GET', 'path' => '/v1/mailing-lists/{list}/archive', 'perm' => 'read', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_archive',
+		      'summary' => 'The list\'s archive: messages, months (month, count), first / last, url, private (members only), keeping (new posts archived), link (opens it for the owners: valid 1 hour, that browser may then remove messages for 8; ?link=0 leaves it out)'),
+		array('method' => 'DELETE', 'path' => '/v1/mailing-lists/{list}/archive', 'perm' => 'delete', 'feature' => 'mailinglists', 'handler' => 'api_v1_ml_archive_remove',
+		      'summary' => 'Take messages out of the archive for good', 'body' => 'numbers (a list: 2026-March/000123.html = 123)'),
 
 		array('method' => 'GET', 'path' => '/v1/mailboxes/{email}/filters', 'perm' => 'read', 'handler' => 'api_v1_mailbox_filters',
 		      'summary' => 'A mailbox\'s own filters, numbered in the order they run, and its folders (?folders=0 leaves them out)',
@@ -320,6 +379,33 @@ function api_routes() {
 		      'mcp' => array('name' => 'redirect_delete', 'args' => array('domain' => 'string: The site', 'from' => 'string: The redirected address ("/" = the whole site)',
 		                                                          'match?' => 'string: exact or prefix, when the site has both for that address',
 		                                                          'host?' => 'string: The name the redirect is limited to (as redirects_list shows it; empty = every name)'))),
+		/* password protected directories (app/functions/protect.php). No MCP tools but the list: the others take passwords or open a folder to everybody */
+		array('method' => 'GET', 'path' => '/v1/protected-dirs', 'perm' => 'read', 'handler' => 'api_v1_protected_dirs',
+		      'summary' => 'The password protected folders of an account: folder, the name the prompt shows, users, the sites that serve it (server tokens: ?account=)',
+		      'mcp' => array('name' => 'protected_dirs_list', 'args' => array('account?' => 'string: The hosting account (server tokens only)'),
+		                     'description' => 'The password protected folders of a hosting account: for each, the folder (relative to the home folder), the name the browser\'s password prompt shows, the user names that may open it (never their passwords), the sites and addresses it is served at, and whether the protection is active.')),
+		array('method' => 'POST', 'path' => '/v1/protected-dirs', 'perm' => 'write', 'handler' => 'api_v1_protected_dir_add',
+		      'summary' => 'Protect a folder of a site (or a whole site) with a password', 'body' => 'folder (relative to the home, e.g. public_html/private) or domain + path (a folder of that site, "" = the whole site); name (what the prompt says, default "Protected area"); user + password (the first user, optional); account (server tokens)'),
+		array('method' => 'PATCH', 'path' => '/v1/protected-dirs/{id}', 'perm' => 'write', 'handler' => 'api_v1_protected_dir_edit',
+		      'summary' => 'Change the name a protected folder\'s prompt shows', 'body' => 'name; account (server tokens)'),
+		array('method' => 'DELETE', 'path' => '/v1/protected-dirs/{id}', 'perm' => 'delete', 'handler' => 'api_v1_protected_dir_delete',
+		      'summary' => 'Take the password protection off a folder (its id from GET /v1/protected-dirs)'),
+		array('method' => 'POST', 'path' => '/v1/protected-dirs/{id}/users', 'perm' => 'write', 'handler' => 'api_v1_protected_dir_user',
+		      'summary' => 'Add a user to a protected folder', 'body' => 'user, password (8 to 128 characters); account (server tokens)'),
+		array('method' => 'PATCH', 'path' => '/v1/protected-dirs/{id}/users/{user}', 'perm' => 'write', 'handler' => 'api_v1_protected_dir_user',
+		      'summary' => 'Give a user of a protected folder a new password', 'body' => 'password; account (server tokens)'),
+		array('method' => 'DELETE', 'path' => '/v1/protected-dirs/{id}/users/{user}', 'perm' => 'delete', 'handler' => 'api_v1_protected_dir_user_delete',
+		      'summary' => 'Remove a user of a protected folder'),
+		/* maintenance mode of a site (app/functions/maintenance.php) */
+		array('method' => 'GET', 'path' => '/v1/maintenance', 'perm' => 'read', 'handler' => 'api_v1_maintenance',
+		      'summary' => 'The sites of an account and which are in maintenance mode: page, IP addresses let in (server tokens: ?account=)',
+		      'mcp' => array('name' => 'maintenance_list', 'args' => array('account?' => 'string: The hosting account (server tokens only)'),
+		                     'description' => 'The sites of a hosting account and whether each is in maintenance mode (visitors get a "back soon" page with status 503): the page shown (empty = the standard one), the IP addresses that still see the site, since when.')),
+		array('method' => 'POST', 'path' => '/v1/maintenance/{domain}', 'perm' => 'write', 'handler' => 'api_v1_maintenance_on',
+		      'summary' => 'Put a site into maintenance mode, or change its page and the IP addresses let in',
+		      'body' => 'page ("" = the standard page, or the address of an .html file of the site such as /maintenance.html), allow (IP addresses that see the site: a list or one string)'),
+		array('method' => 'DELETE', 'path' => '/v1/maintenance/{domain}', 'perm' => 'write', 'handler' => 'api_v1_maintenance_off',
+		      'summary' => 'Take a site out of maintenance mode'),
 		/* the records of an account's zones at the DNS provider (app/functions/dns.php); NS and SOA are only read */
 		array('method' => 'GET', 'path' => '/v1/dns', 'perm' => 'read', 'handler' => 'api_v1_dns',
 		      'summary' => 'The zones of an account at the server\'s DNS provider, and its domains whose DNS is elsewhere (server tokens: ?account=)',
@@ -398,22 +484,26 @@ function api_routes() {
 		                     'description' => 'What one backup of a hosting account holds: its parts (website, email, databases), the databases and mailboxes in it, the top entries of the home folder, and what it left out. Read it before restoring from it.')),
 		array('method' => 'POST', 'path' => '/v1/backups/{id}/restore', 'perm' => 'write', 'feature' => 'backup', 'handler' => 'api_v1_backup_restore',
 		      'summary' => 'Put files, a database or a mailbox back from a backup (in the background; GET /v1/backup-restores/{job})',
-		      'body' => 'kind (files|database|email), target (files: a path in the home folder, "" = all of it; database: the backup\'s database; email: the mailbox), mode (files: missing|overwrite|replace; database: tables|replace|new; email: missing|replace), name + grant (database mode new); account (server tokens)',
+		      'body' => 'kind (files|database|email), target (files: a path in the home folder, "" = all of it; database: the backup\'s database; email: the mailbox), mode (files: missing|overwrite|replace; database: some|replace|new; email: missing|replace), name + grant (database mode new), tables (database mode some: the tables to put back, a list or names separated by commas; a preview without them lists every table of the backup with its size and the foreign keys, to choose from); preview (true = a dry run: its details say what would change, nothing changes; its copy is kept 2 hours), from (the id of that finished preview: the restore then uses its copy); account (server tokens)',
 		      'mcp' => array('name' => 'backup_restore', 'args' => array(
 		          'id' => 'string: Backup id from backups_list',
 		          'kind' => 'enum(files,database,email): What to restore',
 		          'target' => 'string: files: a path relative to the home folder (public_html/wp-content, "" = the whole home folder); database: a database name in the backup; email: a mailbox address in the backup',
-		          'mode' => 'enum(missing,overwrite,replace,tables,new): files: missing (only what is gone comes back, nothing now is changed), overwrite (the backup\'s files replace those with the same name, files only there now stay) or replace (exactly as in the backup: files added since are deleted; not for the whole home folder); database: tables (each table in the backup replaces the same table, tables made since stay), replace (emptied first, exactly as in the backup) or new (into a new database beside it); email: missing (deleted messages and folders come back) or replace (exactly as in the backup: messages that came in since are taken out)',
+		          'mode' => 'enum(missing,overwrite,replace,some,new): files: missing (only what is gone comes back, nothing now is changed), overwrite (the backup\'s files replace those with the same name, files only there now stay) or replace (exactly as in the backup: files added since are deleted; not for the whole home folder); database: some (only the tables named in tables: each replaces the same table now, the other tables stay), replace (emptied first, exactly as in the backup) or new (into a new database beside it); email: missing (deleted messages and folders come back) or replace (exactly as in the backup: messages that came in since are taken out)',
 		          'name?' => 'string: database mode new: name of the new database, without the account prefix',
 		          'grant?' => 'string: database mode new: a database user to give it to',
+		          'tables?' => 'string: database mode some: the tables to put back, separated by commas. A preview without them lists the backup\'s tables, their sizes and foreign keys (a table linked to another by a foreign key is best restored with it)',
+		          'preview?' => 'boolean: true = a dry run: changes nothing; backup_restore_status then lists what the restore would change',
 		          'account?' => 'string: The hosting account (server tokens only)'),
 		          'description' => 'Put files, a database or a mailbox back from a backup. Runs in the background (a few seconds to many minutes); check it with backup_restore_status. Files and databases it replaces are kept first in ~/backup-restores/. Only one restore of an account runs at a time.')),
 		array('method' => 'GET', 'path' => '/v1/backup-restores', 'perm' => 'read', 'feature' => 'backup', 'handler' => 'api_v1_backup_restores',
 		      'summary' => 'The latest restores of an account from its backups (server tokens: ?account=)',
 		      'mcp' => array('name' => 'backup_restores', 'args' => array('account?' => 'string: The hosting account (server tokens only)'),
 		                     'description' => 'The latest restores of a hosting account from its backups, newest first, with their status (queued, running, ok, failed) and message.')),
+		array('method' => 'DELETE', 'path' => '/v1/backup-restores/{job}', 'perm' => 'write', 'feature' => 'backup', 'handler' => 'api_v1_backup_restore_discard',
+		      'summary' => 'Throw away a preview (a restore started with preview: true) without restoring'),
 		array('method' => 'GET', 'path' => '/v1/backup-restores/{job}', 'perm' => 'read', 'feature' => 'backup', 'handler' => 'api_v1_backup_restore_get',
-		      'summary' => 'One restore: status (queued, running, ok, failed), what it said, where it kept what it replaced',
+		      'summary' => 'One restore: status (queued, running, ok, failed), progress while it runs (step read|place|save|empty|load, done, total bytes), what it said, where it kept what it replaced, details (what it changed, or a preview would change)',
 		      'mcp' => array('name' => 'backup_restore_status', 'args' => array('job' => 'integer: Restore id from backup_restore or backup_restores', 'account?' => 'string: The hosting account (server tokens only)'),
 		                     'description' => 'One restore from a backup: its status (queued, running, ok, failed), what it did, and the folder in ~/backup-restores/ where it kept what it replaced.')),
 		array('method' => 'GET', 'path' => '/v1/ssl', 'perm' => 'read', 'handler' => 'api_v1_ssl',
@@ -743,6 +833,42 @@ function api_routes() {
 		      'summary' => 'Set the Security measures the site should have (all at once; unticking one-way ones changes nothing)',
 		      'body' => 'on: [measure keys], login_slug (with hide_login), allow_ips (with admin_ip_allow), regen_keys (true: new security keys, signs everyone out)'),
 
+		/* the app installer (app/functions/installer.php) */
+		array('method' => 'GET', 'path' => '/v1/installer/catalog', 'feature' => 'app_installer', 'perm' => 'read', 'handler' => 'api_v1_installer_catalog',
+		      'summary' => 'The apps the app installer offers: name, category, summary, newest version, the PHP it needs; wordpress = WordPress, which has its own installer (POST /v1/wordpress)',
+		      'mcp' => array('name' => 'installer_catalog',
+		                     'description' => 'The ready-made apps (Joomla...) the app installer can put into a site: name, category, newest version offered and the lowest PHP version it runs on.')),
+		array('method' => 'GET', 'path' => '/v1/installer/settings', 'feature' => 'app_installer', 'perm' => 'read', 'admin' => true, 'handler' => 'api_v1_installer_settings',
+		      'summary' => 'The app installer for accounts: enabled (new installs allowed), apps_off (apps not offered)'),
+		array('method' => 'PATCH', 'path' => '/v1/installer/settings', 'feature' => 'app_installer', 'perm' => 'write', 'admin' => true, 'handler' => 'api_v1_installer_settings_set',
+		      'summary' => 'Turn the app installer on or off for accounts, choose the apps it leaves out (installs already made keep their updates and removal)',
+		      'body' => 'enabled (true|false), apps_off (array of app ids, [] = offer all); each optional'),
+		array('method' => 'GET', 'path' => '/v1/installer/targets', 'feature' => 'app_installer', 'perm' => 'read', 'handler' => 'api_v1_installer_targets',
+		      'summary' => 'Where an app can be installed (?app=<id>, ?account=<user>): the account\'s sites, the version each would get and why one cannot take it, the default administrator email, the shortest password'),
+		array('method' => 'GET', 'path' => '/v1/installer/apps', 'feature' => 'app_installer', 'perm' => 'read', 'handler' => 'api_v1_installer_apps',
+		      'summary' => 'Apps installed with the app installer (?account=<user>): app, address, dashboard, version and the newest one for the site\'s PHP',
+		      'mcp' => array('name' => 'installer_list', 'args' => array('account?' => 'string: Only this account\'s apps (server tokens)'),
+		                     'description' => 'The apps installed with the app installer: app, site address, dashboard address, installed version and the newest version offered for the site\'s PHP (update = a newer one exists).')),
+		array('method' => 'POST', 'path' => '/v1/installer/apps', 'feature' => 'app_installer', 'perm' => 'write', 'handler' => 'api_v1_installer_install',
+		      'summary' => 'Install an app in a site or a folder of it, with a new database (the folder must be empty but for the placeholder page; takes up to a minute)',
+		      'body' => 'app, domain, path (folder, optional), title, admin_user, admin_name, admin_password (empty = made up, given back once), admin_email, account (with a server token)'),
+		array('method' => 'GET', 'path' => '/v1/installer/apps/{id}', 'feature' => 'app_installer', 'perm' => 'read', 'handler' => 'api_v1_installer_show',
+		      'summary' => 'One installed app (?refresh=1 reads its version from its files again): version, latest, update, update_why, auto_update, job (the newest update)'),
+		array('method' => 'PATCH', 'path' => '/v1/installer/apps/{id}', 'feature' => 'app_installer', 'perm' => 'write', 'handler' => 'api_v1_installer_edit',
+		      'summary' => 'Auto-updates of an installed app', 'body' => 'auto_update: off | minor (within the same major version) | all'),
+		array('method' => 'POST', 'path' => '/v1/installer/apps/{id}/update', 'feature' => 'app_installer', 'perm' => 'write', 'handler' => 'api_v1_installer_update',
+		      'summary' => 'Update an installed app to the newest version for its site\'s PHP, in the background (files and database saved first, put back when it fails; follow it with GET .../jobs/{job})'),
+		array('method' => 'GET', 'path' => '/v1/installer/apps/{id}/jobs/{job}', 'feature' => 'app_installer', 'perm' => 'read', 'handler' => 'api_v1_installer_job',
+		      'summary' => 'An update of an installed app: status (queued, running, ok, rolled_back = put back after it broke, failed), message, backup folder, the steps'),
+		array('method' => 'GET', 'path' => '/v1/installer/apps/{id}/remove', 'feature' => 'app_installer', 'perm' => 'read', 'handler' => 'api_v1_installer_remove_preview',
+		      'summary' => 'What removing an installed app deletes and keeps: folder, whole (the folder itself goes), stays (other sites and installs in it), left (files in it that are not the app\'s), extra (its other folders), backups, database (name, own, used_by), running (an update is running)'),
+		array('method' => 'DELETE', 'path' => '/v1/installer/apps/{id}', 'feature' => 'app_installer', 'perm' => 'delete', 'handler' => 'api_v1_installer_remove',
+		      'summary' => 'Remove an installed app: its files (other sites and installs in its folder stay), its database and its backups - each unless false',
+		      'body' => 'files (default true; false = only out of the list, the database stays too), database (default true), backups (default true)'),
+		array('method' => 'POST', 'path' => '/v1/installer/scan', 'feature' => 'app_installer', 'perm' => 'write', 'handler' => 'api_v1_installer_scan',
+		      'summary' => 'Look for apps the app installer knows in an account\'s sites (moved from another panel, installed by hand) and add them to the list: added, known (in the list already), skipped (app, where, why)',
+		      'body' => 'account (with a server token)'),
+
 		array('method' => 'GET', 'path' => '/v1/deployments', 'perm' => 'read', 'feature' => 'deployments', 'handler' => 'api_v1_deployments',
 		      'summary' => 'Git deployments (?account=<user>)',
 		      'mcp' => array('name' => 'deployments_list', 'args' => array('account?' => 'string: Only this account\'s deployments'),
@@ -866,16 +992,30 @@ function api_created(array $r) {
 function api_v1_index(array $ctx) {
 	include _PATH.'/public_html/modules/version.php';
 	$t = $ctx['token'];
+	$rs = (string)($ctx['reseller'] ?? '');                       /* a reseller's token by itself */
+	$rs_any = $rs !== '' ? $rs : (string)($t['as_reseller'] ?? '');   /* ... or acting for one of its accounts */
 	$eps = array();
 	foreach (api_routes() as $r)
-		if (empty($r['feature']) || feature_enabled($GLOBALS['ini'], $r['feature']))
-		$eps[] = array('method' => $r['method'], 'path' => '/api'.$r['path'], 'permission' => $r['perm'],
-		               'server_tokens_only' => !empty($r['admin']), 'summary' => $r['summary'] ?? '',
-		               'body' => $r['body'] ?? '');
+		if (empty($r['feature']) || feature_enabled($GLOBALS['ini'], $r['feature'])) {
+			$e = array('method' => $r['method'], 'path' => '/api'.$r['path'], 'permission' => $r['perm'],
+			           'server_tokens_only' => !empty($r['admin']), 'summary' => $r['summary'] ?? '',
+			           'body' => $r['body'] ?? '');
+			if ($rs_any !== '')
+				$e['reseller'] = api_reseller_handler($r) !== null;
+			$eps[] = $e;
+		}
+	$tok = array('name' => $t['name'], 'account' => $t['account'] !== '' && $rs === '' ? $t['account'] : null,
+	             'permissions' => api_token_scopes($t), 'expires' => (int)$t['expires'] ?: null);
+	if ($rs_any !== '') {
+		$tok['reseller'] = $rs_any;
+		$tok['url'] = api_reseller_url();
+		$tok['note'] = 'Endpoints with "reseller": true work with this token alone, on the accounts you own. '
+			.'The others act for one of your accounts: send its name in the header "X-Reqad-Account: <user>" '
+			.'and they work as a token of that account would.';
+	}
 	return result_ok('', array(
 		'server'  => array('hostname' => gethostname(), 'reqad' => isset($reqad_version) ? $reqad_version[0] : ''),
-		'token'   => array('name' => $t['name'], 'account' => $t['account'] !== '' ? $t['account'] : null,
-		                   'permissions' => api_token_scopes($t), 'expires' => (int)$t['expires'] ?: null),
+		'token'   => $tok,
 		'endpoints' => $eps,
 	));
 }
@@ -885,9 +1025,29 @@ function api_v1_index(array $ctx) {
 function api_v1_accounts(array $ctx) {
 	global $db;
 	$rows = account_list($db);
-	if ($ctx['scope'] !== null)
-		$rows = array_values(array_filter($rows, function ($r) use ($ctx) { return $r['user'] === $ctx['scope']; }));
-	return result_ok('', $rows);
+	if (($rs = scope_reseller((string)$ctx['scope'])) !== '')     /* a reseller: the accounts it owns, its own included */
+		$rows = array_filter($rows, function ($r) use ($rs) { return ($r['owner'] ?? '') === $rs; });
+	elseif ($ctx['scope'] !== null)
+		$rows = array_filter($rows, function ($r) use ($ctx) { return $r['user'] === $ctx['scope']; });
+	$domain = strtolower(rtrim(api_str($ctx['query'], 'domain'), '.'));
+	if ($domain !== '') {
+		if (!valid_domain($domain))
+			return api_error(400, 'domain: a domain name such as example.com.');
+		$owner = scope_domain_owner($domain);
+		$rows = array_filter($rows, function ($r) use ($owner) { return $owner !== '' && $r['user'] === $owner; });
+	}
+	/* its IPv4: its own (Hosting Pro), its domain's outgoing-mail address, or the server's */
+	$ips = account_site_ips(array_column($rows, 'domain', 'user'));
+	/* + its confirmed contact address ('' = none), as in GET /v1/accounts/{user} */
+	$contacts = $rows ? account_contacts() : array();
+	foreach ($rows as &$r) {
+		$r['ip'] = $ips[$r['user']] ?? '';
+		$r['contact'] = $contacts[$r['user']] ?? '';
+	}
+	unset($r);
+	/* plugins add theirs (Hosting Pro: package) */
+	$more = plugin_filter('accounts.list', array_values($rows), $ctx['scope']);
+	return result_ok('', is_array($more) ? array_values($more) : array_values($rows));
 }
 
 function api_v1_account_show(array $ctx) {
@@ -907,7 +1067,6 @@ function api_v1_account_create(array $ctx) {
 		return api_error(400, 'shell must be full, jailed or none.');
 	$r = account_create($db, array(
 		'user' => api_str($b, 'user'), 'domain' => api_str($b, 'domain'), 'password' => $pw,
-		'disk_quota' => (int)api_str($b, 'quota'),
 		'dns' => (bool)api_bool($b, 'dns'), 'letsencrypt' => (bool)api_bool($b, 'letsencrypt'),
 		'email' => (bool)api_bool($b, 'email'), 'www' => (bool)api_bool($b, 'www'),
 		'shell' => $shell, 'php' => api_str($b, 'php'), 'package' => api_str($b, 'package'), 'owner' => api_str($b, 'owner'),
@@ -933,7 +1092,7 @@ function api_v1_account_edit(array $ctx) {
 	/* mail on/off, the shell type and the contact address are the server admin's:
 	   an account token could otherwise give itself the full shell its package
 	   does not have, or a contact address without confirming it */
-	foreach (array('email', 'shell', 'contact', 'quota') as $k)
+	foreach (array('email', 'shell', 'contact') as $k)
 		if (array_key_exists($k, $b) && $ctx['scope'] !== null)
 			return api_error(403, "Only a token for the whole server can change $k.");
 	if (array_key_exists('email', $b)) {
@@ -951,13 +1110,8 @@ function api_v1_account_edit(array $ctx) {
 			return api_error(400, 'contact must be an email address or "".');
 		$o['contact'] = trim($b['contact']);
 	}
-	if (array_key_exists('quota', $b)) {
-		if (!is_int($b['quota']) || $b['quota'] < 0)
-			return api_error(400, 'quota must be a number of MB, 0 for none.');
-		$o['disk_quota'] = $b['quota'];
-	}
 	if (count($o) === 1)
-		return api_error(400, 'Nothing to change: send password, php, email, shell, contact or quota.');
+		return api_error(400, 'Nothing to change: send password, php, email, shell or contact.');
 	return account_edit($db, $o);
 }
 
@@ -1017,6 +1171,54 @@ function api_v1_database_export(array $ctx) {
 	return array(200, result_ok('', array('database' => $name, 'file' => $file, 'gzip' => $gzip)),
 		'stream' => array('file' => $file, 'type' => $gzip ? 'application/gzip' : 'application/sql',
 			'run' => function (callable $write) use ($name, $gzip) { return database_export($name, $write, $gzip); }));
+}
+
+/* Imports (app/functions/database_import.php): scope first, then whether the
+   database is there (an account token learns nothing about other accounts' names). */
+function api_database_import_target(array $ctx) {
+	$name = $ctx['params']['name'];
+	if ($e = api_scope($ctx, 'db', $name)) return array($name, $e);
+	if (!in_array($name, array_column(database_list($ctx['scope'] !== null ? $ctx['scope'] : ''), 'name'), true))
+		return array($name, api_error(404, "Database $name does not exist."));
+	return array($name, null);
+}
+
+function api_v1_database_import(array $ctx) {
+	list($name, $e) = api_database_import_target($ctx);
+	if ($e) return $e;
+	$j = database_import_job($name);
+	return result_ok('', $j ? database_import_public($j) : null);
+}
+
+function api_v1_database_import_start(array $ctx) {
+	list($name, $e) = api_database_import_target($ctx);
+	if ($e) return $e;
+	/* an account runs one import at a time (each keeps MySQL busy) */
+	if ($ctx['scope'] !== null)
+		foreach (array_column(database_list($ctx['scope']), 'name') as $d)
+			if ($d !== $name && database_import_unit_active($d))
+				return api_error(409, "An import into $d is running: start this one when it has ended.");
+	$b = $ctx['body'];
+	$by = $ctx['token']['name'] === 'account-panel' ? 'account-panel' : 'api:'.$ctx['token']['name'];
+	return api_created(database_import_start($name, array('source' => 'home', 'path' => api_str($b, 'path', 1000),
+		'empty' => api_bool($b, 'empty') === true, 'force' => api_bool($b, 'force') === true, 'remove' => api_bool($b, 'remove') === true), $by));
+}
+
+function api_v1_database_import_stop(array $ctx) {
+	list($name, $e) = api_database_import_target($ctx);
+	if ($e) return $e;
+	return database_import_stop($name);
+}
+
+function api_v1_database_imports(array $ctx) {
+	global $db;
+	$acct = $ctx['scope'] !== null ? $ctx['scope'] : api_str($ctx['query'], 'account');
+	if ($acct === '')
+		return api_error(400, 'account is required.');
+	if (!account_get($db, $acct))
+		return api_error(404, "Account $acct not found.");
+	$mine = array_flip(array_column(database_list($acct), 'name'));
+	return result_ok('', (object)array_intersect_key(database_import_jobs(), $mine));
 }
 
 /* database => the WordPress sites whose wp-config.php names it */
@@ -1316,6 +1518,250 @@ function api_v1_forwarder_delete(array $ctx) {
 	return forwarder_delete($email);
 }
 
+/* ---- mailing lists ---------------------------------------------------------- */
+
+/* the switch and the setup: 409 with the reason when lists cannot be used */
+function api_ml_off() {
+	if ($e = api_email_off()) return $e;
+	$why = mailing_list_off_reason();
+	return $why === '' ? null : api_error(409, $why);
+}
+
+/* {list} of the path, scope checked before anything about it is said */
+function api_ml_find(array $ctx) {
+	if ($e = api_ml_off())
+		return array(null, $e);
+	$ref = strtolower($ctx['params']['list']);
+	if ($e = api_scope($ctx, 'mailing_list', $ref))
+		return array(null, $e);
+	$L = mailing_list_get($ref);
+	if (!$L)
+		return array(null, api_error(404, "There is no mailing list $ref."));
+	return array($L, null);
+}
+
+/* lines from a JSON list or a text with one a line */
+function api_ml_lines(array $b, $key) {
+	if (isset($b[$key]) && is_array($b[$key]))
+		return array_values(array_filter(array_map('trim', array_filter($b[$key], 'is_string')), 'strlen'));
+	$t = isset($b[$key]) && is_string($b[$key]) ? substr($b[$key], 0, 2000000) : '';
+	return array_values(array_filter(array_map('trim', preg_split('/\r?\n/', $t)), 'strlen'));
+}
+
+/* on / off / null (not given) */
+function api_ml_onoff(array $b, $key) {
+	$v = api_bool($b, $key);
+	return $v === null ? null : ($v ? 'on' : 'off');
+}
+
+function api_v1_ml_settings(array $ctx) {
+	$out = array();
+	foreach (mailing_list_settings() as $k => $s) {
+		$e = array('type' => $s[0], 'description' => $s[1]);
+		if ($s[0] === 'enum')
+			$e['choices'] = array_keys($s[2]);
+		elseif ($s[0] === 'int' || $s[0] === 'float')
+			list($e['min'], $e['max']) = $s[2];
+		elseif ($s[0] === 'line')
+			$e['max_length'] = (int)$s[2];
+		$out[$k] = $e;
+	}
+	return result_ok('', array('settings' => $out, 'sender_kinds' => mailing_list_sender_kinds()));
+}
+
+function api_v1_ml_list(array $ctx) {
+	if ($e = api_ml_off()) return $e;
+	$acct = $ctx['scope'] !== null ? $ctx['scope'] : api_str($ctx['query'], 'account');
+	return result_ok('', mailing_list_list($acct, strtolower(api_str($ctx['query'], 'domain'))));
+}
+
+function api_v1_ml_create(array $ctx) {
+	if ($e = api_ml_off()) return $e;
+	$b = $ctx['body'];
+	$addr = strtolower(api_str($b, 'address', 300));
+	$parts = email_split($addr);
+	if ($parts[0] === '')
+		return api_error(400, 'address must be the list\'s address, like news@example.com.');
+	if ($e = api_scope($ctx, 'domain', $parts[1])) return $e;
+	$o = array('address' => $addr);
+	foreach (mailing_list_settings() as $k => $spec)
+		if (array_key_exists($k, $b) && (is_scalar($b[$k]) || ($spec[0] === 'addresses' || $spec[0] === 'regexes') && is_array($b[$k])))
+			$o[$k] = is_array($b[$k]) ? implode("\n", array_filter($b[$k], 'is_string')) : $b[$k];
+	$r = mailing_list_create($o);
+	if ($r['ok'] && ($m = api_ml_lines($b, 'members'))) {
+		$a = mailing_list_members_add($r['data']['id'], $m, (bool)api_bool($b, 'welcome'));
+		if ($a['ok'])
+			$r['message'] .= ' '.$a['message'];
+		$r['warnings'] = array_merge($r['warnings'], $a['ok'] ? $a['warnings'] : array($a['error']));
+	}
+	return api_created($r);
+}
+
+function api_v1_ml_show(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	$info = array();
+	foreach (mailing_list_list('', $L['domain']) as $x)
+		if ($x['id'] === $L['id'])
+			$info = $x;
+	$out = mailing_list_public($L + $info, true);
+	$out['account'] = $info['account'] ?? $out['account'];
+	$out['senders'] = mailing_list_senders($L['id']);
+	$out['page'] = mailing_list_web_url($L).'listinfo/'.$L['id'];
+	return result_ok('', $out);
+}
+
+function api_v1_ml_edit(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	$b = $ctx['body'];
+	$in = isset($b['settings']) && is_array($b['settings']) ? $b['settings'] : $b;
+	$spec = mailing_list_settings();
+	$ch = array();
+	foreach ($in as $k => $v) {
+		if (!isset($spec[$k]))
+			return api_error(400, "There is no list setting '$k' (GET /v1/mailing-list-settings).");
+		if (is_array($v) && ($spec[$k][0] === 'addresses' || $spec[$k][0] === 'regexes'))
+			$v = implode("\n", array_filter($v, 'is_string'));
+		if (!is_scalar($v))
+			return api_error(400, "$k: give one value.");
+		$ch[$k] = is_bool($v) ? ($v ? '1' : '0') : (string)$v;
+	}
+	if (!$ch)
+		return api_error(400, 'Nothing to change: send settings.');
+	return mailing_list_edit($L['id'], $ch);
+}
+
+function api_v1_ml_delete(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	return mailing_list_delete($L['id']);
+}
+
+function api_v1_ml_members(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	$q = $ctx['query'];
+	$state = api_str($q, 'state', 12);
+	if ($state !== '' && !in_array($state, array('on', 'off', 'moderated'), true))
+		return api_error(400, 'state is on, off or moderated.');
+	if (api_str($q, 'format', 8) === 'text')
+		return result_ok('', array('text' => mailing_list_members_text($L['id']), 'file' => $L['id'].'-members.txt'));
+	$rows = mailing_list_members($L['id'], api_str($q, 'q', 200), $state);
+	$limit = (int)api_str($q, 'limit', 6);
+	$limit = $limit > 0 ? min($limit, 1000) : 100;
+	$offset = max(0, (int)api_str($q, 'offset', 9));
+	return result_ok('', array('total' => count($rows), 'offset' => $offset, 'limit' => $limit, 'members' => array_slice($rows, $offset, $limit)));
+}
+
+function api_v1_ml_members_add(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	$lines = api_ml_lines($ctx['body'], 'members');
+	if (!$lines)
+		return api_error(400, 'Send members: one address (or Name <address>) a line, or a list.');
+	return mailing_list_members_add($L['id'], $lines, api_bool($ctx['body'], 'welcome'));
+}
+
+function api_v1_ml_members_set(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	$b = $ctx['body'];
+	$addrs = api_ml_lines($b, 'addresses');
+	$o = array();
+	foreach (array('mail', 'moderated', 'ack', 'not_metoo', 'nodupes', 'conceal') as $k)
+		if (($v = api_ml_onoff($b, $k)) !== null)
+			$o[$k] = $v;
+	if (array_key_exists('name', $b)) {
+		if (count($addrs) !== 1)
+			return api_error(400, 'A name is set for one member at a time.');
+		$o['name'] = api_str($b, 'name', 200);
+	}
+	if (!$o)
+		return api_error(400, 'Nothing to change: send mail, moderated, ack, not_metoo, nodupes, conceal or name.');
+	return mailing_list_members_set($L['id'], $addrs, $o);
+}
+
+function api_v1_ml_members_remove(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	$a = array();
+	foreach (api_ml_lines($ctx['body'], 'addresses') as $x) {
+		list($addr) = ml_addr_parse($x);
+		$a[] = $addr !== '' ? $addr : $x;
+	}
+	if (!$a)
+		return api_error(400, 'Send addresses: the members to remove.');
+	return mailing_list_members_remove($L['id'], $a, api_bool($ctx['body'], 'goodbye'));
+}
+
+function api_v1_ml_member_set(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	$b = $ctx['body'];
+	$o = array();
+	foreach (array('mail', 'moderated', 'ack', 'not_metoo', 'nodupes', 'conceal') as $k)
+		if (($v = api_ml_onoff($b, $k)) !== null)
+			$o[$k] = $v;
+	if (array_key_exists('name', $b))
+		$o['name'] = api_str($b, 'name', 200);
+	return mailing_list_member_set($L['id'], $ctx['params']['address'], $o);
+}
+
+function api_v1_ml_senders(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	return result_ok('', mailing_list_senders($L['id']));
+}
+
+function api_v1_ml_senders_add(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	return mailing_list_sender_add($L['id'], api_str($ctx['body'], 'kind', 10), api_ml_lines($ctx['body'], 'patterns'));
+}
+
+function api_v1_ml_senders_remove(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	return mailing_list_sender_remove($L['id'], api_str($ctx['body'], 'kind', 10), api_ml_lines($ctx['body'], 'patterns'));
+}
+
+function api_v1_ml_held(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	return result_ok('', mailing_list_held($L['id']));
+}
+
+function api_v1_ml_held_show(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	$r = mailing_list_held_message($L['id'], (int)$ctx['params']['id']);
+	return $r['ok'] ? $r : api_error(404, $r['error']);
+}
+
+function api_v1_ml_held_action(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	$b = $ctx['body'];
+	$ids = isset($b['ids']) && is_array($b['ids']) ? array_filter($b['ids'], 'is_scalar') : api_ml_lines($b, 'ids');
+	return mailing_list_held_many($L['id'], $ids, api_str($b, 'action', 10), api_str($b, 'reason', 500),
+	                              (bool)api_bool($b, 'notify'), api_str($b, 'sender', 10));
+}
+
+function api_v1_ml_archive(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	return mailing_list_archive($L['id'], api_str($ctx['query'], 'link', 3) !== '0');
+}
+
+function api_v1_ml_archive_remove(array $ctx) {
+	list($L, $e) = api_ml_find($ctx);
+	if ($e) return $e;
+	$b = $ctx['body'];
+	$nums = isset($b['numbers']) && is_array($b['numbers']) ? array_filter($b['numbers'], 'is_scalar') : api_ml_lines($b, 'numbers');
+	return mailing_list_archive_remove($L['id'], $nums);
+}
+
 /* autoresponders */
 
 function api_v1_autoresponders(array $ctx) {
@@ -1328,7 +1774,7 @@ function api_v1_autoresponders(array $ctx) {
 
 function api_autoresponder_fields(array $b) {
 	$o = array();
-	foreach (array('subject', 'message', 'date_from', 'date_to') as $k)
+	foreach (array('subject', 'message', 'html', 'date_from', 'date_to') as $k)
 		if (array_key_exists($k, $b) && is_scalar($b[$k]))
 			$o[$k] = (string)$b[$k];
 	return $o;
@@ -1358,7 +1804,7 @@ function api_v1_autoresponder_edit(array $ctx) {
 	if ($e) return $e;
 	$o = api_autoresponder_fields($ctx['body']);
 	if (!$o)
-		return api_error(400, 'Nothing to change: send subject, message, date_from or date_to.');
+		return api_error(400, 'Nothing to change: send subject, message, html, date_from or date_to.');
 	return autoresponder_edit(array('email' => $email) + $o);
 }
 
@@ -1691,6 +2137,99 @@ function api_v1_redirect_delete(array $ctx) {
 	return redirect_delete($acct, $domain, $from === '' ? '/' : $from, in_array($match, array('exact', 'prefix'), true) ? $match : '', $host);
 }
 
+/* Password protected directories (app/functions/protect.php) */
+
+/* the account whose folders they are, after the scope check */
+function api_protect_account(array $ctx, array $a) {
+	global $db;
+	list($acct, $e) = api_spam_account($ctx, $a);
+	if ($e) return array('', $e);
+	if ($e = api_scope($ctx, 'protected_dir', $acct)) return array('', $e);
+	if (!account_get($db, $acct))
+		return array('', api_error(404, "Account $acct not found."));
+	return array($acct, null);
+}
+
+function api_v1_protected_dirs(array $ctx) {
+	list($acct, $e) = api_protect_account($ctx, $ctx['query']);
+	if ($e) return $e;
+	return protect_list($acct);
+}
+
+function api_v1_protected_dir_add(array $ctx) {
+	$b = $ctx['body'];
+	list($acct, $e) = api_protect_account($ctx, $b);
+	if ($e) return $e;
+	return api_created(protect_add($acct, array('folder' => api_str($b, 'folder', 500), 'domain' => api_str($b, 'domain', 253), 'path' => api_str($b, 'path', 500),
+	                                            'name' => api_str($b, 'name', 200), 'user' => api_str($b, 'user', 100),
+	                                            'password' => isset($b['password']) && is_string($b['password']) ? $b['password'] : '')));
+}
+
+function api_v1_protected_dir_edit(array $ctx) {
+	list($acct, $e) = api_protect_account($ctx, $ctx['body']);
+	if ($e) return $e;
+	return protect_edit($acct, $ctx['params']['id'], array('name' => api_str($ctx['body'], 'name', 200)));
+}
+
+function api_v1_protected_dir_delete(array $ctx) {
+	list($acct, $e) = api_protect_account($ctx, $ctx['body'] + $ctx['query']);
+	if ($e) return $e;
+	return protect_remove($acct, $ctx['params']['id']);
+}
+
+/* POST .../users {user, password}: a new user; PATCH .../users/{user} {password}: a new password */
+function api_v1_protected_dir_user(array $ctx) {
+	$b = $ctx['body'];
+	list($acct, $e) = api_protect_account($ctx, $b);
+	if ($e) return $e;
+	$pw = isset($b['password']) && is_string($b['password']) ? $b['password'] : '';
+	$en = protect_get($acct, $ctx['params']['id']);
+	if (isset($ctx['params']['user'])) {
+		if ($en && !isset($en['users'][$ctx['params']['user']]))
+			return api_error(404, '~/'.$en['folder'].' has no user '.$ctx['params']['user'].'.');
+		return protect_user_set($acct, $ctx['params']['id'], $ctx['params']['user'], $pw);
+	}
+	$user = api_str($b, 'user', 100);
+	if ($en && isset($en['users'][$user]))
+		return api_error(400, "~/{$en['folder']} has a user $user already.");
+	return api_created(protect_user_set($acct, $ctx['params']['id'], $user, $pw));
+}
+
+function api_v1_protected_dir_user_delete(array $ctx) {
+	list($acct, $e) = api_protect_account($ctx, $ctx['body'] + $ctx['query']);
+	if ($e) return $e;
+	return protect_user_remove($acct, $ctx['params']['id'], $ctx['params']['user']);
+}
+
+/* Maintenance mode (app/functions/maintenance.php) */
+
+function api_v1_maintenance(array $ctx) {
+	global $db;
+	list($acct, $e) = api_spam_account($ctx, $ctx['query']);
+	if ($e) return $e;
+	if (!account_get($db, $acct))
+		return api_error(404, "Account $acct not found.");
+	return maintenance_list($acct);
+}
+
+function api_v1_maintenance_on(array $ctx) {
+	$b = $ctx['body'];
+	list($acct, $e) = api_redirect_site($ctx, $ctx['params']['domain']);
+	if ($e) return $e;
+	$allow = $b['allow'] ?? array();
+	if (is_array($allow))
+		$allow = array_slice(array_map(function ($v) { return is_string($v) ? substr($v, 0, 64) : ''; }, $allow), 0, 100);
+	else
+		$allow = api_str($b, 'allow', 4000);
+	return maintenance_on($acct, $ctx['params']['domain'], array('page' => api_str($b, 'page', 250), 'allow' => $allow));
+}
+
+function api_v1_maintenance_off(array $ctx) {
+	list($acct, $e) = api_redirect_site($ctx, $ctx['params']['domain']);
+	if ($e) return $e;
+	return maintenance_off($acct, $ctx['params']['domain']);
+}
+
 /* DNS zones (app/functions/dns.php) */
 
 function api_v1_dns(array $ctx) {
@@ -1802,7 +2341,9 @@ function api_v1_backup_restore(array $ctx) {
 	if ($e) return $e;
 	$b = $ctx['body'];
 	$o = array('kind' => api_str($b, 'kind', 20), 'target' => api_str($b, 'target', 1000), 'mode' => api_str($b, 'mode', 20),
-	           'name' => api_str($b, 'name', 64), 'grant' => api_str($b, 'grant', 80));
+	           'name' => api_str($b, 'name', 64), 'grant' => api_str($b, 'grant', 80),
+	           'tables' => isset($b['tables']) && (is_array($b['tables']) || is_string($b['tables'])) ? $b['tables'] : array(),
+	           'preview' => api_bool($b, 'preview') === true, 'from' => (int)($b['from'] ?? 0));
 	$by = $ctx['token']['name'] === 'account-panel' ? '' : 'api:'.$ctx['token']['name'];
 	return api_created(backup_restore_start($acct, $ctx['params']['id'], $o, $by));
 }
@@ -1819,7 +2360,18 @@ function api_v1_backup_restore_get(array $ctx) {
 	$j = ctype_digit((string)$ctx['params']['job']) ? backup_restore_get((int)$ctx['params']['job']) : null;
 	if (!$j || $j['account'] !== $acct)
 		return api_error(404, 'There is no such restore of account '.$acct.'.');
-	return result_ok('', array('restore' => backup_restore_public($j, $ctx['scope'] === null)));
+	return result_ok('', array('restore' => backup_restore_public($j, $ctx['scope'] === null, true)));
+}
+
+function api_v1_backup_restore_discard(array $ctx) {
+	list($acct, $e) = api_backup_account($ctx, $ctx['body'] + $ctx['query']);
+	if ($e) return $e;
+	$j = ctype_digit((string)$ctx['params']['job']) ? backup_restore_get((int)$ctx['params']['job']) : null;
+	if (!$j || $j['account'] !== $acct)
+		return api_error(404, 'There is no such restore of account '.$acct.'.');
+	if (empty($j['preview']))
+		return api_error(409, 'Only a preview can be thrown away: a restore that ran stays in the list.');
+	return backup_restore_discard((int)$j['id']);
 }
 
 function api_v1_cron(array $ctx) {
@@ -2705,7 +3257,7 @@ function api_v1_wordpress_install_options(array $ctx) {
 	if ($e) return $e;
 	$sites = array();
 	foreach (wordpress_install_targets($acct) as $t)
-		$sites[] = array_diff_key($t, array('docroot' => 1));
+		$sites[] = array_diff_key($t, array('docroot' => 1, 'inst' => 1));
 	return result_ok('', array('sites' => $sites, 'locales' => wordpress_locales(), 'email' => account_contact($acct),
 	                           'password_min' => (int)auth_cfg('auth-min-password')));
 }
@@ -2719,6 +3271,139 @@ function api_v1_wordpress_install(array $ctx) {
 		$o[$k] = api_str($b, $k, $k === 'title' ? 400 : 255);
 	$o['admin_password'] = isset($b['admin_password']) && is_string($b['admin_password']) ? substr($b['admin_password'], 0, 256) : '';
 	return wordpress_install($acct, $o);
+}
+
+/* The app installer (app/functions/installer.php) */
+
+function api_v1_installer_catalog(array $ctx) {
+	/* wordpress: WordPress's own installer, which the catalog points to (null while the toolkit is off) */
+	/* an account sees only what it may install (enabled: the admin's switch; apps the admin left out are not listed) */
+	$apps = installer_catalog_list();
+	if ($ctx['scope'] !== null)
+		$apps = installer_enabled() ? array_values(array_filter($apps, function ($a) { return $a['offered']; })) : array();
+	/* logos: every app's, for the apps an account has of one no longer offered */
+	return result_ok('', array('apps' => $apps, 'categories' => installer_categories(), 'enabled' => installer_enabled(),
+	                           'logos' => array_map('installer_logo', array_combine(array_keys(installer_apps()), array_keys(installer_apps()))),
+	                           'wordpress' => installer_wordpress_entry()));
+}
+
+function api_v1_installer_settings(array $ctx) {
+	return result_ok('', array('enabled' => installer_enabled(), 'apps_off' => installer_apps_off()));
+}
+
+function api_v1_installer_settings_set(array $ctx) {
+	$b = $ctx['body'];
+	$on = api_bool($b, 'enabled');
+	if (array_key_exists('apps_off', $b) && !is_array($b['apps_off']))
+		return api_error(400, 'apps_off is a list of app ids, e.g. ["nextcloud"].');
+	$off = array_key_exists('apps_off', $b) ? array_values(array_filter($b['apps_off'], 'is_string')) : null;
+	foreach ((array)$off as $x)
+		if (!installer_app($x))
+			return api_error(400, "There is no app '$x' (".implode(', ', array_keys(installer_apps())).').');
+	if ($on === null && $off === null)
+		return api_error(400, 'Send enabled and/or apps_off.');
+	return installer_settings_set($on, $off);
+}
+
+function api_v1_installer_targets(array $ctx) {
+	list($acct, $e) = api_wp_account($ctx, $ctx['query']);
+	if ($e) return $e;
+	$app = api_str($ctx['query'], 'app', 40);
+	if ($app === '')
+		return api_error(400, 'Name the app: ?app=<id> (GET /api/v1/installer/catalog lists them).');
+	return installer_install_options($acct, $app, $ctx['scope'] === null);
+}
+
+function api_v1_installer_apps(array $ctx) {
+	$acct = $ctx['scope'] !== null ? $ctx['scope'] : api_str($ctx['query'], 'account');
+	return result_ok('', installer_list($acct));
+}
+
+function api_v1_installer_install(array $ctx) {
+	list($acct, $e) = api_wp_account($ctx, $ctx['body']);
+	if ($e) return $e;
+	$b = $ctx['body'];
+	$o = array();
+	foreach (array('domain', 'path', 'title', 'admin_user', 'admin_name', 'admin_email') as $k)
+		$o[$k] = api_str($b, $k, $k === 'title' ? 400 : 255);
+	$o['admin_password'] = isset($b['admin_password']) && is_string($b['admin_password']) ? substr($b['admin_password'], 0, 256) : '';
+	return api_created(installer_install($acct, api_str($b, 'app', 40), $o, $ctx['scope'] === null));
+}
+
+function api_v1_installer_show(array $ctx) {
+	$id = (string)$ctx['params']['id'];
+	if ($ctx['scope'] !== null && ($e = api_scope($ctx, 'app_install', $id)))
+		return $e;
+	if (!empty($ctx['query']['refresh']))
+		return installer_refresh($id);
+	$r = installer_get($id);
+	return $r ? result_ok('', installer_public($r)) : api_error(404, "No installed app '$id'. GET /api/v1/installer/apps lists them.");
+}
+
+function api_v1_installer_edit(array $ctx) {
+	$id = (string)$ctx['params']['id'];
+	if ($ctx['scope'] !== null && ($e = api_scope($ctx, 'app_install', $id)))
+		return $e;
+	if (!installer_get($id))
+		return api_error(404, "No installed app '$id'. GET /api/v1/installer/apps lists them.");
+	if (!isset($ctx['body']['auto_update']))
+		return api_error(400, 'Say "auto_update": "off", "minor" or "all".');
+	return installer_auto_set($id, api_str($ctx['body'], 'auto_update', 10));
+}
+
+function api_v1_installer_update(array $ctx) {
+	$id = (string)$ctx['params']['id'];
+	if ($ctx['scope'] !== null && ($e = api_scope($ctx, 'app_install', $id)))
+		return $e;
+	if (!installer_get($id))
+		return api_error(404, "No installed app '$id'. GET /api/v1/installer/apps lists them.");
+	$by = (string)($ctx['token']['account'] ?? '') !== '' ? $ctx['token']['account'] : 'api:'.(string)($ctx['token']['name'] ?? '');
+	return installer_update_start($id, $by);
+}
+
+function api_v1_installer_remove_preview(array $ctx) {
+	$id = (string)$ctx['params']['id'];
+	if ($ctx['scope'] !== null && ($e = api_scope($ctx, 'app_install', $id)))
+		return $e;
+	if (!installer_get($id))
+		return api_error(404, "No installed app '$id'. GET /api/v1/installer/apps lists them.");
+	return installer_remove_preview($id);
+}
+
+function api_v1_installer_remove(array $ctx) {
+	$id = (string)$ctx['params']['id'];
+	if ($ctx['scope'] !== null && ($e = api_scope($ctx, 'app_install', $id)))
+		return $e;
+	if (!installer_get($id))
+		return api_error(404, "No installed app '$id'. GET /api/v1/installer/apps lists them.");
+	$o = array();
+	foreach (array('files', 'database', 'backups') as $k)
+		if (($v = api_bool($ctx['body'], $k) ?? api_bool($ctx['query'], $k)) !== null)
+			$o[$k] = $v;
+	return installer_remove($id, $o);
+}
+
+function api_v1_installer_scan(array $ctx) {
+	$acct = $ctx['scope'] !== null ? $ctx['scope'] : api_str($ctx['body'], 'account');
+	if ($acct === '')
+		return api_error(400, 'Name the account: {"account": "<user>"}.');
+	if ($ctx['scope'] !== null && ($e = scope_check($ctx['scope'], 'account', $acct)) !== '')
+		return api_error(403, $e);
+	return installer_scan($acct);
+}
+
+function api_v1_installer_job(array $ctx) {
+	$id = (string)$ctx['params']['id'];
+	if ($ctx['scope'] !== null && ($e = api_scope($ctx, 'app_install', $id)))
+		return $e;
+	$j = installer_job_get($ctx['params']['job']);
+	if (!$j || (int)$j['install_id'] !== (int)$id)
+		return api_error(404, "No update '{$ctx['params']['job']}' of this app.");
+	if (in_array($j['status'], array('queued', 'running'), true)) {
+		installer_job_latest($id);           // marks it failed when its unit is gone
+		$j = installer_job_get($j['id']);
+	}
+	return result_ok('', installer_job_public($j, true));
 }
 
 function api_v1_wordpress_tools(array $ctx) {

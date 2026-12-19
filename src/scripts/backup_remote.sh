@@ -101,7 +101,7 @@ fi
 # tokens). defines.php is the older home — the panel has never written it, and an
 # RPM update never rewrites it, so an install that predates that page still has
 # its credentials only there. Settings win; defines.php fills what they leave empty.
-SSH_HOST=''; SSH_USER=''; SSH_PORT=''; SSH_KEY=''; DEST_CFG=''
+SSH_HOST=''; SSH_USER=''; SSH_PORT=''; SSH_KEY=''; DEST_CFG=''; DBMAX_CFG=''
 if [ -r "${DB_FILE}" ]; then
     setting() { ${SQLITE} "${DB_FILE}" "SELECT value FROM settings WHERE name='$1'" 2>/dev/null; }
     SSH_HOST=$(setting backup-remote-host)
@@ -109,6 +109,7 @@ if [ -r "${DB_FILE}" ]; then
     SSH_PORT=$(setting backup-remote-port)
     SSH_KEY=$(setting backup-remote-key)
     DEST_CFG=$(setting backup-remote-dest)
+    DBMAX_CFG=$(setting backup-remote-dbmax)
 fi
 # defines.php is PHP, so read it with sed rather than sourcing it
 if [ -r "${DEFINES}" ]; then
@@ -121,7 +122,9 @@ fi
 [ -n "${SSH_PORT}" ] || SSH_PORT=22
 
 DEST="${DEST_CFG}"
+# the Backup page's "stream databases larger than" (MB); --db-max-mb wins
 DB_MAX_MB=1024
+[[ "${DBMAX_CFG}" =~ ^[0-9]+$ ]] && DB_MAX_MB=${DBMAX_CFG}
 MAX_LOAD=30
 COOL_LOAD=8
 MIN_FREE_KB=''
@@ -313,9 +316,25 @@ for helper in backup.sh backup_server.sh restore.sh; do
     done
 done
 
-# one run at a time: a nightly that overruns must not be joined by the next one
+# one run at a time: a nightly that overruns must not be joined by the next one.
+# A --user run (`reqad backup create <account>`) notes itself in ${LOCK}.user:
+# a nightly that finds one of those holding the lock waits for it instead of
+# giving up the whole night's backup for one account made by hand.
 exec 9>"${LOCK}"
-flock -n 9 || die "another backup_remote.sh run holds ${LOCK}"
+if ! flock -n 9; then
+    if [ ${#ONLY_USERS[@]} -eq 0 ] && [ -s "${LOCK}.user" ]; then
+        log "waiting for the backup of $(head -c 200 "${LOCK}.user") to finish"
+        flock -w 21600 9 || die "a one-account backup still holds ${LOCK} after 6 hours"
+    else
+        die "another backup_remote.sh run holds ${LOCK}"
+    fi
+fi
+if [ ${#ONLY_USERS[@]} -gt 0 ]; then
+    echo "${ONLY_USERS[*]} (pid $$)" > "${LOCK}.user"
+    trap 'rm -f "${LOCK}.user"' EXIT
+else
+    rm -f "${LOCK}.user"
+fi
 
 LOAD=$(awk -F. '{print $1}' /proc/loadavg)
 if [ "${LOAD}" -ge "${MAX_LOAD}" ]; then
@@ -610,6 +629,13 @@ KEEP_MANIFEST=0
 if [ "${DRY}" -eq 0 ] && [ ${#ONLY_USERS[@]} -gt 0 ] && rsh "test -s '${REMOTE_DIR}/MANIFEST.txt'"; then
     KEEP_MANIFEST=1
     log "partial run (--user): kept the existing ${REMOTE_DIR}/MANIFEST.txt"
+    # but its failures go on the "failed" line: this run overwrote those
+    # accounts' archives, and a MANIFEST still saying "none" would offer a
+    # half-written archive as a good one (backup_remote_list() reads that line)
+    if [ ${#FAILED[@]} -gt 0 ]; then
+        rsh "sed -i -E 's/^(failed *: *)(none)?(.*)\$/\\1\\3 ${FAILED[*]}/' '${REMOTE_DIR}/MANIFEST.txt'" \
+            || log "note: could not add the failures to ${REMOTE_DIR}/MANIFEST.txt"
+    fi
 fi
 if [ "${DRY}" -eq 0 ] && [ "${KEEP_MANIFEST}" -eq 0 ]; then
     {

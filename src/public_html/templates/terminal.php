@@ -1,7 +1,9 @@
 <?php
-	// wetty always runs the same entrypoint, so the shell user is chosen here and
-	// handed off via ajax-terminal-target before the iframe is loaded. root is
-	// only offered when root_access=1 (scripts/terminal_target.sh enforces it too).
+	// A shell in the browser as root or as a hosting account: xterm.js
+	// (dist/libs/xtermjs) on a WebSocket to the terminal service
+	// (bin/reqad-terminal, reqad-panel-term.socket). Each connection takes a
+	// single-use ticket from ajax-terminal-open. root is only offered when
+	// root_access=1 (the root helper enforces it too).
 	$root_access = isset($ini['root_access']) ? (int)$ini['root_access'] : 1;
 
 	$term_users = $root_access ? array('root' => 'the whole server') : array();
@@ -9,9 +11,7 @@
 	while ($row = $q->fetchArray())
 		$term_users[$row["user"]] = $row["domain"];
 
-	// wetty is not an RPM dependency, so it may be missing or stopped. Without
-	// this the iframe would just render blank with no explanation.
-	$wetty = wetty_status();
+	$term = terminal_status();
 
 	include('templates/header.php');
 ?>
@@ -58,25 +58,25 @@
 		<? } ?>
 		<div class="card-body" style="padding-bottom:2px;">
 
-		<? if(!$wetty['ok']) { ?>
+		<? if(!$term['ok']) { ?>
 		  <div class="alert alert-warning" role="alert" style="background:#FFE;">
 			<div class="d-flex">
 				<div style="width:55px;">
 					<svg xmlns="http://www.w3.org/2000/svg" class="icon mb-2 text-danger icon-md" width="48" height="48" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"></path><path d="M12 9v2m0 4v.01"></path><path d="M5 19h14a2 2 0 0 0 1.84 -2.75l-7.1 -12.25a2 2 0 0 0 -3.5 0l-7.1 12.25a2 2 0 0 0 1.75 2.75"></path></svg>
 				</div>
 				<div class="flex-fill">
-					<h3 class="text-danger" style="margin-top:6px;margin-bottom:4px;"><?=htmlspecialchars($wetty['title'], ENT_QUOTES, 'UTF-8');?></h3>
-					<div><?=htmlspecialchars($wetty['message'], ENT_QUOTES, 'UTF-8');?></div>
-					<? if($wetty['hint'] != '') { ?>
+					<h3 class="text-danger" style="margin-top:6px;margin-bottom:4px;"><?=htmlspecialchars($term['title'], ENT_QUOTES, 'UTF-8');?></h3>
+					<div><?=htmlspecialchars($term['message'], ENT_QUOTES, 'UTF-8');?></div>
+					<? if($term['hint'] != '') { ?>
 					<div style="margin-top:10px;">
 						Run this on the server as root:
-						<pre style="color:black;margin-top:4px;margin-bottom:0;"><?=htmlspecialchars($wetty['hint'], ENT_QUOTES, 'UTF-8');?></pre>
+						<pre style="color:black;margin-top:4px;margin-bottom:0;"><?=htmlspecialchars($term['hint'], ENT_QUOTES, 'UTF-8');?></pre>
 					</div>
 					<? } ?>
-					<? if($wetty['detail'] != '') { ?>
+					<? if($term['detail'] != '') { ?>
 					<div style="margin-top:10px;">
-						<a href="#" onclick="jQuery('#wetty-detail').toggle();return false;">Show service status</a>
-						<pre id="wetty-detail" style="color:black;display:none;margin-top:4px;margin-bottom:0;"><?=htmlspecialchars($wetty['detail'], ENT_QUOTES, 'UTF-8');?></pre>
+						<a href="#" onclick="jQuery('#term-detail').toggle();return false;">Show service status</a>
+						<pre id="term-detail" style="color:black;display:none;margin-top:4px;margin-bottom:0;"><?=htmlspecialchars($term['detail'], ENT_QUOTES, 'UTF-8');?></pre>
 					</div>
 					<? } ?>
 				</div>
@@ -108,23 +108,22 @@
 		</div>
 
 		<div class="mb-3 row" id="terminal-console" style="display:none;">
-			<div class="col-12 mb-2">
-				<div class="alert alert-info mb-0" role="alert" style="background:#EEF6FF;">
-					<div class="d-flex align-items-center">
-						<div style="width:55px;">
-							<svg xmlns="http://www.w3.org/2000/svg" class="icon mb-2 text-primary icon-md" width="48" height="48" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"></path><path d="M8 9l3 3l-3 3"></path><path d="M13 15l3 0"></path><rect x="3" y="4" width="18" height="16" rx="2"></rect></svg>
-						</div>
-						<div class="flex-fill">
-							Shell as <strong id="terminal-current"></strong>
-						</div>
-						<div>
-							<button type="button" class="btn btn-primary" id="terminal-close">Close &amp; switch user</button>
-						</div>
-					</div>
-				</div>
-			</div>
 			<div class="col-12">
-				<iframe src="" id="console" style="min-height:600px;width:100%;border:4px solid #000;background:#000;"></iframe>
+				<div class="term-bar">
+					<span class="term-state" id="term-state" data-s="wait"><span class="term-dot"></span><span id="term-msg">Connecting…</span></span>
+					<span class="term-who">Shell as <strong id="terminal-current"></strong></span>
+					<span class="term-tools">
+						<button type="button" class="btn btn-sm btn-ghost-light" data-font="-1" title="Smaller text">A-</button>
+						<button type="button" class="btn btn-sm btn-ghost-light" data-font="1" title="Larger text">A+</button>
+						<button type="button" class="btn btn-sm btn-light" id="terminal-again" style="display:none;">Reconnect</button>
+						<button type="button" class="btn btn-sm btn-primary" id="terminal-close">Close &amp; switch user</button>
+					</span>
+				</div>
+				<div id="term-box"></div>
+				<div class="text-muted small mt-2">
+					Copy: select text, then Ctrl+Shift+C (Cmd+C on a Mac). Paste: Ctrl+Shift+V (Cmd+V).
+					Closing the page ends the shell; programs started with nohup, screen or tmux keep running.
+				</div>
 			</div>
 		</div>
 
@@ -133,59 +132,24 @@
 	<?php
     include('templates/footer.php');
 ?>
-<script>
-jQuery(document).ready(function () {
-//	'use strict';
-
-	// The target user must be handed off to wetty before the iframe connects —
-	// shell.sh consumes it on the next connection and refuses without one.
-	jQuery('#terminal-open').on('click', function () {
-		var user = jQuery('#terminal-user').val();
-		var btn = jQuery(this);
-
-		jQuery('#terminal-error').text('');
-		btn.prop('disabled', true);
-
-		jQuery.post('/?ajax=1', { action: 'ajax-terminal-target', user: user }, function (data) {
-			btn.prop('disabled', false);
-			if (!data || !data.ok) {
-				jQuery('#terminal-error').text((data && data.error) ? data.error : 'Could not start the terminal.');
-				return;
-			}
-			jQuery('#terminal-current').text(user);
-			jQuery('#terminal-picker').hide();
-			jQuery('#terminal-console').show();
-			// cache-buster so re-opening always makes a fresh connection
-			jQuery('#console').attr('src', 'https://<?=$_SERVER['HTTP_HOST'];?>/wetty/?t=' + Date.now());
-		}, 'json').fail(function () {
-			btn.prop('disabled', false);
-			jQuery('#terminal-error').text('Could not start the terminal.');
-		});
-	});
-
-	jQuery('#terminal-close').on('click', function (e) {
-		e.preventDefault();
-
-		// Send Ctrl+D first so the shell exits cleanly (and `su` unwinds back to
-		// wetty's own exit) instead of leaving the process to die with the socket.
-		// The iframe is same-origin, and wetty's client exposes window.wetty_term
-		// with .input(data, wasUserInput) — see /root/wetty/src/client/wetty/term.ts.
-		try {
-			var w = document.getElementById('console').contentWindow;
-			if (w && w.wetty_term) w.wetty_term.input('\x04', false);
-		} catch (err) {
-			// cross-origin or not connected yet — just drop the iframe below
-		}
-
-		// give the EOF a moment to reach the shell before tearing the socket down
-		setTimeout(function () {
-			jQuery('#console').attr('src', '');
-			jQuery('#terminal-console').hide();
-			jQuery('#terminal-picker').show();
-		}, 300);
-	});
-
-});
-</script>
+<link rel="stylesheet" href="/dist/libs/xtermjs/css/xterm.css">
+<style>
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 500; font-display: block; src: url(/dist/fonts/JetBrainsMono-Medium.woff2) format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 700; font-display: block; src: url(/dist/fonts/JetBrainsMono-Bold.woff2) format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: italic; font-weight: 500; font-display: block; src: url(/dist/fonts/JetBrainsMono-MediumItalic.woff2) format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: italic; font-weight: 700; font-display: block; src: url(/dist/fonts/JetBrainsMono-BoldItalic.woff2) format('woff2'); }
+.term-bar { display:flex; align-items:center; gap:12px; flex-wrap:wrap; background:#1b2430; color:#cfd8e3; padding:6px 10px; border-radius:6px 6px 0 0; }
+.term-state { display:inline-flex; align-items:center; gap:6px; min-width:140px; }
+.term-dot { width:9px; height:9px; border-radius:50%; background:#f59f00; }
+.term-state[data-s="on"] .term-dot { background:#2fb344; }
+.term-state[data-s="end"] .term-dot { background:#d63939; }
+.term-who strong { color:#fff; }
+.term-tools { margin-left:auto; display:flex; gap:6px; }
+.term-tools .btn-ghost-light { color:#cfd8e3; }
+#term-box { background:#0f151c; padding:6px 0 6px 8px; height:calc(100vh - 290px); min-height:420px; border-radius:0 0 6px 6px; overflow:hidden; }
+</style>
+<script src="/dist/libs/xtermjs/lib/xterm.js"></script>
+<script src="/dist/libs/xtermjs/lib/addon-fit.js"></script>
+<script src="/dist/js/terminal.js?v=<?=@filemtime(_PATH.'/public_html/dist/js/terminal.js');?>"></script>
 </body>
 </html>

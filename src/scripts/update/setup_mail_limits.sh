@@ -51,6 +51,18 @@
 #   defer   451, the sending client keeps it and retries
 #   deny    550, the sender gets a bounce
 #
+# Stolen-password guard (per MAILBOX, i.e. per login, whatever the mode):
+#   REQAD_MAX_IPS / REQAD_IPS_PERIOD      more networks than this sending as
+#                                         one mailbox (a botnet)
+#   REQAD_NEWIP_MAX / REQAD_NEWIP_PERIOD  more recipients than this from a
+#                                         network the mailbox never used
+#   reqad_nohold                          mailboxes never checked
+# Either freezes the message and logs "REQAD HOLD"; `reqad email guard` (cron,
+# every minute; app/functions/mail_guard.php) then lists the mailbox in
+# /etc/exim/reqad_send_hold, which the first rule refuses (550) until its
+# password is changed or the admin releases it. The known networks are
+# /etc/exim/reqad_known_nets, written by the same job from the logs.
+#
 # Usage:  bash /usr/local/reqad/scripts/update/setup_mail_limits.sh [exim.conf]
 #         (no argument = /etc/exim/exim.conf, and exim is reloaded on success)
 #         --remove    take the blocks back out again
@@ -90,6 +102,11 @@ HOURLY=$(macro_now REQAD_MAX_HOURLY)
 FAILURES=$(macro_now REQAD_MAX_FAILURES)
 LOCALMAIL=$(macro_now REQAD_LOCALMAIL)
 EXEMPT=$(sed -n 's/^domainlist[ \t]\+reqad_nolimit[ \t]*=[ \t]*//p' "$TARGET" | head -1)
+MAXIPS=$(macro_now REQAD_MAX_IPS)
+IPSPER=$(macro_now REQAD_IPS_PERIOD)
+NEWIPMAX=$(macro_now REQAD_NEWIP_MAX)
+NEWIPPER=$(macro_now REQAD_NEWIP_PERIOD)
+NOHOLD=$(sed -n 's/^addresslist[ \t]\+reqad_nohold[ \t]*=[ \t]*//p' "$TARGET" | head -1)
 
 # `warn` -- count and log but deliver anyway -- was the original third mode and
 # is retired: `freeze` does the same counting and logging but holds the mail
@@ -101,12 +118,21 @@ case "$LOCALMAIL" in accept|warn|deny)  ;; *) LOCALMAIL=warn ;; esac
 printf '%s' "$HOURLY"   | grep -qxE '[0-9]{1,7}' || HOURLY=200
 printf '%s' "$FAILURES" | grep -qxE '[0-9]{1,7}' || FAILURES=25
 printf '%s' "$EXEMPT"   | grep -qxE '[A-Za-z0-9.:*?+@ _/-]{0,1024}' || EXEMPT=''
+printf '%s' "$MAXIPS"   | grep -qxE '[0-9]{1,3}'     || MAXIPS=4
+printf '%s' "$IPSPER"   | grep -qxE '[0-9]{1,3}[mhd]' || IPSPER=1h
+printf '%s' "$NEWIPMAX" | grep -qxE '[0-9]{1,5}'     || NEWIPMAX=30
+printf '%s' "$NEWIPPER" | grep -qxE '[0-9]{1,3}[mhd]' || NEWIPPER=15m
+printf '%s' "$NOHOLD"   | grep -qxE '[A-Za-z0-9.:*?+@ _/-]{0,1024}' || NOHOLD=''
 
 # ── 1. strip any previous version of our blocks ──────────────────────────────
 # Also eats the blank line that followed each block, so enable -> disable is a
 # byte-identical round trip rather than a slow accumulation of empty lines.
+# A macro of ours the panel wrote OUTSIDE the block (it adds a missing line
+# under "# --- managed by Reqad ---" when the block predates the macro) goes
+# too: exim refuses a macro defined twice. Its value was read above.
 perl -0777 -pe '
   s/^[ \t]*\#\#\# --- Reqad managed \(send-limits[^)]*\) --- \#\#\#\n.*?^[ \t]*\#\#\# --- end Reqad managed \(send-limits[^)]*\) --- \#\#\#\n\n?//gms;
+  s/^(?:REQAD_(?:LIMIT_MODE|MAX_HOURLY|MAX_FAILURES|LOCALMAIL|MAX_IPS|IPS_PERIOD|NEWIP_MAX|NEWIP_PERIOD)[ \t]*=|domainlist[ \t]+reqad_nolimit[ \t]*=|addresslist[ \t]+reqad_nohold[ \t]*=).*\n//gm;
 ' "$TARGET" > "$CAND" || { echo "ERROR: strip failed" >&2; exit 1; }
 
 if [ "$REMOVE" -eq 1 ]; then
@@ -131,11 +157,22 @@ cat > "$MAIN" <<'MAIN_END'
 #   REQAD_LOCALMAIL     accept | warn | deny — mail injected with sendmail(8)
 #                       and unauthenticated relay from the local host
 #   reqad_nolimit       sending domains exempt from all of it
+#   REQAD_MAX_IPS       a mailbox sending from more networks than this in
+#                       REQAD_IPS_PERIOD is frozen and put on hold, 0 = off
+#   REQAD_NEWIP_MAX     a mailbox sending to more recipients than this in
+#                       REQAD_NEWIP_PERIOD from a network it never used is
+#                       frozen and put on hold, 0 = off
+#   reqad_nohold        mailboxes these two never apply to
 REQAD_LIMIT_MODE = @MODE@
 REQAD_MAX_HOURLY = @HOURLY@
 REQAD_MAX_FAILURES = @FAILURES@
 REQAD_LOCALMAIL = @LOCALMAIL@
 domainlist reqad_nolimit = @EXEMPT@
+REQAD_MAX_IPS = @MAXIPS@
+REQAD_IPS_PERIOD = @IPSPER@
+REQAD_NEWIP_MAX = @NEWIPMAX@
+REQAD_NEWIP_PERIOD = @NEWIPPER@
+addresslist reqad_nohold = @NOHOLD@
 acl_not_smtp = acl_reqad_notsmtp
 event_action = ${if match{$event_name}{\N^msg:fail:\N}{${acl{acl_reqad_fail}}}}
 ### --- end Reqad managed (send-limits) --- ###
@@ -145,7 +182,9 @@ MAIN_END
 # the preserved values afterwards. Each has been validated above, so none of
 # them can carry a sed metacharacter.
 sed -i -e "s|@MODE@|$MODE|" -e "s|@HOURLY@|$HOURLY|" -e "s|@FAILURES@|$FAILURES|" \
-       -e "s|@LOCALMAIL@|$LOCALMAIL|" -e "s|@EXEMPT@|$EXEMPT|" "$MAIN"
+       -e "s|@LOCALMAIL@|$LOCALMAIL|" -e "s|@EXEMPT@|$EXEMPT|" \
+       -e "s|@MAXIPS@|$MAXIPS|" -e "s|@IPSPER@|$IPSPER|" -e "s|@NEWIPMAX@|$NEWIPMAX|" \
+       -e "s|@NEWIPPER@|$NEWIPPER|" -e "s|@NOHOLD@|$NOHOLD|" "$MAIN"
 
 # An event_action already in use is not ours to take over — it would silently
 # stop whatever it was doing. Same for acl_not_smtp.
@@ -187,6 +226,64 @@ cat > "$RCPT" <<'RCPT_END'
                                       {${domain:$authenticated_id}}\
                                       {$sender_address_domain}}}
           set acl_m_exempt  = ${if match_domain{$acl_m_senddom}{+reqad_nolimit}{yes}{no}}
+
+  # Stolen passwords. Counted per MAILBOX (the login), never per envelope
+  # sender. Two signs:
+  #   - it sends from more networks than REQAD_MAX_IPS in REQAD_IPS_PERIOD
+  #     (a botnet: each message from another country);
+  #   - it sends to more than REQAD_NEWIP_MAX recipients in REQAD_NEWIP_PERIOD
+  #     from a network it never used before. The networks it used are in
+  #     /etc/exim/reqad_known_nets ("address: net,net", written by
+  #     `reqad email guard` from the logs: networks first used more than a
+  #     day ago). A mailbox not in the file has no history yet: not checked.
+  # A network is the /24 of an IPv4 address, the /64 of an IPv6 one, so a
+  # phone moving around its carrier's pool stays one. It is written without
+  # its "/len" (1.2.3.0, 2a02.2f0c.0000.0001.0000.0000.0000.0000: ${mask}
+  # gives IPv6 with dots): ratelimit splits its options on "/", so a
+  # unique=1.2.3.0/24 counts 1.2.3.0 and pastes "24" into the key. The server's own addresses (webmail, sites sending with
+  # PHPMailer) never count. Either sign freezes the message - nothing is lost
+  # if it was the owner - and logs "REQAD HOLD"; `reqad email guard` (cron,
+  # every minute) then lists the mailbox in /etc/exim/reqad_send_hold, tells
+  # the admin, and the deny below refuses its mail until its password is
+  # changed or the admin releases it. Both lookups are guarded with exists:
+  # lsearch on a missing file is an expansion error, which would defer ALL
+  # submissions.
+  warn    authenticated = *
+          set acl_m_mbox  = ${if match{$authenticated_id}{@}{${lc:$authenticated_id}}{}}
+          set acl_m_mnet  = ${sg{${if isip4{$sender_host_address}{${mask:$sender_host_address/24}}\
+                              {${if isip6{$sender_host_address}{${mask:$sender_host_address/64}}{}}}}}{\N/.*$\N}{}}
+          set acl_m_guard = ${if or{{eq{$acl_m_mbox}{}}{eq{$acl_m_mnet}{}}{eq{$acl_m_exempt}{yes}}\
+                                    {match_address{$acl_m_mbox}{+reqad_nohold}}}{no}{yes}}
+
+  deny    authenticated = *
+          condition   = ${if def:acl_m_mbox}
+          condition   = ${if exists{/etc/exim/reqad_send_hold}\
+                          {${lookup{$acl_m_mbox}lsearch{/etc/exim/reqad_send_hold}{yes}{no}}}{no}}
+          message     = Sending from $acl_m_mbox is on hold because its password may be known to someone else. Set a new password for it in your hosting panel, or ask your hosting provider.
+          log_message = REQAD HOLD refused: $acl_m_mbox is on hold
+
+  # The unique= counter adds a network only the first time it is seen in the
+  # period, so the rate is "different networks", and /strict keeps counting
+  # while over: every later message from a new network is frozen too, until
+  # the hold above takes over.
+  warn    authenticated = *
+          condition   = ${if eq{$acl_m_guard}{yes}}
+          condition   = ${if >{REQAD_MAX_IPS}{0}}
+          !hosts      = <; @[] ; 127.0.0.1 ; ::1
+          ratelimit   = REQAD_MAX_IPS / REQAD_IPS_PERIOD / strict / per_rcpt / unique=$acl_m_mnet / ips-$acl_m_mbox
+          control     = freeze
+          log_message = REQAD HOLD ips: $acl_m_mbox sent from more than REQAD_MAX_IPS networks in REQAD_IPS_PERIOD, now from $sender_host_address (rate $sender_rate), frozen
+
+  warn    authenticated = *
+          condition   = ${if eq{$acl_m_guard}{yes}}
+          condition   = ${if >{REQAD_NEWIP_MAX}{0}}
+          !hosts      = <; @[] ; 127.0.0.1 ; ::1
+          condition   = ${if exists{/etc/exim/reqad_known_nets}\
+                          {${lookup{$acl_m_mbox}lsearch{/etc/exim/reqad_known_nets}\
+                            {${if inlist{$acl_m_mnet}{<, $value}{no}{yes}}}{no}}}{no}}
+          ratelimit   = REQAD_NEWIP_MAX / REQAD_NEWIP_PERIOD / strict / per_rcpt / newip-$acl_m_mbox-$acl_m_mnet
+          control     = freeze
+          log_message = REQAD HOLD newip: $acl_m_mbox sent to more than REQAD_NEWIP_MAX recipients in REQAD_NEWIP_PERIOD from $sender_host_address, a network it never used before (rate $sender_rate), frozen
 
   # Exactly ONE of the next three runs, chosen by the mode macro, and it both
   # counts this recipient and decides what to do about it.
@@ -333,7 +430,9 @@ acl_reqad_notsmtp:
   #
   # Enforced here rather than with disable_functions or sendmail_path in the
   # PHP pools, because no application can route around exim.
-  accept  condition = ${if match{$sender_ident}{\N^(root|exim|mailnull|reqad|nobody)$\N}}
+  # reqadlist = the mailing list engine (bin/reqad-mailing-list) sending a
+  # list's posts and notices.
+  accept  condition = ${if match{$sender_ident}{\N^(root|exim|mailnull|reqad|reqadlist|nobody)$\N}}
 
   deny    condition   = ${if eq{REQAD_LOCALMAIL}{deny}}
           message     = Direct mail submission is disabled on this server. Send through authenticated SMTP on localhost port 587.
@@ -357,7 +456,9 @@ awk -v anchor="$ACL_ANCHOR" -v bf="$ACLS" '
 
 # ── 5. post-conditions ───────────────────────────────────────────────────────
 for want in '^REQAD_MAX_HOURLY = ' '^REQAD_MAX_FAILURES = ' '^REQAD_LIMIT_MODE = ' \
-            '^REQAD_LOCALMAIL = ' '^acl_reqad_fail:$' '^acl_reqad_notsmtp:$' \
+            '^REQAD_LOCALMAIL = ' '^REQAD_MAX_IPS = ' '^REQAD_NEWIP_MAX = ' \
+            '^REQAD_IPS_PERIOD = ' '^REQAD_NEWIP_PERIOD = ' '^addresslist reqad_nohold = ' \
+            '^acl_reqad_fail:$' '^acl_reqad_notsmtp:$' \
             '^event_action = ' '^acl_not_smtp = '; do
     grep -qE "$want" "$CAND" || { echo "ERROR: expected '$want' missing from candidate config" >&2; exit 1; }
 done

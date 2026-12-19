@@ -7,8 +7,10 @@
  *
  * Naming: a database and its user are always prefixed with the owning hosting
  * account, "<account>_<name>". Callers pass the short name; the prefix is added
- * here. Names reach MySQL as bare identifiers, where no quoting makes an
- * arbitrary string safe, so they are gated with valid_mysql_identifier().
+ * here. User names reach MySQL as bare identifiers, where no quoting makes an
+ * arbitrary string safe, so they are gated with valid_mysql_identifier();
+ * database names (which may hold dashes, valid_mysql_db_name()) only ever go
+ * in backquotes, string literals or escapeshellarg().
  *
  * Ownership: the prefix, or -- for a database without one (imported, made in
  * phpMyAdmin) -- an assignment in the db_owners table (db/1035.sql). Either
@@ -62,7 +64,7 @@ function database_list($account = '') {
 	$users = array();
 	foreach ($grant_rows as $line) {
 		list($dbn, $u, $h) = array_pad(explode("\t", $line), 3, '');
-		if (strpos($u, database_pma_prefix()) === 0)    // phpMyAdmin logins of the account panel
+		if (database_hidden_user($u))    // the panel's own logins: phpMyAdmin of the account panel, imports
 			continue;
 		$users[database_grant_name($dbn)][] = $u.'@'.$h;
 	}
@@ -218,8 +220,8 @@ function database_create(array $o) {
 
 	if ($account === '' || $dbname === '' || ($with_user && strlen($password) < 8))
 		return result_error("Missing account, database name or password (8+ characters).");
-	if (!valid_mysql_identifier($dbname))
-		return result_error("Database name may only contain letters, numbers and underscores.");
+	if (!valid_mysql_db_name($dbname))
+		return result_error("Database name may only contain letters, numbers, underscores and dashes.");
 	if ($with_user && !valid_mysql_identifier($dbuser))
 		return result_error("Database user may only contain letters, numbers and underscores.");
 	if ($grant !== '' && !valid_mysql_identifier($grant))
@@ -290,7 +292,7 @@ function database_delete($database) {
 	$database = trim((string)$database);
 	if ($database === '')
 		return result_error("Database is empty (missing).");
-	if (!valid_mysql_identifier($database) || in_array($database, database_system_schemas(), true))
+	if (!valid_mysql_db_name($database) || in_array($database, database_system_schemas(), true))
 		return result_error("Invalid database name.");
 	if (!in_array($database, mysql_rows('SHOW DATABASES'), true))
 		return result_error("Database $database does not exist.");
@@ -703,7 +705,7 @@ function database_grant($user, $database, $access) {
 	$database = trim((string)$database);
 	if (!valid_mysql_identifier($user))
 		return result_error("Invalid database user.");
-	if (!valid_mysql_identifier($database) || in_array($database, database_system_schemas(), true))
+	if (!valid_mysql_db_name($database) || in_array($database, database_system_schemas(), true))
 		return result_error("Invalid database name.");
 	if ($access !== 'none' && $access !== 'all')
 		return result_error("The access must be all or none.");
@@ -764,7 +766,7 @@ function database_remote_status() {
 
 /* the checks both add and remove need: array($ip, $owner) or a result_error() */
 function database_remote_args($user, $database, $ip) {
-	if (!valid_mysql_identifier($user) || !valid_mysql_identifier($database) || in_array($database, database_system_schemas(), true))
+	if (!valid_mysql_identifier($user) || !valid_mysql_db_name($database) || in_array($database, database_system_schemas(), true))
 		return result_error("Invalid database or user.");
 	$ip = db_remote_normalize_ip($ip);
 	if ($ip === false)
@@ -896,7 +898,7 @@ function database_pma_open($account, $session_id, $database = '') {
 	if (!database_pma_ready())
 		return result_error('phpMyAdmin from the account panel needs the Reqad database migration 1047.');
 	$database = (string)$database;
-	if ($database !== '' && (!valid_mysql_identifier($database) || database_owner($database) !== $account))
+	if ($database !== '' && (!valid_mysql_db_name($database) || database_owner($database) !== $account))
 		return result_error("Database $database does not exist.");
 	database_pma_purge();
 
@@ -981,7 +983,7 @@ function database_pma_purge() {
 /* A database the account just made: its open phpMyAdmin logins may use it. */
 function database_pma_grant_new($account, $database) {
 	global $db;
-	if (!database_pma_ready() || !valid_mysql_identifier($database))
+	if (!database_pma_ready() || !valid_mysql_db_name($database))
 		return;
 	$st = $db->prepare('SELECT user FROM sql_logins WHERE account = :a');
 	$st->bindValue(':a', (string)$account, SQLITE3_TEXT);

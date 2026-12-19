@@ -38,10 +38,13 @@ function scope_types() {
 		'email_filter'   => 'email filter id (domain filters only)',
 		'cron'           => 'crontab owner (system user)',
 		'ssh_key'        => 'authorized_keys owner (system user)',
+		'protected_dir'  => 'owner of the password protected folders (system user)',
 		'backup_exclude' => 'backup exclude id',
 		'health_item'    => 'health item id (check:account:subject)',
 		'deployment'     => 'deployment id or its domain',
 		'app'            => 'app id or its domain',
+		'app_install'    => 'app installer install id',
+		'mailing_list'   => 'mailing list address (name@domain) or id',
 	);
 }
 
@@ -127,6 +130,7 @@ function scope_owns($account, $type, $id) {
 
 	case 'cron':
 	case 'ssh_key':
+	case 'protected_dir':
 		return $id === $account;
 
 	case 'backup_exclude':
@@ -146,6 +150,15 @@ function scope_owns($account, $type, $id) {
 	case 'app':
 		$r = app_get($id);
 		return $r && $r['account'] === $account;
+
+	case 'app_install':
+		$r = installer_get($id);
+		return $r && $r['account'] === $account;
+
+	case 'mailing_list':
+		/* the list's domain decides, as for a mailbox */
+		$r = function_exists('mailing_list_get') ? mailing_list_get($id) : null;
+		return $r && scope_domain_owner($r['domain']) === $account;
 	}
 	return false;
 }
@@ -178,6 +191,7 @@ function scope_resource_account($type, $id) {
 		return (string)database_owner($id);
 	case 'cron':
 	case 'ssh_key':
+	case 'protected_dir':
 		return account_get($db, $id) ? $id : '';
 	case 'health_item':
 		$r = health_item_get($db, $id);
@@ -188,6 +202,12 @@ function scope_resource_account($type, $id) {
 	case 'app':
 		$r = app_get($id);
 		return $r ? (string)$r['account'] : '';
+	case 'app_install':
+		$r = installer_get($id);
+		return $r ? (string)$r['account'] : '';
+	case 'mailing_list':
+		$r = function_exists('mailing_list_get') ? mailing_list_get($id) : null;
+		return $r ? scope_domain_owner($r['domain']) : '';
 	}
 	return null;
 }
@@ -233,8 +253,8 @@ function scope_check($scope, $type, $id) {
 	$what = array('db' => 'Database', 'dbuser' => 'Database user', 'mailbox' => 'Mailbox', 'forwarder' => 'Forwarder',
 	              'domain' => 'Domain', 'alias' => 'Alias domain', 'addon' => 'Addon domain', 'account' => 'Account',
 	              'autoresponder' => 'Autoresponder', 'email_filter' => 'Email filter', 'cron' => 'Cron job',
-	              'ssh_key' => 'SSH key', 'backup_exclude' => 'Backup exclude', 'health_item' => 'Health item',
-	              'deployment' => 'Deployment', 'app' => 'App');
+	              'ssh_key' => 'SSH key', 'protected_dir' => 'Password protected folder', 'backup_exclude' => 'Backup exclude', 'health_item' => 'Health item',
+	              'deployment' => 'Deployment', 'app' => 'App', 'app_install' => 'Installed app');
 	return ($what[$type] ?? 'Resource')." '$id' does not belong to account $scope.";
 }
 
@@ -247,7 +267,8 @@ function scope_result($scope, $type, $id) {
 /*
  * May $account create one more $resource? '' = yes, else the reason.
  * Resources: account (with $account = '' - a new account), database, dbuser,
- * mailbox, forwarder, autoresponder, alias, addon, cron, ssh_key, deployment, app.
+ * mailbox, forwarder, autoresponder, alias, addon, cron, ssh_key, deployment, app,
+ * protected_dir, app_install (the app installer: context app, domain, path).
  * $context carries what is being created (name, domain, ...); for addon the
  * domain lets a package count a subdomain of the account's own domains apart.
  *

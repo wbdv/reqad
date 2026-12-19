@@ -78,6 +78,7 @@ add_key_if_missing "reqad" "backupdb"    "0"
 add_key_if_missing "reqad" "terminal"    "0"
 add_key_if_missing "reqad" "root_access" "1"
 add_key_if_missing "reqad" "wptoolkit"   "1"
+add_key_if_missing "reqad" "app_installer" "1" # app installer (Joomla, Drupal, Nextcloud...); missing = on, written so it can be found
 add_key_if_missing "reqad" "transfer"    "0"
 add_key_if_missing "reqad" "filemanager" "1"
 add_key_if_missing "reqad" "filemanager_compression" "1"   # file manager: Compress and download

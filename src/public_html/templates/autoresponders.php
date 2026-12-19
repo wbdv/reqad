@@ -70,13 +70,13 @@
 					if(!mailbox_exists($ar['user'], $ar['domain'])) {
 						$status = '<span class="badge bg-danger" title="There is no such mailbox on this server, so nothing is ever delivered and the autoresponder cannot fire.">No mailbox</span>';
 					} elseif($date_from == '' && $date_to == '') {
-						$status = '<span class="badge bg-success">Active</span>';
+						$status = '<span class="badge bg-green-lt border">Active</span>';
 					} elseif($date_from != '' && $date_from > $today) {
-						$status = '<span class="badge bg-warning text-dark">Scheduled</span>';
+						$status = '<span class="badge bg-purple-lt border">Scheduled</span>';
 					} elseif($date_to != '' && $date_to < $today) {
-						$status = '<span class="badge bg-secondary">Expired</span>';
+						$status = '<span class="badge bg-orange-lt border">Expired</span>';
 					} else {
-						$status = '<span class="badge bg-success">Active</span>';
+						$status = '<span class="badge bg-green-lt border">Active</span>';
 					}
                 ?>
                   <tr>
@@ -94,6 +94,7 @@
                           data-domain="<?=htmlspecialchars($ar['domain']);?>"
                           data-subject="<?=htmlspecialchars($ar['subject']);?>"
                           data-message="<?=htmlspecialchars($ar['message']);?>"
+                          data-formatted="<?=($ar['html'] ?? '') !== '' ? '1' : '';?>"
                           data-date-from="<?=htmlspecialchars($ar['date_from']);?>"
                           data-date-to="<?=htmlspecialchars($ar['date_to']);?>">Edit</a>
                         <a href="#" class="btn btn-white btn-md"
@@ -202,6 +203,7 @@
             <label class="form-label">Message body</label>
             <textarea class="form-control" name="message" id="ar-edit-message" rows="5" required></textarea>
             <div class="invalid-feedback">Please enter a message.</div>
+            <small class="form-text text-warning d-block" id="ar-edit-formatted" hidden>This reply was formatted in the account panel (colors, fonts, links). Its text is shown here: left as it is, the formatting stays; changed here, the reply becomes plain text.</small>
             <small class="form-text text-muted"><code>%subject%</code> works here too.</small>
           </div>
           <div class="row">
@@ -352,6 +354,7 @@ jQuery(document).ready(function () {
     $('#ar-edit-email-title').text(user + '@' + domain);
     $('#ar-edit-subject').val(subject);
     $('#ar-edit-message').val(message);
+    $('#ar-edit-formatted').prop('hidden', btn.getAttribute('data-formatted') !== '1');
     $('#ar-edit-date-from').val(dfrom);
     $('#ar-edit-date-to').val(dto);
   });

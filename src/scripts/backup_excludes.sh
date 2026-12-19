@@ -158,7 +158,7 @@ dbs)
 	valid_user "${U}" || die "invalid user"
 	valid_scope "${SC}" || die "scope must be nightly or manual"
 	"${SQLITE[@]}" "${DB_FILE}" "SELECT pattern FROM backup_excludes WHERE kind='db' AND user='${U}' AND scope IN ('both','${SC}')" 2>/dev/null \
-		| grep -E '^[A-Za-z0-9_]{1,64}$'
+		| grep -E '^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$'
 	;;
 
 build)

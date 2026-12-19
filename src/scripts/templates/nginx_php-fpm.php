@@ -60,6 +60,8 @@ server {
    	autoindex   off;
    	index       index.php index.html index.htm;
 '.(is_file('/etc/nginx/reqad-error-pages.conf') ? '   	include /etc/nginx/reqad-error-pages.conf;
+' : '').''.(is_file('/etc/nginx/reqad-mailing-lists.conf') ? '    # Mailing list pages (/mailman/, /pipermail/)
+    include /etc/nginx/reqad-mailing-lists.conf;
 ' : '').'
     # Rocket-Nginx configuration
     # include rocket-nginx/conf.d/default.conf;
@@ -92,6 +94,17 @@ server {
         # Instruction files of AI coding assistants (CLAUDE.md, AGENTS.md, GEMINI.md)
         location ~* /(claude[^/]*|agents|gemini)\.md$ {
             return 404;
+        }
+
+        # PHP error logs and php.ini files left in site folders
+        location ~ /(error_log|php\.ini)$ {
+            deny all;
+        }
+
+        # WooCommerce downloadable product files: only through the WooCommerce
+        # download link (X-Accel-Redirect or Force downloads), never straight off the disk
+        location ~* /wp-content/uploads/woocommerce_uploads/ {
+            internal;
         }
 
         # Deny access to any files with a .php extension in the uploads directory
@@ -194,7 +207,7 @@ php_admin_value[upload_tmp_dir] = "/home/'.$user.'/tmp"
 php_admin_value[memory_limit] = 2048M
 php_value[session.save_handler] = files
 php_value[session.save_path] = "/home/'.$user.'/tmp"
-php_value[soap.wsdl_cache_dir]  = /var/lib/php/wsdlcache
+php_value[soap.wsdl_cache_dir] = "/home/'.$user.'/tmp"
 ';
 
 if(!is_file($phpfpm_file)) {

@@ -17,7 +17,7 @@
 # server that already runs Reqad (the form sees that; on the command line pass
 # --addons-only) to add what is missing: every step skips what is already there.
 
-VERSION='0.2.1 - Oct 30, 2026'
+VERSION='0.2.7 - Dec 18, 2026'
 
 REPO="${REQAD_REPO:-https://repo.reqad.net}"
 REPO="${REPO%/}"
@@ -38,12 +38,19 @@ GREY='\033[0;90m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-TEMPLATES=(nginx_php-fpm apache_modphp nginx_apache_php-fpm)
-TEMPLATE_LABELS=('nginx + fpm' 'apache + mod_php' 'nginx + apache')
-PHP_VERSIONS=(7.4 8.2 8.3 8.4 8.5)
+TEMPLATES=(nginx_php-fpm apache_phpfpm apache_modphp nginx_apache_php-fpm)
+# The form shows the template as two lines: the web server, then (for Apache
+# alone) what runs PHP. With nginx in front PHP always runs in PHP-FPM.
+HANDLER_LABELS=('PHP-FPM' 'mod_php')
+PHP_HANDLER='PHP-FPM'
+# Default PHP of new sites. 7.4 is end of life: not offered as the default
+# (it can still be added next to it, with More PHP / --php-extra).
+PHP_VERSIONS=(8.2 8.3 8.4 8.5 8.6)
 # What PHP Settings > Install PHP offers (php_installable_versions() in
-# app/functions/php.php; 5.4 is an EL8 build of the premium repository)
-PHP_EXTRA_VERSIONS=(5.6 7.2 7.3 7.4 8.0 8.1 8.2 8.3 8.4 8.5)
+# app/functions/php.php). EL8 only: 5.4 / 5.5 are EL8 builds of the premium
+# repository, and Remi has 7.0 - 7.3 for EL8 but not for EL9.
+PHP_EXTRA_VERSIONS=(5.4 5.5 5.6 7.0 7.1 7.2 7.3 7.4 8.0 8.1 8.2 8.3 8.4 8.5 8.6)
+PHP_EL8_ONLY=(5.4 5.5 7.0 7.1 7.2 7.3)
 CLAMAV_MODES=(none tag deny)
 
 # Base system
@@ -63,7 +70,11 @@ BASE_SCRIPT=''
 # Add-ons: 1 = install
 A_ACCOUNT=1
 A_HOSTING=1
+A_RESELLER=1
 A_MODSEC=1
+# ModSecurity follows the web server unless chosen (--modsecurity, --no-modsecurity
+# or its line on the form): on with nginx in front, off with Apache alone
+A_MODSEC_GIVEN=0
 A_FTP=1
 A_CLAMAV=1
 A_WIREGUARD=0
@@ -105,11 +116,12 @@ defaults for anything not specified.
 Base system:
   --template NAME      web server stack                              (default nginx_php-fpm)
                          nginx_php-fpm         nginx + PHP-FPM
+                         apache_phpfpm         Apache + PHP-FPM
                          apache_modphp         Apache + mod_php
                          nginx_apache_php-fpm  Apache behind nginx (needs Hosting Pro)
-  --php VERSION        default PHP: ${PHP_VERSIONS[*]}                  (default 8.3)
+  --php VERSION        default PHP: ${PHP_VERSIONS[*]}              (default 8.3)
   --php-extra LIST     more PHP versions next to it, e.g. 7.4,8.4
-                       (${PHP_EXTRA_VERSIONS[*]}; 5.4 on EL8)
+                       (${PHP_EXTRA_VERSIONS[*]}; ${PHP_EL8_ONLY[*]} on EL8 only)
   --remi-local         take Remi's PHP packages from the copy on repo.reqad.net/remi/
                        instead of Remi's public mirrors                (default: mirrors)
   --no-email           no mail server (exim/dovecot); ClamAV is then left out too
@@ -123,7 +135,9 @@ Base system:
 Add-ons (installed unless left out):
   --no-account-panel   the account panel on port 2083            (reqad-account)
   --no-hosting-pro     hosting packages, quotas, extra IPs       (reqad-hosting-pro)
-  --no-modsecurity     web application firewall, nginx only      (reqad-modsecurity)
+  --no-reseller        reseller panel on port 2085               (reqad-reseller,
+                       needs the account panel and Hosting Pro)
+  --no-modsecurity     web application firewall with nginx       (reqad-modsecurity)
   --no-pureftpd        FTP accounts with Pure-FTPd               (reqad-pureftpd)
   --no-clamav          virus scanning of mail                    (reqad-clamav)
   --clamav-scan MODE   how exim uses it: tag | deny | none       (default none: set it on the Email page)
@@ -133,6 +147,8 @@ Add-ons (installed only when asked for):
   --minecraft          a Minecraft Java server                   (reqad-minecraft)
   --imunifyav          malware scanner for the accounts' files   (reqad-imunifyav +
                        CloudLinux's free ImunifyAV, ~512 MB of memory)
+  --modsecurity        web application firewall with Apache +    (mod_security +
+                       PHP-FPM (with nginx it comes anyway)      reqad-modsecurity)
 
 Features (switched on unless left out; each is then turned on in Settings):
   --no-api             REST API
@@ -200,7 +216,7 @@ parse_args() {
                 TEMPLATE=$2; TEMPLATE_GIVEN=1; shift 2 ;;
             --php)
                 [ $# -ge 2 ] || die "--php needs a value"
-                in_list "$2" "${PHP_VERSIONS[@]}" || die "invalid --php '$2'\n        valid: ${PHP_VERSIONS[*]}"
+                in_list "$2" "${PHP_VERSIONS[@]}" || die "invalid --php '$2'\n        valid: ${PHP_VERSIONS[*]} (older versions: --php-extra)"
                 PHP_VERSION=$2; shift 2 ;;
             --php-extra)
                 [ $# -ge 2 ] || die "--php-extra needs a list, e.g. 7.4,8.4"
@@ -228,7 +244,9 @@ parse_args() {
 
             --no-account-panel) A_ACCOUNT=0; shift ;;
             --no-hosting-pro)   A_HOSTING=0; shift ;;
-            --no-modsecurity)   A_MODSEC=0; shift ;;
+            --no-reseller)      A_RESELLER=0; shift ;;
+            --modsecurity)      A_MODSEC=1; A_MODSEC_GIVEN=1; shift ;;
+            --no-modsecurity)   A_MODSEC=0; A_MODSEC_GIVEN=1; shift ;;
             --no-pureftpd)      A_FTP=0; shift ;;
             --no-clamav)        A_CLAMAV=0; shift ;;
             --clamav-scan)
@@ -262,12 +280,34 @@ parse_args() {
     if [ "$TEMPLATE" == "nginx_apache_php-fpm" ] && [ "$A_HOSTING" -eq 0 ]; then
         die "--template nginx_apache_php-fpm needs Hosting Pro (leave out --no-hosting-pro)"
     fi
+    if [ "$TEMPLATE" == "apache_modphp" ] && [ "$A_MODSEC_GIVEN" -eq 1 ] && [ "$A_MODSEC" -eq 1 ]; then
+        die "--modsecurity does not work with apache_modphp (use apache_phpfpm)"
+    fi
+    modsec_default
     local v
     for v in $PHP_EXTRA; do
-        in_list "$v" "${PHP_EXTRA_VERSIONS[@]}" 5.4 \
-            || die "invalid --php-extra version '$v'\n        valid: ${PHP_EXTRA_VERSIONS[*]} (5.4 on EL8)"
+        in_list "$v" "${PHP_EXTRA_VERSIONS[@]}" \
+            || die "invalid --php-extra version '$v'\n        valid: ${PHP_EXTRA_VERSIONS[*]} (${PHP_EL8_ONLY[*]} on EL8 only)"
     done
     return 0
+}
+
+# ModSecurity's default when it was not chosen: on with nginx in front of the
+# sites, off with Apache alone (mod_security from AppStream, only when asked
+# for), never with mod_php (its workers become the account). An add-on that is
+# here already stays.
+modsec_default() {
+    if [ "$TEMPLATE" == "apache_modphp" ] && [ -z "$I_MODSEC" ]; then
+        A_MODSEC=0
+    elif [ "$A_MODSEC_GIVEN" -eq 0 ]; then
+        if [ -n "$I_MODSEC" ]; then
+            A_MODSEC=1
+        elif [ "${TEMPLATE#apache_}" != "$TEMPLATE" ]; then
+            A_MODSEC=0
+        else
+            A_MODSEC=1
+        fi
+    fi
 }
 
 #=[ checks ]===========================================================================================================
@@ -282,7 +322,7 @@ detect_platform() {
     esac
     local v
     for v in $PHP_EXTRA; do
-        [ "$v" != "5.4" ] || [ "$EL" -eq 8 ] || die "PHP 5.4 is built for EL8 only"
+        [ "$EL" -eq 8 ] || ! in_list "$v" "${PHP_EL8_ONLY[@]}" || die "PHP ${v} is available on EL8 only"
     done
     # In a subshell: /etc/os-release would overwrite this script's $VERSION
     OS_PRETTY=$( . /etc/os-release 2>/dev/null; echo "$PRETTY_NAME" )
@@ -343,7 +383,7 @@ say() {
     printf "%-36s" "$1"
     case $2 in
         DONE|OK)  echo -e "[ ${GREEN}$2${NC} ]${3:+ ${GREY}$3${NC}}" ;;
-        SKIPPED)  echo -e "[ ${YELLOW}$2${NC} ]${3:+ ${GREY}$3${NC}}" ;;
+        SKIPPED|WARNING) echo -e "[ ${YELLOW}$2${NC} ]${3:+ ${GREY}$3${NC}}" ;;
         *)        echo -e "[ ${RED}$2${NC} ]${3:+ ${GREY}$3${NC}}" ;;
     esac
 }
@@ -557,18 +597,13 @@ ui_caps() {
     ui_layout
 }
 
-# 74 columns: the label column (17) plus the widest row, the web server chips
-# (55). A narrower terminal gets shorter chip labels.
+# 74 columns: the label column (17) plus room for the widest rows (notes after
+# a value, the PHP version chips).
 ui_size() {
     UI_LINES=$(cap lines); [ -n "$UI_LINES" ] || UI_LINES=24
     UI_COLS=$(cap cols);   [ -n "$UI_COLS" ]  || UI_COLS=80
     BOX_W=74
     [ "$UI_COLS" -lt 78 ] && BOX_W=$(( UI_COLS - 4 ))
-    if [ "$BOX_W" -ge 74 ]; then
-        TEMPLATE_LABELS=('nginx + fpm' 'apache + mod_php' 'nginx + apache')
-    else
-        TEMPLATE_LABELS=('nginx' 'apache' 'nginx+apache')
-    fi
 }
 
 ui_cup_cache() {
@@ -725,8 +760,8 @@ _segments() {
 # The form's lines, top to bottom. h:<x> is a section title. The Start button
 # is cursor value ${#ITEMS[@]}, below the scrolling part.
 ITEMS=(
-    h:base base template php phpx remi email sshport sshkey tz adminmail skipupd
-    h:addons account hosting modsec ftp clamav clamscan imav wireguard minecraft
+    h:base base template phpmode php phpx remi email sshport sshkey tz adminmail skipupd
+    h:addons account hosting reseller modsec ftp clamav clamscan imav wireguard minecraft
     h:features api mcp deploy dnscluster
 )
 N_ITEMS=${#ITEMS[@]}
@@ -816,6 +851,7 @@ form_init() {
         remi_is_local && { REMI_DONE=1; REMI_LOCAL=1; }
         rpm -q --quiet reqad-account      && { I_ACCOUNT=1;   A_ACCOUNT=1; }
         rpm -q --quiet reqad-hosting-pro  && { I_HOSTING=1;   A_HOSTING=1; }
+        rpm -q --quiet reqad-reseller     && { I_RESELLER=1;  A_RESELLER=1; }
         rpm -q --quiet reqad-modsecurity  && { I_MODSEC=1;    A_MODSEC=1; }
         rpm -q --quiet reqad-pureftpd     && { I_FTP=1;       A_FTP=1; }
         rpm -q --quiet reqad-clamav       && { I_CLAMAV=1;    A_CLAMAV=1; }
@@ -823,6 +859,7 @@ form_init() {
         rpm -q --quiet reqad-minecraft    && { I_MINECRAFT=1; A_MINECRAFT=1; }
         rpm -q --quiet reqad-imunifyav    && { I_IMAV=1;      A_IMAV=1; }
         [ "$(ini_get dnscluster)" == "1" ] && F_DNSCLUSTER=1
+        modsec_default
     fi
     cursor=0
     form_move 1
@@ -835,6 +872,7 @@ _item_var() {
         skipupd)    R_VAR=SKIP_UPDATE ;;
         account)    R_VAR=A_ACCOUNT ;;
         hosting)    R_VAR=A_HOSTING ;;
+        reseller)   R_VAR=A_RESELLER ;;
         modsec)     R_VAR=A_MODSEC ;;
         ftp)        R_VAR=A_FTP ;;
         clamav)     R_VAR=A_CLAMAV ;;
@@ -854,6 +892,7 @@ _item_installed() {
     case $1 in
         account)   [ -n "$I_ACCOUNT" ] ;;
         hosting)   [ -n "$I_HOSTING" ] ;;
+        reseller)  [ -n "$I_RESELLER" ] ;;
         modsec)    [ -n "$I_MODSEC" ] ;;
         ftp)       [ -n "$I_FTP" ] ;;
         clamav)    [ -n "$I_CLAMAV" ] ;;
@@ -869,7 +908,8 @@ _item_off() {
     case $1 in
         h:*|base) return 0 ;;
         php|email|sshport|sshkey|tz|adminmail|skipupd) [ "$ADDONS_ONLY" -eq 1 ] ;;
-        template)  [ "${#TEMPLATE_CHOICES[@]}" -le 1 ] ;;
+        template)  _web_choices; [ "${#WEB_CHOICES[@]}" -le 1 ] ;;
+        phpmode)   [ "$ADDONS_ONLY" -eq 1 ] || { _template_parts "$TEMPLATE"; [ "$R_WEB" != "apache" ]; } ;;
         remi)      [ -n "$REMI_DONE" ] ;;
         clamscan)  [ "$A_CLAMAV" -eq 0 ] || [ "$WITH_EMAIL" -eq 0 ] || [ -n "$I_CLAMAV" ] ;;
         dnscluster) [ "$REQAD_HERE" -eq 1 ] && [ "$F_DNSCLUSTER" -eq 1 ] ;;
@@ -884,6 +924,7 @@ _item_label() {
         h:features) R_LABEL='Features' ;;
         base)       R_LABEL='Reqad' ;;
         template)   R_LABEL='Web server' ;;
+        phpmode)    R_LABEL='PHP runs in' ;;
         php)        R_LABEL='PHP version' ;;
         phpx)       R_LABEL='More PHP' ;;
         remi)       R_LABEL='Remi repo' ;;
@@ -895,6 +936,7 @@ _item_label() {
         skipupd)    R_LABEL='Skip update' ;;
         account)    R_LABEL='Account panel' ;;
         hosting)    R_LABEL='Hosting Pro' ;;
+        reseller)   R_LABEL='Reseller' ;;
         modsec)     R_LABEL='ModSecurity' ;;
         ftp)        R_LABEL='Pure-FTPd' ;;
         clamav)     R_LABEL='ClamAV' ;;
@@ -909,13 +951,34 @@ _item_label() {
     esac
 }
 
-# _template_label <value> -> R_TL
-_template_label() {
-    local i
-    for i in "${!TEMPLATES[@]}"; do
-        if [ "${TEMPLATES[$i]}" == "$1" ]; then R_TL=${TEMPLATE_LABELS[$i]}; return; fi
+# _template_parts <template> -> R_WEB (the web server line), R_HANDLER (PHP-FPM|mod_php)
+_template_parts() {
+    case $1 in
+        apache_modphp)        R_WEB='apache';         R_HANDLER='mod_php' ;;
+        apache_phpfpm)        R_WEB='apache';         R_HANDLER='PHP-FPM' ;;
+        nginx_apache_php-fpm) R_WEB='nginx + apache'; R_HANDLER='PHP-FPM' ;;
+        *)                    R_WEB='nginx';          R_HANDLER='PHP-FPM' ;;
+    esac
+}
+
+# _template_of <web> <handler> -> R_TPL
+_template_of() {
+    case $1 in
+        apache)           if [ "$2" == "mod_php" ]; then R_TPL=apache_modphp; else R_TPL=apache_phpfpm; fi ;;
+        'nginx + apache') R_TPL=nginx_apache_php-fpm ;;
+        *)                R_TPL=nginx_php-fpm ;;
+    esac
+}
+
+# _web_choices -> WEB_CHOICES: the web server line's values, from TEMPLATE_CHOICES
+_web_choices() {
+    local t w
+    WEB_CHOICES=()
+    for t in "${TEMPLATE_CHOICES[@]}"; do
+        _template_parts "$t"
+        for w in "${WEB_CHOICES[@]}"; do [ "$w" == "$R_WEB" ] && continue 2; done
+        WEB_CHOICES+=("$R_WEB")
     done
-    R_TL=$1
 }
 
 # _item_value <item> -> R_VAL: the value as plain text (text lines, dimmed lines)
@@ -928,7 +991,8 @@ _item_value() {
             else
                 R_VAL='install'
             fi ;;
-        template)  _template_label "$TEMPLATE"; R_VAL=$R_TL ;;
+        template)  _template_parts "$TEMPLATE"; R_VAL=$R_WEB ;;
+        phpmode)   _template_parts "$TEMPLATE"; R_VAL=$R_HANDLER ;;
         php)       R_VAL=$PHP_VERSION ;;
         phpx)      v=${PHP_EXTRA// /, }; R_VAL=${v:-none} ;;
         remi)      if [ "$REMI_LOCAL" -eq 1 ]; then R_VAL='local'; else R_VAL='mirror'; fi ;;
@@ -949,7 +1013,14 @@ _item_note() {
     if _item_installed "$1"; then R_NOTE='installed'; return; fi
     case $1 in
         hosting)  [ "$TEMPLATE" == "nginx_apache_php-fpm" ] && R_NOTE='needed by nginx + apache' ;;
-        modsec)   [ "$TEMPLATE" == "apache_modphp" ] && [ "$A_MODSEC" -eq 1 ] && R_NOTE='skipped on apache + mod_php' ;;
+        reseller) [ "$A_RESELLER" -eq 1 ] && { [ "$A_ACCOUNT" -eq 0 ] || [ "$A_HOSTING" -eq 0 ]; } \
+                      && R_NOTE='needs Account panel + Hosting Pro' ;;
+        modsec)   case $TEMPLATE in
+                      apache_modphp) R_NOTE='not with mod_php' ;;
+                      apache_*)      [ "$A_MODSEC" -eq 1 ] && R_NOTE='with mod_security' ;;
+                  esac ;;
+        phpmode)  _template_parts "$TEMPLATE"
+                  [ "$ADDONS_ONLY" -eq 0 ] && [ "$R_WEB" != "apache" ] && R_NOTE='mod_php only with apache alone' ;;
         clamav)   [ "$WITH_EMAIL" -eq 0 ] && [ "$A_CLAMAV" -eq 1 ] && R_NOTE='skipped: no email stack' ;;
         template) [ "$REQAD_HERE" -eq 1 ] && [ "${#TEMPLATE_CHOICES[@]}" -le 1 ] && R_NOTE='kept as it is' ;;
         remi)     [ -n "$REMI_DONE" ] && R_NOTE='set already' ;;
@@ -963,9 +1034,15 @@ _item_desc() {
         template)
             case $TEMPLATE in
                 nginx_php-fpm) R_DESC='nginx serves the sites; PHP runs in a PHP-FPM pool per account.' ;;
-                apache_modphp) R_DESC='Apache with mod_php reads .htaccess; nginx serves only the panel.' ;;
+                apache_*)      R_DESC='Apache alone serves the sites and reads .htaccess; nginx only the panel.' ;;
                 *)             R_DESC='nginx in front, Apache behind it reads .htaccess, PHP-FPM. Needs Hosting Pro.' ;;
             esac ;;
+        phpmode)
+            if [ "$TEMPLATE" == "apache_modphp" ]; then
+                R_DESC='mod_php runs the default PHP inside Apache; other versions run in PHP-FPM.'
+            else
+                R_DESC="Every account's PHP runs in its own PHP-FPM pool, as the account."
+            fi ;;
         php)       R_DESC='The PHP version new sites get; more versions on the next line.' ;;
         phpx)      R_DESC='More PHP versions next to the default one, for sites that need another.' ;;
         remi)
@@ -982,7 +1059,13 @@ _item_desc() {
         skipupd)   R_DESC='Skip the first dnf update and package install (the server is up to date).' ;;
         account)   R_DESC='A control panel for each hosting account, on port 2083 (reqad-account).' ;;
         hosting)   R_DESC='Packages and limits, disk and mail quotas, extra IPs (reqad-hosting-pro).' ;;
-        modsec)    R_DESC='Web application firewall in nginx, in front of the sites (reqad-modsecurity).' ;;
+        reseller)  R_DESC='Resellers with their own accounts and a panel on port 2085 (reqad-reseller).' ;;
+        modsec)
+            case $TEMPLATE in
+                apache_modphp) R_DESC='Not with mod_php: set "PHP runs in" to PHP-FPM to have it.' ;;
+                apache_*)      R_DESC="Web application firewall in Apache: AppStream's mod_security + reqad-modsecurity." ;;
+                *)             R_DESC='Web application firewall in nginx, in front of the sites (reqad-modsecurity).' ;;
+            esac ;;
         ftp)       R_DESC='FTP accounts for the hosting accounts, with Pure-FTPd (reqad-pureftpd).' ;;
         clamav)    R_DESC='Virus scanning of mail, with extra signature feeds (reqad-clamav).' ;;
         clamscan)
@@ -1036,13 +1119,13 @@ _row_text() {
 
     case $item in
         template)
-            local t
-            local -a labels=()
-            for t in "${TEMPLATE_CHOICES[@]}"; do
-                _template_label "$t"; labels+=("$R_TL")
-            done
-            _template_label "$TEMPLATE"
-            _segments "$R_TL" "$sel" "${labels[@]}"
+            _web_choices
+            _template_parts "$TEMPLATE"
+            _segments "$R_WEB" "$sel" "${WEB_CHOICES[@]}"
+            body=$R_SEG; plain=$R_SEG_PLAIN ;;
+        phpmode)
+            _template_parts "$TEMPLATE"
+            _segments "$R_HANDLER" "$sel" "${HANDLER_LABELS[@]}"
             body=$R_SEG; plain=$R_SEG_PLAIN ;;
         php)
             _segments "$PHP_VERSION" "$sel" "${PHP_VERSIONS[@]}"
@@ -1266,9 +1349,24 @@ form_change() {
     local item=${ITEMS[$cursor]}
     case $item in
         template)
-            _cycle TEMPLATE_CHOICES "$TEMPLATE" "$1"; TEMPLATE=$R_CYC
+            _web_choices
+            _template_parts "$TEMPLATE"
+            _cycle WEB_CHOICES "$R_WEB" "$1"
+            _template_of "$R_CYC" "$PHP_HANDLER"; TEMPLATE=$R_TPL
             # Apache behind nginx is Hosting Pro's
-            [ "$TEMPLATE" == "nginx_apache_php-fpm" ] && A_HOSTING=1 ;;
+            [ "$TEMPLATE" == "nginx_apache_php-fpm" ] && A_HOSTING=1
+            modsec_default ;;
+        phpmode)
+            _template_parts "$TEMPLATE"
+            _cycle HANDLER_LABELS "$R_HANDLER" "$1"; PHP_HANDLER=$R_CYC
+            _template_of apache "$PHP_HANDLER"; TEMPLATE=$R_TPL
+            modsec_default ;;
+        modsec)
+            if [ "$TEMPLATE" == "apache_modphp" ] && [ "$A_MODSEC" -eq 0 ]; then
+                FORM_ERROR='ModSecurity does not work with mod_php'
+            else
+                A_MODSEC=$(( 1 - A_MODSEC )); A_MODSEC_GIVEN=1
+            fi ;;
         php)      _cycle PHP_VERSIONS "$PHP_VERSION" "$1"; PHP_VERSION=$R_CYC ;;
         remi)     REMI_LOCAL=$(( 1 - REMI_LOCAL )) ;;
         clamscan) _cycle CLAMAV_MODES "$CLAMAV_SCAN" "$1"; CLAMAV_SCAN=$R_CYC ;;
@@ -1353,8 +1451,10 @@ edit_php_extra() {
     local -a vers=()
     local -A pick=()
     local v i sel=0 n line plain mark base marker fixed
-    [ "$EL" -eq 8 ] && vers=(5.4)
-    vers+=("${PHP_EXTRA_VERSIONS[@]}")
+    for v in "${PHP_EXTRA_VERSIONS[@]}"; do
+        [ "$EL" -eq 8 ] || ! in_list "$v" "${PHP_EL8_ONLY[@]}" || continue
+        vers+=("$v")
+    done
     n=${#vers[@]}
     for v in $PHP_EXTRA; do pick[$v]=1; done
 
@@ -1643,8 +1743,10 @@ remi_local() {
     [ -f /etc/yum.repos.d/epel.repo ] || dnf -y install epel-release >> "$LOG" 2>&1
     rpm -q --quiet dnf-plugins-core || dnf -y install dnf-plugins-core >> "$LOG" 2>&1
     if ! rpm -q --quiet remi-release; then
-        # as install-el.sh's remi-release from a URL: Remi's key comes with it
-        dnf -y install --repofrompath="reqad-remi,${REMI_LOCAL_URL}/${EL}/remi/x86_64/" \
+        # as install-el.sh's remi-release from a URL: Remi's key comes with it.
+        # --nobest: the newest remi-release needs the newest minor release
+        # (redhat-release >= 9.9), so a server on 9.8 takes remi-release 9.8
+        dnf -y install --nobest --repofrompath="reqad-remi,${REMI_LOCAL_URL}/${EL}/remi/x86_64/" \
             --setopt=reqad-remi.gpgcheck=0 --repo=reqad-remi remi-release >> "$LOG" 2>&1
     fi
     if ! rpm -q --quiet remi-release; then
@@ -1732,14 +1834,29 @@ install_addons() {
         result "Account panel (2083)" "left out"
     fi
 
+    # reqad-reseller Requires both: leaving one out leaves it out too
+    if [ "$A_RESELLER" -eq 0 ]; then
+        result "Reseller panel (2085)" "left out"
+    elif ! rpm -q --quiet reqad-account || ! rpm -q --quiet reqad-hosting-pro; then
+        say "Reseller panel (2085)" SKIPPED "needs the account panel and Hosting Pro"
+        result "Reseller panel (2085)" "skipped: needs the account panel and Hosting Pro"
+    else
+        addon "Reseller panel (2085)" reqad-reseller
+    fi
+
+    local tpl; tpl=$(ini_get template)
     if [ "$A_MODSEC" -eq 1 ]; then
-        # it runs in nginx in front of the sites; on apache_modphp nginx serves only the panel
-        if [ "$(ini_get template)" == "apache_modphp" ]; then
-            say "ModSecurity" SKIPPED "needs nginx in front (not on apache_modphp)"
-            result "ModSecurity" "skipped: needs nginx in front of the sites"
-        else
-            addon "ModSecurity" reqad-modsecurity
-        fi
+        case $tpl in
+            apache_modphp)
+                say "ModSecurity" SKIPPED "not with mod_php (${tpl})"
+                result "ModSecurity" "skipped: not with Apache + mod_php" ;;
+            apache_*)
+                modsec_apache ;;
+            *)
+                addon "ModSecurity" reqad-modsecurity ;;
+        esac
+    elif [ "${tpl#apache_}" != "$tpl" ] && [ "$A_MODSEC_GIVEN" -eq 0 ]; then
+        result "ModSecurity" "left out (with Apache only when chosen: --modsecurity)"
     else
         result "ModSecurity" "left out"
     fi
@@ -1793,17 +1910,72 @@ install_addons() {
     return 0
 }
 
+# ModSecurity with Apache + PHP-FPM: AppStream's mod_security first (the add-on's
+# rpm does not pull it in), then the add-on (1.0.6 is the first that knows
+# Apache), whose first install loads the rules in Detection only mode. An add-on
+# here already is left as it is, unless --modsecurity (or the form) asked for
+# it: then a missing mod_security is installed and the rules written, the step
+# its install skipped.
+modsec_apache() {
+    local had=0 ver out
+    rpm -q --quiet reqad-modsecurity && had=1
+    if [ "$had" -eq 1 ] && [ "$A_MODSEC_GIVEN" -eq 0 ]; then
+        if rpm -q --quiet mod_security; then
+            say "ModSecurity" OK "already installed"
+            result "ModSecurity" "already installed"
+        else
+            say "ModSecurity" WARNING "installed, but mod_security is not: dnf install mod_security, then Re-apply on Settings > ModSecurity"
+            result "ModSecurity" "installed, mod_security missing (dnf install mod_security, then Re-apply)"
+        fi
+        return 0
+    fi
+    if rpm -q --quiet mod_security; then
+        say "mod_security" OK "already installed"
+    elif dnf_install mod_security && rpm -q --quiet mod_security; then
+        say "mod_security" DONE "$(rpm -q --qf '%{VERSION}-%{RELEASE}' mod_security)"
+    else
+        say "mod_security" ERROR "see ${LOG}"
+        result "ModSecurity" "FAILED: mod_security did not install (see ${LOG})"
+        return 1
+    fi
+    if ! dnf_install 'reqad-modsecurity >= 1.0.6' || ! rpm -q --quiet reqad-modsecurity; then
+        say "ModSecurity" ERROR "see ${LOG}"
+        result "ModSecurity" "FAILED (see ${LOG}); mod_security is installed but not used"
+        return 1
+    fi
+    ver=$(rpm -q --qf '%{VERSION}-%{RELEASE}' reqad-modsecurity)
+    if [ "$had" -eq 1 ]; then
+        out=$("${RPATH}/scripts/modsecurity/modsec-helper.sh" setup 2>&1)
+        echo "$out" >> "$LOG"
+        # an existing configuration: written again from its saved settings
+        [ "$out" == "kept" ] && "${RPATH}/bin/reqad" modsec apply --quiet >> "$LOG" 2>&1
+    fi
+    if [ -f /etc/httpd/conf.d/00-reqad-modsecurity.conf ] && [ -f /etc/httpd/reqad-modsec/main.conf ]; then
+        say "ModSecurity" DONE "${ver}, mod_security in Apache"
+        result "ModSecurity" "installed (${ver}): Settings > ModSecurity, no account switched on yet"
+    else
+        say "ModSecurity" WARNING "installed, but Apache does not load the rules yet: press Re-apply on Settings > ModSecurity (see ${LOG})"
+        result "ModSecurity" "installed (${ver}), rules NOT loaded: Settings > ModSecurity > Re-apply"
+    fi
+}
+
 # One more PHP version, as PHP Settings > Install PHP does it (ajax-php-install)
 php_extra_install() {
     local v=$1 s=${1//./} label="PHP $1"
-    if echo ",$(ini_get php_versions)," | grep -q ",${v},"; then
-        say "$label" OK "already installed"
-        return 0
-    fi
     local mods pkgs m
     mods=$($RPHP -r 'require "/usr/local/reqad/app/functions/php.php"; echo implode(" ", php_install_modules($argv[1]));' "$v" 2>>"$LOG")
     pkgs="php${s}-php-fpm php${s}-php-cli php${s}-php-common"
     for m in $mods; do pkgs="${pkgs} php${s}-${m}"; done
+    # Listed in php_versions is not enough: the reqad rpm pulls in a few php82
+    # packages for the panel's own PHP, and the update_php_versions cron then
+    # lists 8.2. Skip only when every extension is there (--whatprovides: some
+    # names, php-mysql, php-json, are Provides).
+    # shellcheck disable=SC2086
+    if echo ",$(ini_get php_versions)," | grep -q ",${v}," \
+        && ! rpm -q --whatprovides $pkgs 2>/dev/null | grep -q '^no package provides'; then
+        say "$label" OK "already installed"
+        return 0
+    fi
     # shellcheck disable=SC2086
     if ! dnf_install $pkgs; then
         say "$label" ERROR "see ${LOG}"
@@ -1813,6 +1985,9 @@ php_extra_install() {
     printf '[www]\nuser = nobody\ngroup = nobody\nlisten = /run/php-fpm-default_php%s.sock\nlisten.allowed_clients = 127.0.0.1\nlisten.owner = nobody\nlisten.group = nobody\nlisten.mode = 0000\n\npm = ondemand\npm.max_children = 1\npm.start_servers = 0\npm.min_spare_servers = 0\npm.max_spare_servers = 0\n' \
         "$s" > "/etc/opt/remi/php${s}/php-fpm.d/www.conf"
     systemctl enable --now "php${s}-php-fpm" >> "$LOG" 2>&1
+    # its /etc/httpd/conf.d/php${s}-php.conf points the default host's .php at
+    # the www pool turned off above; Apache servers keep the system pool
+    [ -x /usr/local/reqad/scripts/update/setup_default_php.sh ] && bash /usr/local/reqad/scripts/update/setup_default_php.sh >> "$LOG" 2>&1
     ini_list_add php_versions "$v"
     ini_list_add services "php${s}-php-fpm"
     say "$label" DONE
@@ -1852,6 +2027,7 @@ summary() {
     echo
     echo "  Panel:          https://${host}:2087/"
     rpm -q --quiet reqad-account && echo "  Account panel:  https://${host}:2083/"
+    rpm -q --quiet reqad-reseller && echo "  Reseller panel: https://${host}:2085/"
     echo "  Switched on in server-software.ini, still off until turned on in the panel:"
     [ "$F_API" -eq 1 ]    && echo "    REST API             Settings > API access"
     [ "$F_MCP" -eq 1 ]    && echo "    AI assistants        Settings > AI access"
@@ -1863,7 +2039,7 @@ print_plan() {
     printf "  EL%s · repository %s%s\n\n" "$EL" "$REPO" "$([ "$USE_TEST" -eq 1 ] && echo ' (test)')"
     if [ "$ADDONS_ONLY" -eq 1 ]; then
         printf "  base system   kept (Reqad is installed)%s\n" \
-            "$([ "$TEMPLATE" == "nginx_apache_php-fpm" ] && echo ' · switch to Apache behind nginx')"
+            "$([ "$TEMPLATE" == "nginx_apache_php-fpm" ] && [ "$(ini_get template)" != "nginx_apache_php-fpm" ] && echo ' · switch to Apache behind nginx')"
     else
         printf "  base system   template %s · php %s · email %s · ssh %s · %s%s\n" "$TEMPLATE" "$PHP_VERSION" \
             "$([ "$WITH_EMAIL" -eq 1 ] && echo yes || echo no)" "$SSH_PORT" "$TIMEZONE" "$([ "$SKIP_UPDATE" -eq 1 ] && echo ' · skip update')"
@@ -1875,7 +2051,14 @@ print_plan() {
     local list=''
     [ "$A_HOSTING" -eq 1 ]   && list+=" hosting-pro"
     [ "$A_ACCOUNT" -eq 1 ]   && list+=" account-panel"
-    [ "$A_MODSEC" -eq 1 ]    && list+=" modsecurity"
+    [ "$A_RESELLER" -eq 1 ]  && list+=" reseller"
+    if [ "$A_MODSEC" -eq 1 ]; then
+        case $TEMPLATE in
+            apache_modphp) ;;
+            apache_*) list+=" modsecurity(+mod_security)" ;;
+            *)        list+=" modsecurity" ;;
+        esac
+    fi
     [ "$A_FTP" -eq 1 ]       && list+=" pureftpd"
     [ "$A_CLAMAV" -eq 1 ]    && list+=" clamav(scan:${CLAMAV_SCAN})"
     [ "$A_WIREGUARD" -eq 1 ] && list+=" wireguard"
@@ -1892,6 +2075,13 @@ main() {
     detect_platform
 
     [ -n "$TIMEZONE" ] || TIMEZONE=$(current_timezone)
+
+    # --addons-only without --template: this server's web server sets the defaults
+    if [ "$ADDONS_ONLY" -eq 1 ] && [ "$TEMPLATE_GIVEN" -eq 0 ] && [ -n "$(ini_get template)" ]; then
+        TEMPLATE=$(ini_get template)
+        rpm -q --quiet reqad-modsecurity && I_MODSEC=1
+        modsec_default
+    fi
 
     # Before the form: no point filling it in when the repository says no
     if [ "$DRY_RUN" -eq 0 ]; then

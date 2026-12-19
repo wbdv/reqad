@@ -407,3 +407,50 @@ function sitelog_download($domain, $day, callable $out) {
 		$out(deflate_add($z, $buf, ZLIB_FINISH));
 	return result_ok('', array('name' => $domain.'-'.$day.'.log.gz'));
 }
+
+/* ---- logs in the accounts' homes ------------------------------------------ */
+
+/*
+ * The PHP error logs core writes in ~/logs (<domain>-error.log, from each
+ * site's pool / vhost) had no size limit: old code under a crawler wrote
+ * 14 GB in three hours on s2, filled the account's disk quota and its mail
+ * bounced. `reqad logs trim` (cron hourly) cuts every *.log / error_log right
+ * in an account's ~/logs that has grown past the setting log-trim-max-mb
+ * (default 50) to its newest log-trim-keep-mb (default 5), AS the account
+ * (fm-helper verb logtrim, in place: works at a full quota too).
+ */
+function logs_trim_limits() {
+	$max = (int)setting_get('log-trim-max-mb', '50');
+	$keep = (int)setting_get('log-trim-keep-mb', '5');
+	$max = $max >= 2 ? $max : 50;
+	$keep = $keep >= 1 && $keep * 2 <= $max ? $keep : max(1, intdiv($max, 10));
+	return array($max * 1048576, $keep * 1048576);
+}
+
+/* array(account => files trimmed (fm-helper rows)); $only: one account. */
+function logs_trim($only = '', $dry = false) {
+	global $db;
+	list($max, $keep) = logs_trim_limits();
+	$out = array();
+	$res = $db->query('SELECT user FROM accounts ORDER BY user');
+	while ($res && ($r = $res->fetchArray(SQLITE3_ASSOC))) {
+		$u = (string)$r['user'];
+		if ($only !== '' && $u !== $only)
+			continue;
+		if (!is_dir('/home/'.$u))
+			continue;
+		$a = files_run($u, array('verb' => 'logtrim', 'max' => $max, 'keep' => $keep, 'dry' => $dry), null, null, 120);
+		if (empty($a['ok'])) {
+			$out[$u] = array(array('file' => 'logs', 'before' => 0, 'after' => 0, 'error' => (string)($a['error'] ?? 'failed')));
+			continue;
+		}
+		if (!empty($a['files'])) {
+			$out[$u] = $a['files'];
+			if (!$dry)
+				foreach ($a['files'] as $f)
+					route_log("logs trim: $u ~/{$f['file']} ".round($f['before'] / 1048576).' MB -> '.round($f['after'] / 1048576, 1).' MB'
+						.($f['error'] !== '' ? ' ('.$f['error'].')' : ''));
+		}
+	}
+	return $out;
+}

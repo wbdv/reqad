@@ -144,6 +144,7 @@ function account_info($db, $user) {
 		'uid' => $row['id'], 'user' => $row['user'], 'domain' => $row['domain'],
 		'status' => $row['status'], 'created_at' => $row['created_at'],
 		'owner' => account_owner($row['user']),
+		'ip' => domain_site_ip($row['user']),
 		'contact' => function_exists('auth_ready') && auth_ready() ? account_contact($row['user']) : '',
 		'email' => ($row['has_email'] === 'true' || $row['has_email'] == 1),
 		'disk_usage' => $row['disk_usage'], 'disk_quota' => $row['disk_quota'],
@@ -278,7 +279,6 @@ function account_email_disable($domain, $user) {
  *
  * $o keys:
  *   user, domain, password   required
- *   disk_quota   MB, 0 = unlimited (forced to 0 when quota is off in the ini)
  *   dns          bool  create the DNS zone at the configured provider
  *   letsencrypt  bool  request a certificate in the background
  *   email        bool  enable mail for the domain
@@ -305,15 +305,11 @@ function account_create($db, array $o) {
 	$user        = trim((string)($o['user'] ?? ''));
 	$domain      = strtolower(trim((string)($o['domain'] ?? '')));
 	$password    = trim((string)($o['password'] ?? ''));
-	$disk_quota  = (int)($o['disk_quota'] ?? 0);
 	$adddns      = !empty($o['dns']);
 	$letsencrypt = !empty($o['letsencrypt']);
 	$has_email   = !empty($o['email']);
 	$create_www  = !empty($o['www']);
 	$sslmsgtoken = $letsencrypt ? (string)($o['ssl_msg_token'] ?? '') : '';
-
-	if ($ini['quota'] == 0)
-		$disk_quota = 0;
 
 	/* `accounts` in server-software.ini is the account limit (0/unset = none).
 	   The accounts page only hides its Create button; this is the real check. */
@@ -399,11 +395,11 @@ function account_create($db, array $o) {
 	if ($provider == 'cloudflare' && $has_email && main_domain($domain) != '')
 		$has_email = false;
 
-	$stmt = $db->prepare('INSERT INTO accounts VALUES (:id, :user, :domain, 0, :quota, :email, "active", datetime("now"), \'default\')');
+	/* disk_quota 0: a Hosting Pro package sets the account's limit (account.created) */
+	$stmt = $db->prepare('INSERT INTO accounts VALUES (:id, :user, :domain, 0, 0, :email, "active", datetime("now"), \'default\')');
 	$stmt->bindValue(':id', $uid, SQLITE3_INTEGER);
 	$stmt->bindValue(':user', $user, SQLITE3_TEXT);
 	$stmt->bindValue(':domain', $domain, SQLITE3_TEXT);
-	$stmt->bindValue(':quota', $disk_quota, SQLITE3_INTEGER);
 	$stmt->bindValue(':email', $has_email ? 1 : 0, SQLITE3_INTEGER);
 	/* a busy database must not leave a system user with no account (every
 	   later step would say "there is no account"): it was made just above,
@@ -472,7 +468,7 @@ function account_create($db, array $o) {
 
 	plugin_hook('account.created', array('user' => $user, 'domain' => $domain, 'uid' => $uid, 'package' => $package, 'owner' => $owner));
 	return result_ok($message, array(
-		'uid' => $uid, 'user' => $user, 'domain' => $domain, 'disk_quota' => $disk_quota,
+		'uid' => $uid, 'user' => $user, 'domain' => $domain,
 		'email' => $has_email, 'www' => $create_www, 'letsencrypt_started' => $ssl_started, 'owner' => $owner,
 		'php' => implode(':', account_php($domain)), 'shell' => account_shell_get($user),
 	), $warnings);
@@ -520,7 +516,7 @@ php_admin_value[upload_tmp_dir] = "/home/'.$user.'/tmp"
 php_admin_value[memory_limit] = 2048M
 php_value[session.save_handler] = files
 php_value[session.save_path] = "/home/'.$user.'/tmp"
-php_value[soap.wsdl_cache_dir]  = /var/lib/php/wsdlcache
+php_value[soap.wsdl_cache_dir] = "/home/'.$user.'/tmp"
 ';
 }
 
@@ -645,7 +641,11 @@ function backend_vhost($domain, $docroot, $names, $socket, $https = true, $heade
    disk - one that does not exist goes to Apache too, so rewrites that build
    images or sitemaps keep working - and everything else (PHP, folders, URLs
    only a .htaccess rule knows) to Apache. Same denies as nginx_php-fpm; a
-   .htaccess rule cannot protect a static file nginx serves itself. The WP
+   .htaccess rule cannot protect a static file nginx serves itself (Hosting
+   Pro's `reqad webserver htaccess` puts a `# BEGIN reqad-htaccess` block of
+   regex locations above the static ones, sending folders whose .htaccess
+   has access rules to Apache whole - keep the static locations' first line,
+   `location ~* \.(js|`, as its anchor). The WP
    Toolkit's rules go after the first include line (wp_sec_nginx_render()).
    The server needs nginx_backend_named() next to it. */
 function nginx_backend_root() {
@@ -664,6 +664,17 @@ function nginx_backend_root() {
     # Instruction files of AI coding assistants (CLAUDE.md, AGENTS.md, GEMINI.md)
     location ~* /(claude[^/]*|agents|gemini)\.md$ {
         return 404;
+    }
+
+    # PHP error logs and php.ini files left in site folders
+    location ~ /(error_log|php\.ini)$ {
+        deny all;
+    }
+
+    # WooCommerce downloadable product files: only through WooCommerce own
+    # download link (X-Accel-Redirect or Force downloads), never straight off the disk
+    location ~* /wp-content/uploads/woocommerce_uploads/ {
+        internal;
     }
 
     # Deny access to any files with a .php extension in the uploads directory
@@ -968,7 +979,7 @@ function nginx_php_on_lines($conf) {
 
 /* nginx vhost with each PHP-off block replaced by a freshly built handler. When
    the WP Toolkit FastCGI cache is on (its http-level block is still there), its
-   directives go back into the first handler, as wp_nginx_cache_enable() puts them,
+   directives go back into every handler, as wp_nginx_cache_enable() puts them,
    and all the cache blocks are written again (an older http block lacks the
    maps the current directives use). $sock: the upstream's name part when it is
    not the account's (an addon domain: "<account>-<domain>"). */
@@ -983,9 +994,9 @@ function nginx_vhost_php_on($conf, $user, $domain = '', $sock = null) {
 	$conf = preg_replace_callback('/^([ \t]*)# BEGIN reqad-php-disabled\b.*?# END reqad-php-disabled[^\n]*/ms',
 		function($m) use ($sock, &$fcgi) {
 			$location = preg_match('/^[ \t]*(location\b.*?)\s*\{[ \t]*$/m', $m[0], $l) ? $l[1] : 'location ~ \.php$';
-			$block = conf_indent(nginx_php_location($sock, $fcgi, $location), $m[1]);
-			$fcgi  = '';
-			return $block;
+			/* every PHP location that was turned off gets the cache back (a
+			   WordPress in a folder has its own) */
+			return conf_indent(nginx_php_location($sock, $fcgi, $location), $m[1]);
 		}, $conf);
 	// upstream back where the template has it: right before the first server block
 	if (!preg_match('/^upstream[ \t]+php-fpm-'.preg_quote($sock, '/').'[ \t]*\{/m', $conf)
@@ -1100,6 +1111,8 @@ function account_vhost_files($user) {
    a `return` there wins over every location. Null when the file has nothing to
    put it in (no server block, or unbalanced braces). */
 function vhost_marker_edit($conf, $name, $lines, $server) {
+	if ($lines !== null && vhost_marker_in_place($conf, $name, $lines, $server))
+		return $conf;
 	$conf = preg_replace('/\n[ \t]*# BEGIN reqad-'.preg_quote($name, '/').'\n.*?\n[ \t]*# END reqad-'.preg_quote($name, '/').'(?=\n|$)/s', '', $conf);
 	if ($lines === null)
 		return $conf;
@@ -1127,6 +1140,55 @@ function vhost_marker_edit($conf, $name, $lines, $server) {
 		$conf = substr($conf, 0, $b[1] + 1).$block((trim($lead) === '' ? $lead : '').'    ').substr($conf, $b[1] + 1);
 	}
 	return $conf;
+}
+
+/* True when every server (VirtualHost) already has the block with these lines
+   among the marker blocks right at its top, and nowhere else. Several add-ons
+   put blocks there: without this each would move its own block to the front
+   on every sync, and the others would then count theirs as missing. */
+function vhost_marker_in_place($conf, $name, $lines, $server) {
+	if ($server === 'httpd') {
+		if (!preg_match_all('/^[ \t]*<VirtualHost\b[^\n]*>/mi', $conf, $m, PREG_OFFSET_CAPTURE))
+			return false;
+		$opens = array();
+		foreach ($m[0] as $o)
+			$opens[] = $o[1] + strlen($o[0]);
+	} else {
+		$blocks = nginx_conf_blocks($conf);
+		if (!$blocks)
+			return false;
+		$opens = array();
+		foreach ($blocks as $b)
+			if ($b[3] === 'server')
+				$opens[] = $b[1] + 1;
+		if (!$opens)
+			return false;
+	}
+	if (substr_count($conf, "# BEGIN reqad-$name\n") !== count($opens))
+		return false;
+	$want = array_map('trim', explode("\n", rtrim($lines)));
+	foreach ($opens as $at) {
+		$rest = explode("\n", substr($conf, $at));
+		array_shift($rest);   // the rest of the opening line
+		$found = false;
+		for ($i = 0, $n = count($rest); $i < $n; ) {
+			$t = trim($rest[$i]);
+			if ($t === '') { $i++; continue; }
+			if (!preg_match('/^# BEGIN reqad-([a-z0-9-]+)$/', $t, $bm))
+				break;
+			$j = $i + 1;
+			while ($j < $n && trim($rest[$j]) !== '# END reqad-'.$bm[1])
+				$j++;
+			if ($j >= $n)
+				return false;
+			if ($bm[1] === $name)
+				$found = array_map('trim', array_slice($rest, $i + 1, $j - $i - 1)) === $want;
+			$i = $j + 1;
+		}
+		if (!$found)
+			return false;
+	}
+	return true;
 }
 
 /*
@@ -1226,11 +1288,16 @@ function vhost_listen_edit($conf, $ip4, $ip6, $server) {
 		}, $conf);
 	}
 	$conf = preg_replace('/^[ \t]*listen[^\n]*# reqad-ip\b[^\n]*\n/m', '', $conf);
+	/* HTTP/3's quic lines are never copied: http3_vhost_edit() derives them
+	   from the ssl lines, the account's own addresses included */
+	$h3 = function ($c) { return function_exists('http3_active') && http3_active() ? (http3_vhost_edit($c, true) ?? $c) : $c; };
 	if ($ip4 === null && $ip6 === null)
-		return $conf;
+		return $h3($conf);
 	$has6 = (bool)preg_match('/^[ \t]*listen\s+\[/m', $conf);
 	$once = '/\s+(?:default_server|default|reuseport|ipv6only=\S+|backlog=\S+|deferred|bind|fastopen=\S+|so_keepalive=\S+|rcvbuf=\S+|sndbuf=\S+|setfib=\S+|accept_filter=\S+)\b/';
-	return preg_replace_callback('/^([ \t]*)listen\s+([^\s;]+)([^;\n]*);([^\n]*)$/m', function ($m) use ($ip4, $ip6, $has6, $once) {
+	return $h3(preg_replace_callback('/^([ \t]*)listen\s+([^\s;]+)([^;\n]*);([^\n]*)$/m', function ($m) use ($ip4, $ip6, $has6, $once) {
+		if (strpos($m[4], '# reqad-http3') !== false)
+			return $m[0];
 		$addr = $m[2]; $opts = preg_replace($once, '', $m[3]);
 		$v6 = preg_match('/^\[::\]:(\d+)$/', $addr, $p6);
 		$v4 = preg_match('/^(?:\*:|0\.0\.0\.0:)?(\d+)$/', $addr, $p4);
@@ -1242,7 +1309,7 @@ function vhost_listen_edit($conf, $ip4, $ip6, $server) {
 		if ($v6 && $ip6 !== null)
 			$out .= "\n{$m[1]}listen [$ip6]:{$p6[1]}$opts; # reqad-ip";
 		return $out;
-	}, $conf);
+	}, $conf));
 }
 
 /* Bind every front vhost of the account to its own addresses as well ($ip4 /
@@ -1449,7 +1516,6 @@ function account_switch_php($domain, $user, $old_version, $old_handler, $new_ver
  *   email      bool -- enable / disable mail for the domain
  *   contact    the account's contact address (account_contact_set(): stored as
  *              confirmed), '' removes it, absent = unchanged
- *   disk_quota MB, 0 = unlimited; refused when quota is off in the ini
  */
 function account_edit($db, array $o) {
 	global $ini;
@@ -1476,15 +1542,6 @@ function account_edit($db, array $o) {
 	$contact = isset($o['contact']) && is_string($o['contact']) ? strtolower(trim($o['contact'])) : null;
 	if ($contact !== null && ($e = account_contact_error($contact)) !== '')
 		return result_error($e);
-	/* the disk quota: null / not given = leave it */
-	$quota = null;
-	if (isset($o['disk_quota']) && $o['disk_quota'] !== '') {
-		if (empty($ini['quota']))
-			return result_error('Disk quotas are off on this server (quota=0 in server-software.ini).');
-		if (!preg_match('/^\d{1,9}$/', (string)$o['disk_quota']))
-			return result_error('The disk quota must be a number of MB, 0 for none.');
-		$quota = (int)$o['disk_quota'];
-	}
 	/* a hosting package (plugin) checks the one asked for, before anything changes */
 	$package = trim((string)($o['package'] ?? ''));
 	$e = plugin_filter('account.edit.check', $package !== '' ? 'Hosting packages need the Reqad Hosting Pro add-on.' : '', $o);
@@ -1608,14 +1665,6 @@ function account_edit($db, array $o) {
 		elseif (!empty($r['changed'])) $changes[] = 'contact';
 	}
 
-	if ($quota !== null && $quota !== (int)$row['disk_quota']) {
-		$stmt = $db->prepare('UPDATE accounts SET disk_quota = :q WHERE user = :u');
-		$stmt->bindValue(':q', $quota, SQLITE3_INTEGER);
-		$stmt->bindValue(':u', $user, SQLITE3_TEXT);
-		if ($stmt->execute()) $changes[] = 'disk quota '.($quota ? $quota.' MB' : 'none');
-		else                  $warnings[] = 'The disk quota was not saved: '.$db->lastErrorMsg();
-	}
-
 	/* plugins apply theirs last (hosting package: its shell wins over the one above) */
 	$more = plugin_filter('account.edit.apply', array('changes' => array(), 'warnings' => array()), $user, $o);
 	if (is_array($more)) {
@@ -1659,6 +1708,10 @@ function account_delete($db, $user) {
 	$warnings  = array();
 
 	route_log("delete account $user");
+	/* its mailing lists (members, held messages, archives), while its
+	   domains still say who owns them */
+	if (function_exists('mailing_list_forget'))
+		$warnings = array_merge($warnings, mailing_list_forget($user));
 	/* its apps: stop the processes and remove their services */
 	if (function_exists('app_list'))
 		foreach (app_list($user) as $app) {
@@ -1688,6 +1741,11 @@ function account_delete($db, $user) {
 	if (!$db->exec('DELETE FROM accounts WHERE user="'.$db->escapeString($user).'"'))
 		$warnings[] = 'The account could not be removed from the panel database ('.$db->lastErrorMsg().'); run the delete again.';
 	$db->exec('DELETE FROM wordpress WHERE user="'.$db->escapeString($user).'"');
+	/* the app installer's installs, with their update jobs and database dumps */
+	$inst_gone = function_exists('installer_rows') ? array_column(installer_rows('account = :a', array(':a' => $user)), 'id') : array();
+	@$db->exec('DELETE FROM app_installs WHERE account="'.$db->escapeString($user).'"');
+	if ($inst_gone && function_exists('installer_forget'))
+		installer_forget($inst_gone);
 	$db->exec('DELETE FROM emails WHERE email LIKE "%@'.$db->escapeString($domain).'"');
 	/* aliases.alias is UNIQUE: a leftover row made re-creating the same domain
 	   with its www alias silently skip the alias insert. */
@@ -1753,7 +1811,7 @@ function account_delete($db, $user) {
 		/* assigned by hand to another account (db_owners wins over the prefix) */
 		if (isset($assigned[$mysql_db]) && $assigned[$mysql_db] !== $user)
 			continue;
-		if ($mysql_db !== '' && valid_mysql_identifier($mysql_db)) {
+		if ($mysql_db !== '' && valid_mysql_db_name($mysql_db)) {
 			mysql_exec('DROP DATABASE IF EXISTS `'.$mysql_db.'`');
 			$dropped_dbs[] = $mysql_db;
 		}

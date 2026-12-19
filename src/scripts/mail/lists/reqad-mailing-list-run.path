@@ -1,0 +1,12 @@
+# Reqad mailing lists: starts the runner as soon as an accepted post is queued
+# (bin/reqad-mailing-list writes whole jobs into spool/out). Installed by
+# scripts/update/setup_mailing_lists.sh.
+[Unit]
+Description=Reqad mailing lists: watch the outgoing spool
+
+[Path]
+DirectoryNotEmpty=/var/lib/reqad/mailing-lists/spool/out
+Unit=reqad-mailing-list-run.service
+
+[Install]
+WantedBy=multi-user.target

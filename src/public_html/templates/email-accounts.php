@@ -3,22 +3,48 @@
 
 	$items = 10;
 
-	// Mailbox inventory comes from /etc/dovecot/users; the `emails` table is only
-	// a cache of the du -skm figure and never an inventory (db/1032.sql). Rows
-	// measured within MAILBOX_USAGE_TTL are reused, anything else is measured now
-	// and written back, so the cache warms itself without waiting for the cron.
-	$emails2     = mailbox_usage_list($db);
+	// Mailbox inventory comes from /etc/dovecot/users (email_list(): address,
+	// login on/off, refuse incoming). The slow cells - Usage (a du for mailboxes
+	// not measured lately), Filters (the Sieve scripts) and the add-ons' columns -
+	// are filled in afterwards for the rows on screen only (ajax-email-rows,
+	// email_accounts_cells()), so the page shows at once with many mailboxes.
+	$emails2     = email_list();
 	$nb_accounts = count($emails2);
 
-	// Personal Sieve rule count per mailbox, for the Filters column. One helper
-	// call for the whole table (see sieve_user_get_all); a mailbox with no script
-	// is simply absent. null means the script is there but cannot be shown as a
-	// list of rules — the filters page falls back to a raw editor for those.
-	$filter_counts = array();
-	foreach (sieve_user_get_all() as $mb => $src) {
-		$parsed = sieve_parse_script($src, false);
-		$filter_counts[$mb] = ($parsed === false) ? null : count($parsed);
-	}
+	/* Sort order: the Email / Usage headers (the script sorts the rows and keeps
+	   the choice in a cookie, so the next visit comes in that order). Sizes for
+	   sorting are the stored ones (emails table, measured every 2 hours by
+	   update_disk_usage), any age, in KB: one query, never a du here. A mailbox
+	   not measured yet counts as 0 until its Usage cell has loaded. */
+	$kb_sizes = array();
+	$sres = $db->query('SELECT email, disk_usage FROM emails');
+	while ($sres && ($srow = $sres->fetchArray(SQLITE3_ASSOC)))
+		$kb_sizes[strtolower($srow['email'])] = (int)round((float)$srow['disk_usage'] * 1024);
+	$em_sort = (string)($_COOKIE['reqad_emails_sort'] ?? '');
+	if (!in_array($em_sort, array('email', 'email-desc', 'usage', 'usage-asc'), true))
+		$em_sort = 'email';
+	if ($em_sort !== 'email')   // email_list() is already A-Z
+		usort($emails2, function ($a, $b) use ($em_sort, $kb_sizes) {
+			$ua = $kb_sizes[$a['email']] ?? 0;
+			$ub = $kb_sizes[$b['email']] ?? 0;
+			switch ($em_sort) {
+				case 'email-desc': return strcmp($b['email'], $a['email']);
+				case 'usage':      return ($ub <=> $ua) ?: strcmp($a['email'], $b['email']);
+				default:           return ($ua <=> $ub) ?: strcmp($a['email'], $b['email']);
+			}
+		});
+	$sort_svg = array(
+		'up'   => "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'><path fill='none' stroke='currentColor' stroke-linecap='round' stroke-linejoin='round' stroke-width='1' d='M5 10l3 -3l3 3'/></svg>",
+		'down' => "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'><path fill='none' stroke='currentColor' stroke-linecap='round' stroke-linejoin='round' stroke-width='1' d='M5 6l3 3l3 -3'/></svg>",
+		'both' => "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16' style='opacity:.35'><path fill='none' stroke='currentColor' stroke-linecap='round' stroke-linejoin='round' stroke-width='1' d='M5 6l3 -3l3 3M5 10l3 3l3 -3'/></svg>",
+	);
+	/* the arrow a header shows for the current order */
+	$sort_arrow = function ($col) use ($em_sort, $sort_svg) {
+		if ($em_sort === $col)          return $col === 'usage' ? $sort_svg['down'] : $sort_svg['up'];
+		if ($em_sort === $col.'-desc')  return $sort_svg['down'];
+		if ($em_sort === $col.'-asc')   return $sort_svg['up'];
+		return $sort_svg['both'];
+	};
 
 	/* columns plugins add after Usage (Hosting Pro: the mailbox size) */
 	$plugin_cols = array_values(array_filter((array)plugin_filter('emails.columns', array()),
@@ -34,15 +60,11 @@
 	   rather than per row: the fallback in mail_client_hostname() shells out. */
 	$client_hosts = array();
 
-	/* Domains offering email, plus each account's total disk usage in MB — the
-	   Usage column shows every mailbox as a share of its own account's total. */
+	/* Domains offering email, for the Create dialog. */
 	$domains     = [];
-	$acct_usage  = [];
-	$res = $db->query("SELECT domain, disk_usage FROM accounts WHERE has_email=1 ORDER BY domain");
-	while ($drow = $res->fetchArray(SQLITE3_ASSOC)) {
+	$res = $db->query("SELECT domain FROM accounts WHERE has_email=1 ORDER BY domain");
+	while ($drow = $res->fetchArray(SQLITE3_ASSOC))
 		$domains[] = $drow['domain'];
-		$acct_usage[strtolower($drow['domain'])] = (float)$drow['disk_usage'];
-	}
    	
 ?>
           <!-- Page title -->
@@ -79,6 +101,11 @@
 
 
 
+		<style>
+			/* sortable headers (Email, Usage): look like the other headers */
+			.em-sort { color:inherit; text-decoration:none; white-space:nowrap; cursor:pointer; }
+			.em-sort:hover { color:var(--tblr-primary,#206bc4); text-decoration:none; }
+		</style>
 		<div class="col-12">
             <div class="card">
 		        <!-- div class="card-header">
@@ -95,8 +122,8 @@
                     <thead>
                       <tr>
                         <th class="w-1" style="background-color:#DEF;">ID</th>
-                        <th style="background-color:#DEF;">EMAIL <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'><path fill='none' stroke='currentColor' stroke-linecap='round' stroke-linejoin='round' stroke-width='1' d='M5 10l3 -3l3 3'/></svg></th>
-                        <th class="w-10" style="background-color:#DEF;">Usage</th>
+                        <th style="background-color:#DEF;"><a href="#" class="em-sort" data-col="email" title="Sort by address (click again to reverse)">EMAIL <span class="em-sort-arrow"><?=$sort_arrow('email');?></span></a></th>
+                        <th class="w-10" style="background-color:#DEF;"><a href="#" class="em-sort" data-col="usage" title="Sort by size, biggest first (click again to reverse)">Usage <span class="em-sort-arrow"><?=$sort_arrow('usage');?></span></a></th>
 <?php foreach ($plugin_cols as $pc): ?>
                         <th style="background-color:#DEF;"><?=h($pc['title']);?></th>
 <?php endforeach; ?>
@@ -121,11 +148,13 @@
 						foreach($emails2 as $email) {
 							$i++;
                     ?>
-                      <tr class="email-row" data-email="<?=$email['email'];?>" data-idx="<?=$i;?>" style="<?=$i>$items?'display:none;':'';?><?=$email['enabled']===false?'background-color:#FF000015;':'';?>">
+                      <? $hold = $email['send_hold'] ?? null;
+                         $hold_frozen = $hold ? count(mail_hold_frozen($email['email'])) : 0; ?>
+                      <tr class="email-row" data-email="<?=$email['email'];?>" data-usage="<?=(int)($kb_sizes[$email['email']] ?? 0);?>" data-idx="<?=$i;?>" style="<?=$i>$items?'display:none;':'';?><?=($email['enabled']===false || $hold)?'background-color:#FF000015;':'';?>">
                         <td data-label="ID">
                           <div class="d-flex">
                             <div class="flex-fill">
-                              <div class="text-muted"><?=$i;?>.</div>
+                              <div class="text-muted em-num"><?=$i;?>.</div>
                             </div>
                           </div>
                         </td>
@@ -137,24 +166,9 @@
                             </div>
                           </div>
                         </td>
-                        <td data-label="Usage">
-						<?	$mb_used   = (float)$email['disk_usage'];
-							$dom       = strtolower(substr(strrchr($email['email'], '@'), 1));
-							$acct_tot  = isset($acct_usage[$dom]) ? $acct_usage[$dom] : 0;
-							$mail_pct  = $acct_tot > 0 ? round($mb_used * 100 / $acct_tot, 1) : 0;
-							ob_start(); ?>
-                          <div class="d-flex">
-                            <div><strong><?=$mb_used>0?human_mb($mb_used):'-';?></strong>
-							<? if($acct_tot > 0) { ?><span class="text-muted">(<?=$mail_pct;?>%)</span><? } ?></div>
-                          </div>
-                          <div class="progress progress-xs">
-                            <div class="progress-bar" role="progressbar" style="width: <?=min($mail_pct, 100);?>%"></div>
-                          </div>
-						<?	/* plugins may show it against the mailbox's size (Hosting Pro) */
-							echo plugin_filter('emails.usage', ob_get_clean(), $email); ?>
-                        </td>
+                        <td data-label="Usage" class="em-usage"><span class="spinner-border spinner-border-sm text-muted" role="status"></span></td>
 <?php foreach ($plugin_cols as $pc): ?>
-                        <td data-label="<?=h($pc['title']);?>"><?=call_user_func($pc['cell'], $email);?></td>
+                        <td data-label="<?=h($pc['title']);?>" class="em-col"></td>
 <?php endforeach; ?>
                         <td class="text-muted" data-label="Status">
                         <? if($email['enabled']) { ?>
@@ -165,22 +179,13 @@
                         <? if(!empty($email['refuse_incoming'])) { ?>
                           <span class="badge bg-orange-lt border" title="Incoming mail is refused. Senders get: <?=h($email['refuse_message']);?>">Refuses mail</span>
                         <? } ?>
+                        <? if($hold) { ?>
+                          <span class="badge bg-red text-white" title="Since <?=h(date('Y-m-d H:i', $hold['since']));?>: <?=h($hold['kind'] === 'admin' ? $hold['reason'] : 'it '.$hold['reason'].'.');?> Mail sent with its login is refused until it gets a new password.">Sending held</span>
+                        <? } ?>
                         </td>
-                        <td data-label="Filters">
-                          <?	$fc = array_key_exists($email['email'], $filter_counts)
-							      ? $filter_counts[$email['email']] : 0; ?>
-                          <a href="/email-filters/?scope=account&amp;target=<?=urlencode($email['email']);?>"
-                             class="btn btn-white btn-md" title="<?=$fc === null
-                                ? 'This mailbox has a Sieve script Reqad cannot show as a list of rules'
-                                : 'Edit this mailbox\'s own filters';?>">Filters
-                            <? if($fc === null) { ?>
-                              <span class="badge bg-yellow text-yellow-fg ms-2">!</span>
-                            <? } else if($fc > 0) { ?>
-                              <span class="badge bg-blue text-blue-fg ms-2"><?=$fc;?></span>
-                            <? } else { ?>
-                              <span class="badge bg-default text-default-fg ms-2">0</span>
-                            <? } ?>
-                          </a>
+                        <td data-label="Filters" class="em-filters">
+                          <a href="/email-filters/?scope=account&amp;target=<?=urlencode($email['email']);?>" class="btn btn-white btn-md" title="Edit this mailbox's own filters">Filters
+                            <span class="spinner-border spinner-border-sm text-muted ms-2" role="status"></span></a>
                         </td>
                         <td>
                           <div class="btn-list flex-nowrap">
@@ -219,7 +224,7 @@
 </svg>
 							  Client Setup
                             </a>
-                            <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-edit-email" data-bs-email="<?=$email['email'];?>" data-bs-enabled="<?=$email['enabled']?1:0;?>" data-bs-refuse="<?=!empty($email['refuse_incoming'])?1:0;?>" data-bs-refuse-text="<?=h($email['refuse_message'] ?? '');?>" title="Edit this email account">Edit</a>
+                            <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-edit-email" data-bs-email="<?=$email['email'];?>" data-bs-enabled="<?=$email['enabled']?1:0;?>" data-bs-refuse="<?=!empty($email['refuse_incoming'])?1:0;?>" data-bs-refuse-text="<?=h($email['refuse_message'] ?? '');?>" data-bs-hold="<?=$hold ? h('Since '.date('Y-m-d H:i', $hold['since']).': '.($hold['kind'] === 'admin' ? $hold['reason'] : 'it '.$hold['reason'].'.')) : '';?>" data-bs-hold-frozen="<?=(int)$hold_frozen;?>" title="Edit this email account">Edit</a>
                             <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-delete-email" data-bs-email="<?=$email['email'];?>">Delete</a>
                           </div>
                         </td>
@@ -339,6 +344,24 @@
             <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
           </div>
           <div class="modal-body">
+            <div class="alert alert-danger" id="hold-wrap" style="display:none;">
+              <h4 class="alert-title">Sending from this mailbox is held</h4>
+              <div id="hold-why"></div>
+              <div class="mt-2 text-muted">Someone else probably knows its password: its messages were frozen and mail
+                sent with its login is refused. Reading mail still works. A new password below allows sending again.</div>
+              <label class="form-check mt-2 mb-0" style="cursor:pointer">
+                <input class="form-check-input" type="checkbox" name="release_hold" value="1" id="release-hold">
+                <span class="form-check-label">Allow sending again without a new password</span>
+              </label>
+              <div class="mt-2" id="hold-frozen-wrap">
+                <label class="form-label mb-1">Its <span id="hold-frozen-n"></span> frozen message(s), once sending is allowed again:</label>
+                <select name="hold_frozen" class="form-select" style="max-width:320px;">
+                  <option value="keep">Keep them in the mail queue</option>
+                  <option value="delete">Delete them (spam)</option>
+                  <option value="deliver">Deliver them (real mail)</option>
+                </select>
+              </div>
+            </div>
             <p>You can change the password for this email account, or disable it.</p>
             <div class="mb-3">
               <label class="form-label">Email address:</label>
@@ -529,14 +552,98 @@ jQuery(document).ready(function () {
 		$('#email-footer').html(html);
 	}
 
+	/* Usage, Filters and the add-ons' cells are asked for the rows on screen
+	   only (ajax-email-rows): they cost a du / Sieve / quota read per mailbox.
+	   A row is asked once; at most 200 a request, the rest after it. */
+	var emailLoading = false;
+	function loadEmailCells() {
+		if (emailLoading) return;
+		var want = [];
+		$('.email-row:visible').each(function () {
+			if (!$(this).data('cells') && want.length < 200) want.push($(this).data('email'));
+		});
+		if (!want.length) return;
+		emailLoading = true;
+		$.post('/?ajax=1', { action: 'ajax-email-rows', emails: want }, null, 'json')
+			.done(function (res) {
+				var rows = (res && res.rows) || {};
+				want.forEach(function (em) {
+					var $r = $('.email-row').filter(function () { return $(this).data('email') === em; });
+					var c = rows[em];
+					$r.data('cells', 1);
+					if (!c) { $r.find('.em-usage').text('-'); $r.find('.em-filters .spinner-border').remove(); return; }
+					if (typeof c.kb === 'number') $r.attr('data-usage', c.kb);   // the next sort uses the fresh size (KB)
+					$r.find('.em-usage').html(c.usage);
+					$r.find('.em-filters').html(c.filters);
+					$r.find('.em-col').each(function (i) { $(this).html(c.cols[i] || ''); });
+				});
+				emailLoading = false;
+				loadEmailCells();
+			})
+			.fail(function () {
+				emailLoading = false;
+				$('.email-row:visible').find('.em-usage .spinner-border').replaceWith('<span class="text-muted" title="Could not read the usage. Reload the page to try again.">?</span>');
+			});
+	}
+
 	function showEmailPage(start) {
 		emailStart = start;
 		$('.email-row').each(function() {
-			var idx = parseInt($(this).data('idx'));
+			var idx = parseInt($(this).attr('data-idx'), 10);   // attr: sorting renumbers the rows
 			$(this).toggle(idx >= emailStart && idx < emailStart + emailItems);
 		});
 		renderEmailFooter(emailTotal, emailStart);
+		loadEmailCells();
 	}
+	loadEmailCells();
+
+	/* Sorting (Email / Usage headers), as on the Accounts list. The rows are all
+	   on the page, so they are reordered here and numbered again; the choice goes
+	   into a cookie the page reads, so the next visit comes already sorted.
+	   Email = A-Z first, Usage = biggest first; a second click reverses. */
+	var emailSort = <?=json_encode($em_sort);?>;
+	var sortSvg = <?=json_encode($sort_svg);?>;
+	function drawSortArrows() {
+		$('.em-sort').each(function () {
+			var col = $(this).data('col'), svg = sortSvg.both;
+			if (emailSort === col) svg = col === 'usage' ? sortSvg.down : sortSvg.up;
+			else if (emailSort === col + '-desc') svg = sortSvg.down;
+			else if (emailSort === col + '-asc') svg = sortSvg.up;
+			$(this).find('.em-sort-arrow').html(svg);
+		});
+	}
+	function sortEmails() {
+		var rows = $('.email-row').get();
+		if (!rows.length) return;
+		var em = function (r) { return String(r.getAttribute('data-email')); };
+		var byEmail = function (a, b) { var x = em(a), y = em(b); return x < y ? -1 : (x > y ? 1 : 0); };
+		var use = function (r) { return parseInt(r.getAttribute('data-usage'), 10) || 0; };
+		rows.sort(function (a, b) {
+			switch (emailSort) {
+				case 'email-desc': return byEmail(b, a);
+				case 'usage':      return (use(b) - use(a)) || byEmail(a, b);
+				case 'usage-asc':  return (use(a) - use(b)) || byEmail(a, b);
+				default:           return byEmail(a, b);
+			}
+		});
+		var $body = $(rows[0]).parent();
+		rows.forEach(function (r, i) {
+			r.setAttribute('data-idx', i + 1);
+			$(r).find('.em-num').text((i + 1) + '.');
+			$body.append(r);
+		});
+		emailStart = 1;
+		filterEmails();   // shows page 1, or the rows a search picks
+	}
+	$('.em-sort').on('click', function (e) {
+		e.preventDefault();
+		var col = $(this).data('col');
+		if (col === 'usage') emailSort = emailSort === 'usage' ? 'usage-asc' : 'usage';
+		else                 emailSort = emailSort === 'email' ? 'email-desc' : 'email';
+		document.cookie = 'reqad_emails_sort=' + emailSort + '; path=/; max-age=31536000; SameSite=Strict; Secure';
+		drawSortArrows();
+		sortEmails();
+	});
 
 	$('#email-footer').on('click', '.page-link', function(e) {
 		e.preventDefault();
@@ -550,8 +657,14 @@ jQuery(document).ready(function () {
 
 	$('#email-search').on('keydown', function(e) {
 		if (e.key !== 'Enter') return;
-		var q = $(this).val().toLowerCase().trim();
-		if (q === '') { clearEmailSearch(); return; }
+		if ($(this).val().trim() === '') { clearEmailSearch(); return; }
+		filterEmails();
+	});
+
+	/* the search box's filter (Enter), or the current page when it is empty */
+	function filterEmails() {
+		var q = ($('#email-search').val() || '').toLowerCase().trim();
+		if (q === '') { showEmailPage(emailStart); return; }
 		var shown = 0;
 		$('.email-row').each(function() {
 			var matches = $(this).data('email').toLowerCase().indexOf(q) !== -1;
@@ -559,7 +672,8 @@ jQuery(document).ready(function () {
 			if (matches) shown++;
 		});
 		$('#email-footer').html('<p class="m-0 text-muted">' + shown + ' result' + (shown !== 1 ? 's' : '') + ' for &ldquo;' + $('<span>').text(q).html() + '&rdquo;</p>');
-	});
+		loadEmailCells();
+	}
 
 	$('#email-search-clear').on('click', clearEmailSearch);
 
@@ -618,6 +732,14 @@ jQuery(document).ready(function () {
 		                   .trigger('change');
 		$('#refuse-incoming').prop('checked', button.getAttribute('data-bs-refuse') === '1').trigger('change');
 		$('#refuse-message').val(button.getAttribute('data-bs-refuse-text') || '');
+		/* held by the stolen-password guard (app/functions/mail_guard.php) */
+		var hold = button.getAttribute('data-bs-hold') || '', nf = parseInt(button.getAttribute('data-bs-hold-frozen') || '0', 10);
+		$('#hold-wrap').toggle(hold !== '');
+		$('#hold-why').text(hold);
+		$('#release-hold').prop('checked', false);
+		$('#hold-frozen-n').text(nf);
+		$('#hold-frozen-wrap').toggle(nf > 0);
+		$('#hold-frozen-wrap select').val('keep');
   	});
 
 	$('#refuse-incoming').on('change', function() {
@@ -706,9 +828,13 @@ jQuery(document).ready(function () {
 					alert(res && res.error ? res.error : 'Could not start the webmail session.');
 					return;
 				}
+				// the browser's time zone, as Roundcube's own login form sends it
+				var tz = '';
+				try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) {}
 				$('<form>')
 					.attr({ method: 'post', action: res.url, target: name })
 					.append($('<input>').attr({ type: 'hidden', name: '_reqad_login', value: res.token }))
+					.append($('<input>').attr({ type: 'hidden', name: '_timezone', value: tz }))
 					.appendTo(document.body)
 					.submit()
 					.remove();

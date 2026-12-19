@@ -1,7 +1,8 @@
 #!/bin/bash
 # Restore a full hosting account from a backup tarball produced by backup.sh.
 # Recreates the system user (original uid/gid + password), homedir, databases,
-# web/php config, SSL, email and cron from a single backup-<user>/ archive.
+# web/php config, SSL, email (with its mailing lists), cron and the app
+# installer's list of its apps from a single backup-<user>/ archive.
 #
 # Refuses to touch a live account: if the user, its uid, or its domain already
 # exist, it aborts WITHOUT making any change.
@@ -133,7 +134,7 @@ if [ -d "${R}/databases" ]; then
 	# been given the same name here in the meantime)
 	if [ -f "${R}/databases/_assigned.txt" ]; then
 		while read -r adb; do
-			[[ "${adb}" =~ ^[A-Za-z0-9_]{1,64}$ ]] || continue
+			[[ "${adb}" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$ ]] || continue
 			${SQLITE} "${DB_FILE}" "INSERT OR IGNORE INTO db_owners (dbname, user, created) VALUES ('${adb}', '${USER}', strftime('%s','now'))" 2>/dev/null
 			AOWN=$(${SQLITE} "${DB_FILE}" "SELECT user FROM db_owners WHERE dbname='${adb}'" 2>/dev/null)
 			if [ "${AOWN}" = "${USER}" ]; then echo "assigned ${adb} to ${USER}"
@@ -268,12 +269,21 @@ restore_mail_domain() {   # $1 = domain  $2 = folder
 	fi
 	# dovecot users: append each mailbox line whose email isn't already present
 	if [ -s "${IN}/dovecot-users" ]; then
+		INBOX_LAYOUT=""
 		while IFS= read -r line; do
 			[ -z "${line}" ] && continue
 			mail=${line%%:*}
-			sudo grep -q "^${mail}:" /etc/dovecot/users 2>/dev/null || echo "${line}" | sudo tee -a /etc/dovecot/users >/dev/null
+			sudo grep -q "^${mail}:" /etc/dovecot/users 2>/dev/null && continue
+			echo "${line}" | sudo tee -a /etc/dovecot/users >/dev/null
+			case "${line}" in *[\ :]userdb_namespace/inbox/prefix=INBOX.\ *|*[\ :]userdb_namespace/inbox/prefix=INBOX.) INBOX_LAYOUT="${INBOX_LAYOUT} ${mail}" ;; esac
 		done < "${IN}/dovecot-users"
 		echo "restored dovecot mailbox auth lines"
+		# a restored mailbox that listed its folders under INBOX (moved from
+		# another server) has the fields on its line; the name space they need
+		# may not be on here yet: the script turns it on for it (merges nothing)
+		for mail in ${INBOX_LAYOUT}; do
+			sudo bash "${REQAD}/scripts/update/setup_dovecot_inbox_compat.sh" --layout=inbox "--user=${mail}" 2>&1 | sed 's/^ *//'
+		done
 	fi
 
 	# ---- email filters: domain tier ---------------------------------------
@@ -358,6 +368,43 @@ if [ -f "${R}/cron/crontab" ]; then
 	grep -qF '/usr/local/bin/reqad-cron ' "${R}/cron/crontab" && sudo /usr/local/reqad/scripts/cron/cron_helper.sh install
 	# jailed accounts: SHELL= kept in step with the restored shell
 	sudo /usr/local/reqad/scripts/account_shell.sh cron-sync "${USER}" >/dev/null 2>&1
+fi
+
+# ===========================================================================
+# 8b. password protected directories
+# ===========================================================================
+# The saved files are checked and written again by the panel's own code (never
+# copied as they are), then the sites' web server settings get their part: the
+# restored vhosts may come from a server with another web stack.
+if [ -d "${R}/protect" ] && [ -x /usr/local/reqad/bin/reqad ]; then
+	echo -e "${WHITE}── password protected directories ──${NC}"
+	sudo /usr/local/reqad/bin/reqad protect import "${USER}" "${R}/protect" 2>&1 | sed 's/^/  /'
+fi
+
+# ===========================================================================
+# 8c. the app installer's list of the account's apps
+# ===========================================================================
+# Their files and databases are back by now; each one goes back in the list
+# only when its files are there (its version is read from them), and the web
+# server and the app are fitted to this server.
+if [ -s "${R}/meta/app_installs.json" ] && [ -x /usr/local/reqad/bin/reqad ]; then
+	echo -e "${WHITE}── app installer ──${NC}"
+	sudo /usr/local/reqad/bin/reqad installer import "${USER}" "${R}/meta/app_installs.json" 2>&1 | sed 's/^/  /'
+fi
+
+# ===========================================================================
+# 8d. mailing lists
+# ===========================================================================
+# The lists of its mail domains (settings, members, sender lists, held
+# messages, archive), made again by the list engine; only for mail domains
+# restored above, and only when mailing lists are on here.
+if [ -s "${R}/email/mailing-lists.tar" ] && [ -x /usr/local/reqad/bin/reqad ]; then
+	echo -e "${WHITE}── mailing lists ──${NC}"
+	sudo /usr/local/reqad/bin/reqad mailing-list import "${USER}" - < "${R}/email/mailing-lists.tar" 2>&1 | sed 's/^/  /'
+	if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+		echo "  The backup's lists are in email/mailing-lists.tar of the archive: once mailing lists"
+		echo "  are on here, take them with: reqad mailing-list import ${USER} <that file>"
+	fi
 fi
 
 # ===========================================================================

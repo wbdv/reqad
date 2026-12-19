@@ -1,0 +1,16 @@
+# Reqad mailing lists: sends the queued posts to the members, then exits.
+# Started by reqad-mailing-list-run.path (again while spool/out holds jobs)
+# and by the housekeeping timer. Runs as reqadlist, never root.
+[Unit]
+Description=Reqad mailing lists: deliver queued posts
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=reqadlist
+Group=reqadlist
+UMask=0007
+ExecStart=/usr/local/bin/reqad-mailing-list run
+Nice=5
+PrivateTmp=yes
+ProtectSystem=full

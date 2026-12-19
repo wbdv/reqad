@@ -39,6 +39,20 @@ MARK='### --- Reqad managed (send-limits) --- ###'
 
 die() { echo "$*" >&2; exit 1; }
 
+# Exim 4.100's exim_dumpdb / exim_fixdb remove <db>.lockfile when they close,
+# and open the DB only if it is there ("Failed to open database lock file").
+# Only exim itself makes it again, on its next ratelimit write - so after one
+# reset the list read nothing and the page said "Nothing counted yet" though
+# every other counter was still there. Make it, as exim does (O_CREAT, never
+# truncated), before each call of either tool.
+LOCK="$DB.lockfile"
+ensure_lock() {
+    [ -L "$LOCK" ] && die "lock file is a symlink"
+    [ -e "$LOCK" ] && return 0
+    ( umask 027; : >> "$LOCK" ) || die "cannot create $LOCK"
+    chown -h exim:exim "$LOCK" 2>/dev/null || true
+}
+
 # The two key shapes the ACLs write. Kept here as the single source of truth:
 # a caller names a kind, never a key.
 key_for() {
@@ -71,6 +85,7 @@ list)
     # an empty list, not an error.
     [ -f "$DB" ] || exit 0
     [ -x "$DUMPDB" ] || die "exim_dumpdb not found at $DUMPDB"
+    ensure_lock
     "$DUMPDB" "$SPOOL" ratelimit 2>/dev/null | awk -F'key: ' '
       # 10-Sep-2026 12:28:00.552168 rate:      1.920 key: 1h/per_cmd/fail-webx.ro
       NF < 2 { next }
@@ -100,6 +115,7 @@ reset)
     [ -f "$DB" ] || exit 0
     [ -x "$FIXDB" ] || die "exim_fixdb not found at $FIXDB"
     k=$(key_for "$1" "$2")
+    ensure_lock
     # exim_fixdb is interactive only, and takes two lines per delete: the
     # record key on its own selects the record, `d` then deletes the selected
     # one. `d <key>` is not a thing — it answers "value missing".
@@ -117,8 +133,14 @@ reset-all)
     [ -x "$FIXDB" ] || die "exim_fixdb not found at $FIXDB"
     # Delete by key rather than unlinking the file: exim keeps the DB open and
     # would go on writing to a deleted inode until the next reload.
-    "$DUMPDB" "$SPOOL" ratelimit 2>/dev/null \
-      | sed -n 's/^.*key: \(1h\/per_\(rcpt\|cmd\)\/[A-Za-z0-9.:_-]*\)[ \t]*$/\1/p' \
+    # Keys are read first (dumpdb removes the lock file on exit), then the
+    # lock file is made again for fixdb.
+    ensure_lock
+    keys=$("$DUMPDB" "$SPOOL" ratelimit 2>/dev/null \
+      | sed -n 's/^.*key: \(1h\/per_\(rcpt\|cmd\)\/[A-Za-z0-9.:_-]*\)[ \t]*$/\1/p')
+    [ -n "$keys" ] || exit 0
+    ensure_lock
+    printf '%s\n' "$keys" \
       | { while read -r k; do printf '%s\nd\n' "$k"; done; printf 'q\n'; } \
       | "$FIXDB" "$SPOOL" ratelimit >/dev/null 2>&1
     ;;

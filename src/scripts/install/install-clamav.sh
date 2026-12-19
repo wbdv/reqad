@@ -2,11 +2,12 @@
 #
 # Reqad — install and activate ClamAV mail scanning on a server.
 #
-#   curl -sL https://repo.reqad.net/install-clamav.sh | bash
+#   bash /usr/local/reqad/scripts/install/install-clamav.sh
 #
 # Environment overrides:
-#   CLAMAV_VERSION=1.5.4        upstream engine version to fetch
+#   CLAMAV_VERSION=1.5.5        upstream engine version to fetch
 #   CLAMAV_SHA256=<hex>         expected checksum (skip check with "none")
+#   CLAMAV_UPGRADE=yes|no       upgrade an engine older than CLAMAV_VERSION
 #   REQAD_TIER=prod|test        which Reqad repo tier to install our RPMs from
 #   WITH_SIGS=yes|no            also install the third-party signature feeds
 #   SCAN_MODE=tag|deny|none     wire exim straight away, and how
@@ -18,8 +19,9 @@
 #   3. reqad-clamav-sigs   -- Sanesecurity/Foxhole/URLhaus feeds  (WITH_SIGS)
 set -uo pipefail
 
-CLAMAV_VERSION="${CLAMAV_VERSION:-1.5.4}"
-CLAMAV_SHA256="${CLAMAV_SHA256:-1f4d381226b3cb5f4b1897253a496cf774a975fa1934e8610d7899f614f144dc}"
+CLAMAV_VERSION="${CLAMAV_VERSION:-1.5.5}"
+CLAMAV_SHA256="${CLAMAV_SHA256:-aadfd9ec317c8b65c85b870c27cb60ce3f105414c21045c38828de815ad3c426}"
+CLAMAV_UPGRADE="${CLAMAV_UPGRADE:-yes}"
 REQAD_TIER="${REQAD_TIER:-prod}"
 WITH_SIGS="${WITH_SIGS:-yes}"
 SCAN_MODE="${SCAN_MODE:-none}"
@@ -54,10 +56,33 @@ if ! rpm -q reqad >/dev/null 2>&1 && [ ! -f /usr/local/reqad/public_html/index.p
 fi
 
 # ── 1. Upstream ClamAV ───────────────────────────────────────────────────────
+# An engine already here is upgraded when it is older than CLAMAV_VERSION
+# (CLAMAV_UPGRADE=no leaves it alone), never downgraded. The version comes from
+# the binary itself, not rpm: a source build owns no package.
+ENGINE_UPGRADED=0
+need_engine=1
 if [ -x /usr/local/sbin/clamd ]; then
-    have=$(rpm -q --qf '%{VERSION}' clamav 2>/dev/null || echo "unknown")
-    step "ClamAV already present (${have}) — skipping engine install"
-else
+    have=$(/usr/local/sbin/clamd --version 2>/dev/null | sed -n 's#^ClamAV \([0-9][0-9.]*\).*#\1#p')
+    if [ -z "$have" ]; then
+        warn "ClamAV is present but its version could not be read — leaving the engine alone"
+        need_engine=0
+    elif [ "$have" = "$CLAMAV_VERSION" ]; then
+        step "ClamAV ${have} already present"
+        need_engine=0
+    elif [ "$(printf '%s\n%s\n' "$have" "$CLAMAV_VERSION" | sort -V | tail -1)" = "$have" ]; then
+        step "ClamAV ${have} already present (newer than ${CLAMAV_VERSION}) — leaving it"
+        need_engine=0
+    else
+        case "$CLAMAV_UPGRADE" in
+         yes|true|1) step "ClamAV ${have} is older than ${CLAMAV_VERSION} — upgrading the engine"
+                     ENGINE_UPGRADED=1 ;;
+         *)          step "ClamAV ${have} present, ${CLAMAV_VERSION} available — not upgrading (CLAMAV_UPGRADE=${CLAMAV_UPGRADE})"
+                     need_engine=0 ;;
+        esac
+    fi
+fi
+
+if [ "$need_engine" -eq 1 ]; then
     # The copy on repo.reqad.net first (clamav.net is often too slow to give
     # the 45 MB in time), then clamav.net itself. Both go through the same
     # checksum, so the copy is trusted no more than the original. When you
@@ -141,6 +166,15 @@ fi
 
 systemctl enable --now freshclam.service >>"$LOG" 2>&1 || :
 systemctl enable --now clamd.service     >>"$LOG" 2>&1 || :
+
+# The clamav.net RPM has no scriptlets, so an upgrade restarts nothing: the
+# daemons keep running the old binaries until restarted here. clamd then
+# reloads its ~300MB of signatures, so scanning pauses for a minute or so.
+if [ "$ENGINE_UPGRADED" -eq 1 ]; then
+    step "Restarting freshclam and clamd on the new engine"
+    systemctl try-restart freshclam.service >>"$LOG" 2>&1 || warn "freshclam restart failed — see $LOG"
+    systemctl try-restart clamd.service     >>"$LOG" 2>&1 || warn "clamd restart failed — see $LOG"
+fi
 
 step "Waiting for clamd to load its databases"
 for _ in $(seq 1 90); do

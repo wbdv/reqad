@@ -50,10 +50,7 @@ if ($errmsg == '' && $cron_cmd == '') {
 
 $schedule = "$cron_min $cron_hour $cron_dom $cron_mon $cron_dow";
 
-// plan limits for an account's own crontab (limit_allows: core allows all)
-if ($errmsg == '' && $cron_user !== 'root' && ($limit_err = limit_allows($cron_user, 'cron', array('line' => $cron_cmd))) !== '') {
-    $errmsg = 'Error: '.$limit_err;
-}
+// an account's plan limits: cron_add() asks limit_allows()
 
 if ($cron_user === 'root') {
     // root → /etc/crontab (includes user field in line)
@@ -73,28 +70,17 @@ if ($cron_user === 'root') {
         error_log(date("Y-m-d H:i:s") . substr((string)microtime(), 1, 8) . " " . $_SERVER["REMOTE_ADDR"] . " " . auth_user() . " create cron (global): $line\n", 3, '../log/route_log');
     }
 
-} else {
-    // regular user → /var/spool/cron/<user> (no user field in line)
-    $line      = "$schedule $cron_cmd";
-    $cron_file = '/var/spool/cron/' . $cron_user;
-
-    if ($errmsg == '') {
-        $existing = (int)trim(shell_exec("sudo grep -cF " . escapeshellarg($line) . " " . escapeshellarg($cron_file) . " 2>/dev/null"));
-        if ($existing > 0) {
-            $errmsg = "Error: An identical cron entry already exists.";
-        }
-    }
-
-    if ($errmsg == '') {
-        shell_exec('echo ' . escapeshellarg($line) . ' | sudo tee --append ' . escapeshellarg($cron_file) . ' > /dev/null');
-        // A spool file created by tee lands as root:root 0644 — crond skips any
-        // crontab with group/other bits set, so the job would never run.
-        shell_exec('sudo chown ' . escapeshellarg($cron_user . ':' . $cron_user) . ' ' . escapeshellarg($cron_file));
-        shell_exec('sudo chmod 600 ' . escapeshellarg($cron_file));
-        // jailed / SFTP-only accounts: SHELL= first, so the job runs in the sandbox
-        account_shell_cron_sync($cron_user);
-        $successmsg = "Cron job successfully added for user $cron_user.";
-        error_log(date("Y-m-d H:i:s") . substr((string)microtime(), 1, 8) . " " . $_SERVER["REMOTE_ADDR"] . " " . auth_user() . " create cron (user=$cron_user): $line\n", 3, '../log/route_log');
+} elseif ($errmsg == '') {
+    // A hosting account's job is saved the way the account panel saves it
+    // (app/functions/cron.php: "# reqad-cron <id>" + the reqad-cron wrapper,
+    // "#reqad-off " in front when disabled), so both panels show the same job.
+    $cron_on = !empty($_POST["cron_on"]);
+    $r = cron_add($cron_user, array('name' => trim($_POST['cron_name'] ?? ''), 'schedule' => $schedule, 'command' => $cron_cmd, 'on' => $cron_on));
+    if (!$r['ok']) {
+        $errmsg = 'Error: '.$r['error'];
+    } else {
+        $successmsg = "Cron job successfully added for user $cron_user".($cron_on ? '.' : ' (disabled).');
+        error_log(date("Y-m-d H:i:s") . substr((string)microtime(), 1, 8) . " " . $_SERVER["REMOTE_ADDR"] . " " . auth_user() . " create cron (user=$cron_user, id=" . ($r['data']['id'] ?? '') . ($cron_on ? '' : ', disabled') . "): $schedule $cron_cmd\n", 3, '../log/route_log');
     }
 }
 ?>

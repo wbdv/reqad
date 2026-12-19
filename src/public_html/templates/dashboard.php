@@ -198,10 +198,9 @@
                   </div>
                   <div class="d-flex align-items-baseline">
                     <div class="h1 mb-0 me-2" id="d-load">&nbsp;</div>
-                    <div class="me-auto">
-                      <span class="text-green d-inline-flex align-items-center lh-1">
-                        0% <svg xmlns="http://www.w3.org/2000/svg" class="icon ms-1" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><polyline points="3 17 9 11 13 15 21 7" /><polyline points="14 7 21 7 21 14" /></svg>
-                      </span>
+                    <div class="ms-auto lh-1">
+                      <?php /* the top bar's load box does this on wide screens */ ?>
+                      <a href="/processes/" class="text-muted small<?=header_load_on() ? ' d-lg-none' : ''?>" title="What the server runs now">Processes &rsaquo;</a>
                     </div>
                   </div>
                 </div>
@@ -248,7 +247,7 @@
             </div>
 <? if( isset($ini["email"]) && $ini["email"]==1 ) { ?>
             <div class="col-sm-6 col-lg-3" id="d-mailqueue-card" style="display:none;">
-              <a href="/email-stats/" class="card card-link">
+              <a href="/email/" class="card card-link">
                 <div class="card-body">
                   <div class="d-flex align-items-center">
                     <div class="subheader">Mail queue</div>

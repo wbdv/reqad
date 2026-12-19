@@ -213,6 +213,22 @@ enable_managesieve
 # its comments). Run here too so a Roundcube update never leaves either behind.
 /bin/bash /usr/local/reqad/scripts/update/install-webmail-autologin.sh || true
 
+# --- Roundcube's own updater (bin/update.sh: DB schema, config check) -------
+# Its output is shown, never thrown away: a failed schema step used to go
+# unseen for months (v182: version row stuck at 2022100100, so every run
+# retried a rename that was already done). php82's CLI php.ini disables
+# system(), which update.sh needs for its vendor check, so lift that for this
+# one run. A problem is a warning only - it never stops the reqad update.
+rc_db_update() {
+    local out rc=0
+    out=$(/usr/bin/php82 -d disable_functions= "$INSTALL_DIR/bin/update.sh" --version="$1" 2>&1) || rc=$?
+    [ -n "$out" ] && echo "$out" | sed 's/^/  /'
+    if [ $rc -ne 0 ] || echo "$out" | grep -q 'FAILED\|ERROR\|Fatal error'; then
+        echo "WARNING: Roundcube's database update reported a problem (see above)." >&2
+    fi
+    return 0
+}
+
 set -e
 
 # --- Get installed version ---
@@ -245,7 +261,7 @@ LATEST_VER="${LATEST#v}"
 # --- Always run DB migrations (idempotent; catches schema gaps even when files are current) ---
 if [ -x "$INSTALL_DIR/bin/update.sh" ]; then
     echo "Running DB migrations ..."
-    /usr/bin/php82 "$INSTALL_DIR/bin/update.sh" --version="$INSTALLED" 2>/dev/null || true
+    rc_db_update "$INSTALLED"
 fi
 
 if [ "$INSTALLED" = "$LATEST_VER" ]; then
@@ -293,7 +309,7 @@ cp -a "$WORK_DIR/config_backup/." "$INSTALL_DIR/config/"
 # --- Run DB migrations via Roundcube's own updater ---
 if [ -x "$INSTALL_DIR/bin/update.sh" ]; then
     echo "Running DB migrations ..."
-    /usr/bin/php82 "$INSTALL_DIR/bin/update.sh" --version="$INSTALLED" 2>/dev/null || true
+    rc_db_update "$INSTALLED"
 fi
 
 # --- Fix ownership ---

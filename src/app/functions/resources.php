@@ -276,7 +276,7 @@ function resources_db_users(array $accounts, array $conn) {
 	}
 	$out = array();
 	foreach (array_keys($conn) as $dbu) {
-		if (strpos($dbu, 'rqpma-') === 0)
+		if (strpos($dbu, 'rqpma-') === 0 || strpos($dbu, 'rqimp-') === 0)
 			continue;
 		if (isset($map['m'][$dbu])) { $out[$dbu] = $map['m'][$dbu]; continue; }
 		foreach ($accounts as $u)
@@ -550,9 +550,10 @@ function resources_collect() {
 
 /* ---- reading -------------------------------------------------------------- */
 
-/* range => array(seconds per point, points, stored resolution) */
+/* range => array(seconds per point, points, stored resolution). '2days' is
+   only for 2087's page of one account (10-minute points from the 5-minute ones). */
 function resources_ranges() {
-	return array('day' => array(300, 288, 300), 'week' => array(3600, 168, 3600), 'month' => array(14400, 180, 3600));
+	return array('day' => array(300, 288, 300), '2days' => array(600, 288, 300), 'week' => array(3600, 168, 3600), 'month' => array(14400, 180, 3600));
 }
 
 /* A pool file's PHP limits: workers (pm.max_children) and the time limit
@@ -647,7 +648,7 @@ function resources_report($user, $range = 'day') {
 		return result_error("Account $user does not exist.");
 	$ranges = resources_ranges();
 	if (!isset($ranges[$range]))
-		return result_error('range: day, week or month.');
+		return result_error('range: day, 2days, week or month.');
 	list($step, $count, $res) = $ranges[$range];
 	$now = time();
 	$end = intdiv($now, $step) * $step + $step;
@@ -699,6 +700,66 @@ function resources_report($user, $range = 'day') {
 		'buckets' => array_values($B), 'current' => $nowv, 'current_cpu' => is_array($last) ? !empty($last['cpu_ok']) : false,
 		'events' => resources_events($user, $from), 'limits' => $limits,
 	));
+}
+
+/*
+ * 2087 Resource Usage > one account (templates/resources-account.php): the
+ * report of resources_report() plus what the page needs to say how much of
+ * the server the account takes and how close it came to its limits:
+ *   kinds    kind => avg / highest check of CPU, memory, processes over the
+ *            range (avg over all the account's checks, like the report)
+ *   total    the same for all its kinds together
+ *   server   the whole server: avg / highest CPU and memory over the range,
+ *            and per point (srv_points: t => [cpu avg, mem avg])
+ */
+function resources_account_view($user, $range = 'day') {
+	$r = resources_report($user, $range);
+	if (!$r['ok'])
+		return $r;
+	$d = $r['data'];
+	list(, , $res) = resources_ranges()[$range];
+	$kinds = array();
+	$total = $server = array('n' => 0, 'cpu' => 0, 'cpu_max' => 0, 'mem' => 0, 'mem_max' => 0, 'pr' => 0, 'pr_max' => 0);
+	$points = array();
+	$rdb = resources_db();
+	if ($rdb) {
+		$st = $rdb->prepare('SELECT user, kind, SUM(n) n, SUM(cpu) cpu, MAX(cpu_max) cpu_max, SUM(mem) mem, MAX(mem_max) mem_max, SUM(pr) pr, MAX(pr_max) pr_max
+			FROM res_points WHERE user IN (:u, \'-\') AND res = :r AND t >= :f AND t < :e GROUP BY user, kind');
+		$st->bindValue(':u', $user, SQLITE3_TEXT);
+		$st->bindValue(':r', $res, SQLITE3_INTEGER);
+		$st->bindValue(':f', $d['from'], SQLITE3_INTEGER);
+		$st->bindValue(':e', $d['to'], SQLITE3_INTEGER);
+		$q = $st->execute();
+		$rows = array();
+		while ($q && ($row = $q->fetchArray(SQLITE3_ASSOC))) $rows[$row['user']][$row['kind']] = $row;
+		$norm = function (array $row, $n) {
+			$n = max(1, $n);
+			return array('n' => (int)$row['n'], 'cpu' => round($row['cpu'] / $n, 2), 'cpu_max' => round((float)$row['cpu_max'], 1),
+			             'mem' => round($row['mem'] / $n, 1), 'mem_max' => round((float)$row['mem_max'], 1),
+			             'pr' => round($row['pr'] / $n, 2), 'pr_max' => (int)round((float)$row['pr_max']));
+		};
+		if (isset($rows[$user]['tot'])) {
+			$n = (int)$rows[$user]['tot']['n'];
+			foreach ($rows[$user] as $k => $row)
+				if ($k === 'tot') $total = $norm($row, $n);
+				else $kinds[$k] = $norm($row, $n) + array('name' => resources_kind_name($k));
+		}
+		if (isset($rows['-']['tot']))
+			$server = $norm($rows['-']['tot'], (int)$rows['-']['tot']['n']);
+		foreach (resources_rows(array('-'), $res, $d['from'], $d['to']) as $row) {
+			$t = $d['from'] + intdiv((int)$row['t'] - $d['from'], $d['step']) * $d['step'];
+			$p = $points[$t] ?? array(0, 0, 0);
+			$points[$t] = array($p[0] + (float)$row['cpu'], $p[1] + (float)$row['mem'], $p[2] + (int)$row['n']);
+		}
+		foreach ($points as &$p)
+			$p = array(round($p[0] / max(1, $p[2]), 2), round($p[1] / max(1, $p[2]), 1));
+		unset($p);
+	}
+	$d['kinds'] = $kinds;
+	$d['total'] = $total;
+	$d['server'] = $server;
+	$d['srv_points'] = $points;
+	return result_ok('', $d);
 }
 
 /*

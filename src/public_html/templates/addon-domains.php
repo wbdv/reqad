@@ -174,19 +174,19 @@
                         </td>
 					<? if($mail_col): $ms = $mail_state[$domain] ?? ''; ?>
                         <td data-label="Email">
-						<? if($ms === ''): ?>
-							<span class="text-muted" style="font-size:0.85em;" title="Email is off for the whole account (Accounts &gt; Edit)">account off</span>
-						<? elseif($ms === 'on'): ?>
-							<span class="badge bg-green-lt">on</span>
-							<a href="#" class="addon-mail-btn text-muted ms-1" style="font-size:0.85em;" data-domain="<?=h($domain);?>" data-state="off">turn off</a>
-						<? elseif($ms === 'off'): ?>
-							<span class="badge bg-secondary-lt">off</span>
-							<a href="#" class="addon-mail-btn ms-1" style="font-size:0.85em;" data-domain="<?=h($domain);?>" data-state="on">turn on</a>
-						<? else: ?>
-							<span class="badge bg-red-lt" title="The rest of the account has email, but this site has none: mail to it is refused">not set up</span>
-							<a href="#" class="addon-mail-btn ms-1" style="font-size:0.85em;" data-domain="<?=h($domain);?>" data-state="on">fix</a>
-							<a href="#" class="addon-mail-btn text-muted ms-1" style="font-size:0.85em;" data-domain="<?=h($domain);?>" data-state="off">turn off</a>
-						<? endif; ?>
+						<? /* the switch = whether the site should have email; "missing"
+						      is on (wanted) but not set up, fixed by turning it on again */ ?>
+							<div class="d-flex align-items-center" style="white-space:nowrap;">
+								<label class="form-check form-switch m-0" title="<?=$ms === '' ? 'Email is off for the whole account (Accounts &gt; Edit)' : ($ms === 'off' ? 'Turn on email for this domain' : 'Turn off email for this domain');?>">
+									<input class="form-check-input addon-mail-switch" type="checkbox" data-domain="<?=h($domain);?>"<?=$ms === 'on' || $ms === 'missing' ? ' checked' : '';?><?=$ms === '' ? ' disabled' : '';?>>
+								</label>
+							<? if($ms === ''): ?>
+								<span class="text-muted ms-1" style="font-size:0.85em;">account off</span>
+							<? elseif($ms === 'missing'): ?>
+								<span class="badge bg-red-lt ms-1" title="The rest of the account has email, but this site has none: mail to it is refused">not set up</span>
+								<a href="#" class="addon-mail-fix ms-1" style="font-size:0.85em;" data-domain="<?=h($domain);?>">fix</a>
+							<? endif; ?>
+							</div>
                         </td>
 					<? endif; ?>
                         <td class="text-muted" data-label="Document Root">
@@ -199,7 +199,7 @@
 						<? else: foreach($rd as $x): ?>
 							<div style="white-space:nowrap;" title="<?=$x['code'] == 301 ? 'Permanent (301)' : 'Temporary (302)';?><?=$x['keep'] ? ', keeps the rest of the address' : '';?>">
 								<?=$x['host'] !== '' ? '<span class="text-muted">'.h($x['host']).'</span> ' : '';?>&rarr; <?=h(preg_replace('#^https?://#', '', $x['to']));?>
-								<span class="badge bg-secondary-lt" style="font-size:.7em;"><?=(int)$x['code'];?></span>
+								<span class="badge <?=$x['code'] == 301 ? 'bg-purple' : 'bg-orange';?>" style="font-size:0.8em;font-weight:bold;vertical-align:top"><?=(int)$x['code'];?></span>
 							</div>
 						<? endforeach; endif; ?>
                         </td>
@@ -676,16 +676,26 @@ jQuery(document).ready(function () {
 		$('#redirect-addon').unbind('submit').submit();
 	});
 
-	/* email on / off for a site */
-	$('.addon-mail-btn').on('click', function (e) {
-		e.preventDefault();
-		var d = $(this).data('domain'), st = $(this).data('state');
-		if (st === 'off' && !confirm('Turn off email for ' + d + '?\n\nRefused while it has mailboxes. Its forwarders and autoresponders are deleted, and when its DNS is at the DNS provider its MX and DKIM records go and SPF says it sends no mail.'))
-			return;
+	/* email on / off for a site (the switch), or set up what is missing (fix) */
+	function addonMailPost(d, st, el) {
 		$('#addon-mail-domain').val(d);
 		$('#addon-mail-state').val(st);
-		$(this).replaceWith('<span class="text-muted" style="font-size:0.85em;">working…</span>');
+		$('.addon-mail-switch').prop('disabled', true);
+		$('.addon-mail-fix').css('pointer-events', 'none');
+		$(el).closest('td').children('div').append('<span class="text-muted ms-2" style="font-size:0.85em;">working…</span>');
 		$('#addon-mail').submit();
+	}
+	$('.addon-mail-switch').on('change', function () {
+		var d = $(this).data('domain'), on = $(this).is(':checked');
+		if (!on && !confirm('Turn off email for ' + d + '?\n\nRefused while it has mailboxes. Its forwarders and autoresponders are deleted, and when its DNS is at the DNS provider its MX and DKIM records go and SPF says it sends no mail.')) {
+			$(this).prop('checked', true);
+			return;
+		}
+		addonMailPost(d, on ? 'on' : 'off', this);
+	});
+	$('.addon-mail-fix').on('click', function (e) {
+		e.preventDefault();
+		addonMailPost($(this).data('domain'), 'on', this);
 	});
 
 	$('#delete-addon').submit(function(event) {

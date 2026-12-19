@@ -30,8 +30,11 @@ $php_ini_allowed = array(
 	'short_open_tag' => 'boolean',
 	'upload_max_filesize' => 'numeric',
 	'expose_php' => 'boolean',
-	'zlib.output_compression' => 'boolean'
+	'zlib.output_compression' => 'boolean',
+	'pcre.jit' => 'flag01'
 );
+// PHP's own default for each 'flag01' key (used when php.ini has no active line)
+$php_ini_flag_defaults = array('pcre.jit' => 1);
 
 $php_versions = array_map('trim', explode(',', $ini['php_versions']));
 if(!isset($_POST['phpver']) || !in_array($_POST['phpver'], $php_versions)) {
@@ -74,6 +77,13 @@ if($errmsg == '') {
 		}
 	}
 
+	/* PHP-FPM reads these files only when it starts or reloads, so note what
+	   they hold now and reload the versions whose files changed (end of file). */
+	$fpm_versions = (isset($_POST["save_to_all"]) && $_POST["save_to_all"]=='on') ? $php_versions : array($phpver);
+	$ini_sums_before = array();
+	foreach(array_merge($phpini_path, $opcache_path, $apcu_path) as $f)
+		$ini_sums_before[$f] = trim((string)shell_exec('md5sum '.escapeshellarg($f).' 2>/dev/null'));
+
 	if($errmsg == '') {
 
 		foreach($phpini_path as $phpini_path_cur) {
@@ -97,12 +107,20 @@ if($errmsg == '') {
 
 			foreach($php_ini_allowed as $var => $type) {
 				$var2 = str_replace('.', '_', $var);
+				if($type=='flag01') {
+					// 1/0 switch: its own reader/writer (the code below expects On/Off
+					// and "key =" with a space, and would append a blank line)
+					if(php_ini_flag_set($phpini_path_cur, $var, isset($_POST[$var2]) && $_POST[$var2]=='on', $php_ini_flag_defaults[$var]))
+						$successmsg = "PHP Settings saved.";
+					continue;
+				}
 				if(!isset($php_ini[$var])) {
 					// search for commented setting
 					$output = trim(shell_exec("grep -e '^;$var' $phpini_path_cur | tail -n 1"));
 					if($output=='') {
 						// if not found, append settings
 						shell_exec("echo '$var =' | sudo tee --append $phpini_path_cur");
+						$php_ini[$var] = '';
 					} else {
 						// if found, uncomment setting and parse it
 						error_log(date("Y-m-d H:i:s").substr((string)microtime(), 1, 8)." ".$_SERVER["REMOTE_ADDR"]." ".auth_user()." sudo sed -i 's/^;$var =/$var =/' $phpini_path_cur\n", 3, '../log/debug_log');
@@ -123,7 +141,7 @@ if($errmsg == '') {
 						shell_exec("sudo sed -i 's/^$var = On.*/$var = Off/' $phpini_path_cur");
 						$successmsg =  "PHP Settings saved.";
 					}
-				} else if($php_ini[$var]!=$_POST[$var2]) {
+				} else if($php_ini[$var]!=($_POST[$var2] ?? '')) {
 					// never write a blank numeric value — php reads "var =" as 0
 					if($type=='numeric' && (!isset($_POST[$var2]) || trim($_POST[$var2])===''))
 						continue;
@@ -325,6 +343,38 @@ if($errmsg == '' && isset($_POST['apcu_present'])) {
 			}
 		}
 	}
+}
+
+// ---- reload PHP-FPM of the versions whose ini files changed ----
+if(isset($ini_sums_before)) {
+	$reloaded = array();
+	$reload_failed = array();
+	foreach($fpm_versions as $v) {
+		$dir = ($v == $ini['php']) ? '/etc' : '/etc/opt/remi/php'.str_replace('.', '', $v);
+		$changed = false;
+		foreach(array($dir.'/php.ini', $dir.'/php.d/10-opcache.ini', $dir.'/php.d/40-apcu.ini') as $f)
+			if(isset($ini_sums_before[$f]) && $ini_sums_before[$f] !== trim((string)shell_exec('md5sum '.escapeshellarg($f).' 2>/dev/null')))
+				$changed = true;
+		if(!$changed)
+			continue;
+		$svc = addon_fpm_service($ini, $v);
+		// only a running service: a version with no sites may be stopped on purpose
+		if(trim((string)shell_exec('systemctl is-active '.escapeshellarg($svc).' 2>/dev/null')) !== 'active')
+			continue;
+		$bin = ($v == $ini['php']) ? '/usr/sbin/php-fpm' : '/opt/remi/php'.str_replace('.', '', $v).'/root/usr/sbin/php-fpm';
+		$o = array();
+		exec('sudo -n '.escapeshellarg($bin).' -t 2>&1', $o, $rc);
+		if($rc === 0)
+			exec('sudo -n systemctl reload '.escapeshellarg($svc).' 2>&1', $o, $rc);
+		if($rc === 0)
+			$reloaded[] = $v;
+		else
+			$reload_failed[] = $v;
+	}
+	if($reloaded)
+		$successmsg .= ' PHP-FPM '.implode(', ', $reloaded).' reloaded.';
+	if($reload_failed)
+		$errmsg = 'Saved, but PHP-FPM '.implode(', ', $reload_failed).' could not be reloaded; the change applies after its next restart.';
 }
 
 if($errmsg == '' && $successmsg == '') {

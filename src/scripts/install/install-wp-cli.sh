@@ -26,13 +26,17 @@ fi
 #
 #  wp-cli
 
-if [ ! -f "/usr/local/bin/wp" ]; then
-    echo -n "Installing wp-cli                 "
-    (
-		curl -s -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
-		chmod +x /usr/local/bin/wp
-    ) >> ./install_reqad.log 2>&1
+# The packaged wp-cli (/usr/bin/wp, rpm wp-cli from EPEL, kept current by dnf).
+# An old downloaded phar in /usr/local/bin/wp becomes a link to it.
+echo -n "Installing wp-cli                 "
+(
+	rpm -q wp-cli >/dev/null 2>&1 || dnf -y install wp-cli
+	bash /usr/local/reqad/scripts/update/setup_wp_cli.sh
+) >> ./install_reqad.log 2>&1
+if [ -x /usr/bin/wp ]; then
 	echo -e "[ ${GREEN}OK${NC} ]"
+else
+	echo -e "[ ${RED}FAILED${NC} ]"
 fi
 
 if [ $(grep -e '^wptoolkit=' /usr/local/reqad/etc/server-software.ini | wc -l) -eq 0 ]; then

@@ -12,11 +12,13 @@
 <div id="step1">
   <div class="col-12">
     <div class="card">
-      <div class="card-header"><h4 class="card-title">Remote cPanel Server</h4></div>
+      <div class="card-header"><h4 class="card-title">The old server</h4></div>
       <div class="card-body">
+        <p class="text-muted mb-2">Move hosting accounts here from a <strong>cPanel</strong> server or from another <strong>Reqad</strong> server
+          (the kind is found when you connect).</p>
         <div class="alert alert-info mb-3" role="alert">
           <strong>Before you start:</strong> The SSH public key of the <em>reqad</em> system user
-          must be added to <code>root@remote-server:~/.ssh/authorized_keys</code>.
+          must be added to <code>root@old-server:~/.ssh/authorized_keys</code>.
         </div>
 <?php
 $pubkey = transfer_ssh_pubkey();
@@ -35,7 +37,7 @@ if(!$pubkey) {
         <form id="transfer-form">
           <div class="row g-3 mb-3">
             <div class="col-md-6">
-              <label class="form-label">cPanel Server <span class="text-danger">*</span></label>
+              <label class="form-label">Server <span class="text-danger">*</span></label>
               <input type="text" class="form-control" id="tf-server" placeholder="hostname or IP address" required>
             </div>
             <div class="col-md-2">
@@ -49,7 +51,7 @@ if(!$pubkey) {
           </div>
           <div id="step1-error" class="alert alert-danger mb-3" style="display:none"></div>
           <button type="submit" class="btn btn-primary">
-            Connect to cPanel server
+            Connect
           </button>
         </form>
       </div>
@@ -97,7 +99,7 @@ if(!$pubkey) {
   <div class="col-12">
     <div class="card">
       <div class="card-header">
-        <h4 class="card-title">Accounts on <span id="acc-server"></span></h4>
+        <h4 class="card-title">Accounts on <span id="acc-server"></span> <span id="acc-source" class="ms-2"></span></h4>
         <div class="card-options">
           <a href="#" id="btn-acc-zones" class="btn btn-sm btn-outline-primary me-2" title="Copy the server's DNS zones here, also those no account owns">DNS zones</a>
           <a href="#" id="btn-acc-back" class="btn btn-sm btn-outline-secondary">&#8592; Back</a>
@@ -201,7 +203,7 @@ if(!$pubkey) {
         </div>
       </div>
       <div class="card-body">
-        <p class="text-muted mb-2">The PHP version each site uses on the cPanel server, and whether this server has it.
+        <p class="text-muted mb-2">The PHP version each site uses on <span class="src-name">the cPanel server</span>, and whether this server has it.
           For a version this server does not have, choose the one its sites get here.</p>
         <div class="table-responsive mb-4" style="max-width:820px">
           <table class="table table-sm table-vcenter mb-0">
@@ -232,7 +234,7 @@ if(!$pubkey) {
           <span class="badge bg-yellow-lt">check</span> needs a look or a step by hand,
           <span class="badge bg-blue-lt">info</span> is good to know.</p>
         <div id="pre-progress" class="mb-3 fw-bold"></div>
-        <h4 class="mt-2 mb-2">The cPanel server</h4>
+        <h4 class="mt-2 mb-2 src-title">The cPanel server</h4>
         <div id="pre-server"></div>
         <div id="pre-accounts"></div>
         <div id="pre-go" class="mt-4" style="display:none">
@@ -256,9 +258,9 @@ if(!$pubkey) {
       <div class="card-body">
         <p class="text-muted mb-3">Each account is made here with the <strong>same user name and password</strong>, its sites
           (addon domains, subdomains, aliases) with their PHP versions, its files, databases, mail and cron jobs, and its contact
-          address (no message is sent to it; of the account's notifications only sign-ins from a new device are on). Nothing is changed on the
-          cPanel server, and <strong>DNS is not touched</strong>: the sites keep working there until their DNS points here
-          (the zones can be copied here with <strong>DNS zones</strong> on the accounts list).
+          address (no message is sent to it; of the account's notifications only sign-ins from a new device are on). Nothing is changed on
+          <span class="src-name">the cPanel server</span>, and <strong>DNS is not touched</strong>: the sites keep working there until their DNS points here<span class="src-cpanel">
+          (the zones can be copied here with <strong>DNS zones</strong> on the accounts list)</span>.
           The accounts are transferred one after the other in the background; you can close this page.</p>
         <div class="table-responsive mb-3">
           <table class="table table-sm table-vcenter mb-0">
@@ -276,14 +278,7 @@ if(!$pubkey) {
           </table>
         </div>
         <label class="form-label fw-bold">Transfer</label>
-        <div class="mb-3" id="plan-parts">
-<?php foreach(transfer_job_parts() as $k => $label): ?>
-          <label class="form-check mb-1" style="cursor:pointer">
-            <input class="form-check-input plan-part" type="checkbox" value="<?=htmlspecialchars($k)?>" checked>
-            <span class="form-check-label"><?=htmlspecialchars($label)?></span>
-          </label>
-<?php endforeach; ?>
-        </div>
+        <div class="mb-3" id="plan-parts"></div>
         <div id="plan-php" class="mb-3" style="display:none"></div>
         <div id="plan-error" class="alert alert-danger mb-3" style="display:none"></div>
         <button class="btn btn-primary" id="btn-start">Start transfer</button>
@@ -321,9 +316,9 @@ if(!$pubkey) {
         <div class="text-muted small mt-3">Lines marked <code>!</code> in an account's log need a look. A stopped or failed account can be
           transferred again: what is already here is kept and the rest is finished (its files, databases and mail are copied again).
           After the transfer: check the sites here (for example with a hosts file entry), then point their DNS to this server and
-          issue Let's Encrypt certificates for them - or move the cPanel server's IP addresses to this server and give each
+          issue Let's Encrypt certificates for them<span id="run-ipnote"> - or move the old server's IP addresses to this server and give each
           account its address back with <strong>Restore IP addresses</strong> (the IP map keeps the address each site had), so DNS
-          stays as it is.</div>
+          stays as it is</span>.</div>
       </div>
     </div>
   </div>
@@ -387,8 +382,17 @@ jQuery(document).ready(function() {
         }
     });
 
-    /* The cPanel server the page is connected to: {server, port, ruser} */
+    /* The old server the page is connected to: {server, port, ruser, source: cpanel | reqad} */
     var conn = null;
+    var srcParts = {};
+    function srcName() { return conn && conn.source === 'reqad' ? 'the old server' : 'the cPanel server'; }
+    function srcLabels() {
+        var r = conn && conn.source === 'reqad';
+        $('.src-name').text(srcName());
+        $('.src-title').text(r ? 'The old server' : 'The cPanel server');
+        $('.src-cpanel').toggle(!r);
+        $('#btn-acc-zones').toggle(!r);
+    }
     // what the add-ons take over from cPanel: packages (Hosting Pro), resellers (Reqad Reseller)
     var transferCaps = <?=json_encode((object)transfer_caps())?>;
     var remoteAccounts = [];
@@ -407,7 +411,7 @@ jQuery(document).ready(function() {
         e.preventDefault();
         $('#step1-error').hide();
         var c = { server: $.trim($('#tf-server').val()), port: $('#tf-port').val(), ruser: $.trim($('#tf-ruser').val()) };
-        busy('Connecting to the cPanel server and listing its accounts');
+        busy('Connecting to the server and listing its accounts');
         $.ajax({
             url: '/', method: 'POST', dataType: 'json',
             data: $.extend({ action: 'ajax-transfer-accounts' }, c),
@@ -417,7 +421,13 @@ jQuery(document).ready(function() {
                     $('#step1-error').text(data.error).show();
                     return;
                 }
-                conn = { server: data.server, port: data.port, ruser: data.ruser };
+                conn = { server: data.server, port: data.port, ruser: data.ruser, source: data.source || 'cpanel' };
+                srcParts = data.parts || {};
+                srcLabels();
+                var inf = data.info || {};
+                $('#acc-source').html(conn.source === 'reqad'
+                    ? '<span class="badge bg-green-lt" title="' + escHtml((inf.hostname || '') + (inf.template ? ', ' + inf.template : '') + (inf.php ? ', PHP ' + inf.php : '')) + '">Reqad' + (inf.reqad ? ' ' + escHtml(inf.reqad) : '') + '</span>'
+                    : '<span class="badge bg-orange-lt">cPanel</span>');
                 remoteAccounts = data.accounts || [];
                 $('#acc-warning').text(data.warning || '').toggle(!!data.warning);
                 populateAccounts(data);
@@ -615,7 +625,7 @@ jQuery(document).ready(function() {
         var users = $('.acc-check:checked').map(function() { return $(this).val(); }).get();
         if(!users.length) return;
         $('#acc-error').hide();
-        busy('Reading the PHP version of each site on the cPanel server');
+        busy('Reading the PHP version of each site on ' + srcName());
         $.ajax({
             url: '/', method: 'POST', dataType: 'json',
             data: $.extend({ action: 'ajax-transfer-php', accounts: users }, conn),
@@ -670,7 +680,7 @@ jQuery(document).ready(function() {
         $.each(data.versions || {}, function(v, info) {
             if(info.status !== 'installed' && info.instead) phpMap[v] = info.instead;
             sum += '<tr><td><span class="badge bg-blue-lt">PHP ' + escHtml(v) + '</span>' +
-                   (v === data.system_default ? ' <span class="text-muted small">cPanel server default</span>' : '') + '</td>' +
+                   (v === data.system_default ? ' <span class="text-muted small">' + (conn.source === 'reqad' ? 'default of the old server' : 'cPanel server default') + '</span>' : '') + '</td>' +
                    '<td class="text-end">' + info.sites + '</td>' +
                    '<td>' + phpHereBadge(info.status, info.ended) + '</td>' +
                    '<td>' + (info.status === 'installed' ? '<span class="text-muted">PHP ' + escHtml(v) + '</span>' : phpUseSelect(v, info, local)) + '</td></tr>';
@@ -683,11 +693,11 @@ jQuery(document).ready(function() {
                 '<h4 class="mb-0">' + escHtml(a.domain || a.user) + ' <span class="text-muted fw-normal">(' + escHtml(a.user) + ')</span></h4>' +
                 '</div>';
             if(!a.sites.length) {
-                html += '<div class="alert alert-warning">No sites found for this account on the cPanel server.</div>';
+                html += '<div class="alert alert-warning">No sites found for this account on ' + escHtml(srcName()) + '.</div>';
                 return;
             }
             html += '<div class="table-responsive"><table class="table table-sm table-vcenter mb-3">' +
-                '<thead><tr><th>Domain</th><th>Type</th><th>Document root</th><th>PHP on cPanel</th><th>On this server</th></tr></thead><tbody>';
+                '<thead><tr><th>Domain</th><th>Type</th><th>Document root</th><th>PHP there</th><th>On this server</th></tr></thead><tbody>';
             $.each(a.sites, function(j, s) {
                 var info = [];
                 if(s.source) info.push(escHtml(s.source));
@@ -732,7 +742,8 @@ jQuery(document).ready(function() {
     var preCtx = null;
     var preRun = 0;          // a newer run makes the answers of an older one stale
     var preResult = {};       // account -> {block, warn} from its check
-    var preAreas = ['Account', 'Domains', 'DNS', 'Features', 'Mail', 'PHP', 'Databases', 'Cron jobs', 'Size', 'Certificates', 'Server'];
+    var preParked = {};       // account -> [{domain, what, on}]: parked domains with mail
+    var preAreas = ['Account', 'Domains', 'DNS', 'Features', 'Web', 'Mail', 'PHP', 'Databases', 'Cron jobs', 'Size', 'Certificates', 'Server'];
     var preRank = { block: 0, warn: 1, info: 2, ok: 3 };
     var preBadge = {
         block: '<span class="badge bg-red-lt">blocker</span>',
@@ -779,15 +790,20 @@ jQuery(document).ready(function() {
         $('#pre-accounts').html('');
         $('#pre-go').hide();
         preResult = {};
-        $('#pre-server').html('<p class="text-muted">Checking the cPanel server&hellip;</p>');
+        preParked = {};
+        $('#pre-server').html('<p class="text-muted">Checking ' + escHtml(srcName()) + '&hellip;</p>');
         $('#pre-progress').text('');
-        var pkgs = {};
+        var pkgs = {}, vers = {};
         $.each(phpData.accounts || [], function(i, a) {
-            $.each(a.sites, function(j, s) { if(s.package) pkgs[s.package] = true; });
+            $.each(a.sites, function(j, s) {
+                if(s.package) pkgs[s.package] = true;
+                if(s.htaccess_pkg) pkgs[s.htaccess_pkg] = true;   // the version .htaccess chose
+                if(s.version) vers[s.version] = true;
+            });
         });
         $.ajax({
             url: '/', method: 'POST', dataType: 'json',
-            data: $.extend({ action: 'ajax-transfer-precheck', part: 'server', pkgs: Object.keys(pkgs), php_map: JSON.stringify(phpMap) }, conn),
+            data: $.extend({ action: 'ajax-transfer-precheck', part: 'server', pkgs: Object.keys(pkgs), versions: Object.keys(vers), php_map: JSON.stringify(phpMap) }, conn),
             success: function(data) {
                 if(run !== preRun) return;
                 if(data.error) { $('#pre-server').html('<div class="alert alert-danger">' + escHtml(data.error) + '</div>'); return; }
@@ -820,7 +836,7 @@ jQuery(document).ready(function() {
             '<span class="ms-2 pre-counts"></span></div>' +
             '<div class="pre-body"><p class="text-muted">Checking&hellip;</p></div>');
         var acc = remoteAccounts.filter(function(r) { return r.user === a.user; })[0] || {};
-        var sites = a.sites.map(function(s) { return { domain: s.domain, type: s.type, version: s.version }; });
+        var sites = a.sites.map(function(s) { return { domain: s.domain, type: s.type, version: s.version, twin: s.twin || '' }; });
         $.ajax({
             url: '/', method: 'POST', dataType: 'json', timeout: 600000,
             data: $.extend({ action: 'ajax-transfer-precheck', part: 'account', user: a.user, ip: acc.ip || '',
@@ -832,6 +848,7 @@ jQuery(document).ready(function() {
                 } else {
                     var c = preCounts(data.items);
                     preResult[a.user] = c;
+                    $.each(data.items || [], function(k, it) { if(it.parked) preParked[a.user] = it.parked; });
                     total.block += c.block; total.warn += c.warn;
                     $box.find('.pre-counts').html(
                         (c.block ? '<span class="badge bg-red-lt">' + c.block + ' blocker' + (c.block === 1 ? '' : 's') + '</span> ' : '') +
@@ -886,14 +903,29 @@ jQuery(document).ready(function() {
                 else
                     rsl += '<div class="small text-muted mt-1">This server has no resellers (Reqad Reseller): it becomes an ordinary account.</div>';
             }
+            // parked domains with mail: an alias here has none, so a ticked one becomes a site of its own
+            var park = '';
+            $.each(preParked[a.user] || [], function(k, p) {
+                park += '<label class="form-check mb-0 small" style="cursor:pointer"><input class="form-check-input plan-park" type="checkbox" data-user="' + escHtml(a.user) + '"' +
+                    ' value="' + escHtml(p.domain) + '"' + (p.on ? ' checked' : '') + '><span class="form-check-label">' + escHtml(p.domain) +
+                    ' <span class="text-muted">(' + escHtml(p.what) + ')</span></span></label>';
+            });
+            if(park)
+                park = '<div class="mt-1"><div class="small text-muted">Parked, with mail: a ticked one becomes a site of its own (same folder) so it keeps its mail; the rest are aliases.</div>' + park + '</div>';
             rows += '<tr><td><input class="form-check-input plan-check" type="checkbox" value="' + escHtml(a.user) + '"' +
                 (on ? ' checked' : '') + (badName || otherSite ? ' disabled' : '') + '></td>' +
-                '<td>' + escHtml(a.domain || a.user) + ' <span class="text-muted">(' + escHtml(a.user) + ')</span>' + rsl + '</td>' +
+                '<td>' + escHtml(a.domain || a.user) + ' <span class="text-muted">(' + escHtml(a.user) + ')</span>' + rsl + park + '</td>' +
                 '<td class="text-end">' + a.sites.length + '</td>' +
                 '<td class="text-end text-nowrap">' + escHtml(acc.diskused || '') + '</td>' +
                 '<td>' + check + '</td><td>' + note + '</td></tr>';
         });
         $('#plan-list').html(rows || '<tr><td colspan="6" class="text-muted">No accounts with sites.</td></tr>');
+        var ph = '';
+        $.each(srcParts, function(k, label) {
+            ph += '<label class="form-check mb-1" style="cursor:pointer"><input class="form-check-input plan-part" type="checkbox" value="' + escHtml(k) + '" checked>' +
+                  '<span class="form-check-label">' + escHtml(label) + '</span></label>';
+        });
+        $('#plan-parts').html(ph);
         var swaps = $.map(phpMap, function(to, from) { return 'PHP ' + escHtml(from) + ' sites get PHP ' + escHtml(to); });
         $('#plan-php').html(swaps.length ? '<span class="badge bg-blue-lt">PHP</span> <span class="small">' + swaps.join(', ') +
             ' (not installed here; change it on the PHP versions step).</span>' : '').toggle(swaps.length > 0);
@@ -928,6 +960,8 @@ jQuery(document).ready(function() {
         var accounts = users.map(function(u) {
             var acc = remoteAccounts.filter(function(r) { return r.user === u; })[0] || {};
             var o = { user: u, domain: acc.domain || '', diskused: acc.diskused || '' };
+            var pa = $('.plan-park:checked').filter(function() { return $(this).attr('data-user') === u; }).map(function() { return $(this).val(); }).get();
+            if(pa.length) o.park_addon = pa;
             if(acc.is_reseller) {
                 o.reseller = 1;
                 o.reseller_email = $.trim($('.plan-rsl-email[data-user="' + u + '"]').val() || '');
@@ -990,7 +1024,7 @@ jQuery(document).ready(function() {
 
     function renderJob(d) {
         $('#run-server').text(d.server);
-        $('#btn-run-ipmap, #btn-run-ips').toggle(!!d.ips);
+        $('#btn-run-ipmap, #btn-run-ips, #run-ipnote').toggle(!!d.ips);
         if(d.joblog) {
             var $jl = $('#run-joblog'), end = $jl[0].scrollTop + $jl[0].clientHeight >= $jl[0].scrollHeight - 20;
             $jl.text(d.joblog);
@@ -1089,7 +1123,7 @@ jQuery(document).ready(function() {
                 var acc = j.users.slice(0, 4).join(', ') + (j.users.length > 4 ? ' +' + (j.users.length - 4) : '');
                 if(j.zones) acc += (acc ? '; ' : '') + j.zones + ' DNS zone' + (j.zones === 1 ? '' : 's');
                 rows += '<tr><td class="text-nowrap">' + escHtml(new Date(j.created * 1000).toLocaleString()) + '</td>' +
-                    '<td>' + escHtml(j.server) + '</td>' +
+                    '<td>' + escHtml(j.server) + (j.source === 'reqad' ? ' <span class="badge bg-green-lt">Reqad</span>' : '') + '</td>' +
                     '<td><span title="' + escHtml(j.users.join(', ')) + '">' + escHtml(acc) + '</span>' +
                     (j.accounts > 1 ? ' <span class="text-muted small">(' + j.accounts + ')</span>' : '') + '</td>' +
                     '<td>' + st + (j.warnings ? ' <span class="text-warning small">' + j.warnings + ' !</span>' : '') + '</td>' +

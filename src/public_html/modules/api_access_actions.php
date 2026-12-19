@@ -32,7 +32,7 @@ function api_access_action($action) {
 		$days = security_post('days', 5);
 		if (!array_key_exists((int)$days, api_expiry_choices()))
 			msg_redirect($base, 'Choose when the token expires.', 'error');
-		$r = api_token_create(security_post('name', 60), security_post('account', 32), $scopes, (int)$days,
+		$r = api_token_create(security_post('name', 60), security_post('account', 42), $scopes, (int)$days,
 		                      security_post('allow_ips', 500), auth_user());
 		if (!$r['ok'])
 			msg_redirect($base, $r['error'], 'error');

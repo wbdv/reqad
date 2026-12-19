@@ -11,5 +11,30 @@ $r = email_edit(array(
 	'refuse_message'  => isset($_POST['refuse_incoming']) ? trim($_POST['refuse_message'] ?? '') : null,
 ));
 
+/* A mailbox held by the stolen-password guard (app/functions/mail_guard.php):
+   a new password already released it in email_edit(); "Allow sending again"
+   releases it without one. hold_frozen = what happens to the messages frozen
+   during the hold. */
+if ($r['ok'] && function_exists('mail_hold_get')) {
+	$email = strtolower(trim($_POST['email'] ?? ''));
+	$fz = (string)($_POST['hold_frozen'] ?? 'keep');
+	if (!in_array($fz, array('keep', 'deliver', 'delete'), true))
+		$fz = 'keep';
+	if (mail_hold_get($email) && ($_POST['release_hold'] ?? '') === '1') {
+		$rel = mail_hold_release($email, $fz, 'admin');
+		if ($rel['ok'])
+			$r['message'] .= ' '.$rel['message'];
+		else
+			$r['warnings'][] = $rel['error'];
+		$r['warnings'] = array_merge($r['warnings'], $rel['warnings']);
+	} elseif (!empty($r['data']['hold_released']) && $fz !== 'keep') {
+		$n = mail_hold_frozen_do($email, $fz);
+		if (is_int($n))
+			$r['message'] .= ' '.$n.' frozen message'.($n === 1 ? '' : 's').($fz === 'delete' ? ' deleted.' : ' sent on.');
+		else
+			$r['warnings'][] = 'Frozen messages: '.$n;
+	}
+}
+
 $msg_base = $_SERVER['REQUEST_SCHEME'].'://'.$_SERVER['HTTP_HOST'].'/email-accounts/';
 result_redirect($msg_base, $r);

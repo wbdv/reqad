@@ -100,6 +100,25 @@ while IFS='|' read -r user domain; do
 
 done < <(sqlite3 "$DB" "SELECT user, domain FROM accounts;")
 
+# SOAP's WSDL cache: pools used to point it at /var/lib/php/wsdlcache, which is
+# root:apache 0770 and outside open_basedir, so no account could write there.
+# Every pool of an account (addon domains' own pools too) still on that exact
+# old value gets the account's own tmp folder; a value set by hand is kept.
+for conf in /etc/php-fpm.d/*.conf /etc/opt/remi/*/php-fpm.d/*.conf; do
+    [ -f "$conf" ] || continue
+    grep -qE '^php_value\[soap\.wsdl_cache_dir\]\s*=\s*"?/var/lib/php/wsdlcache"?\s*$' "$conf" || continue
+    pool_user=$(sed -n 's/^user\s*=\s*\([a-z0-9_.-]*\)\s*$/\1/p' "$conf" | head -1)
+    [ -n "$pool_user" ] && [ -d "/home/${pool_user}/tmp" ] || continue
+    sed -i -E "s|^php_value\[soap\.wsdl_cache_dir\]\s*=.*$|php_value[soap.wsdl_cache_dir] = \"/home/${pool_user}/tmp\"|" "$conf"
+    if [[ "$conf" == /etc/opt/remi/* ]]; then
+        php_svc="$(echo "$conf" | sed 's|/etc/opt/remi/\([^/]*\)/.*|\1|')-php-fpm"
+    else
+        php_svc="php-fpm"
+    fi
+    echo "  $(basename "$conf" .conf) (${pool_user}) [${php_svc}] — WSDL cache in /home/${pool_user}/tmp"
+    restarted_versions+=("${php_svc}")
+done
+
 # Restart only the PHP-FPM services that had configs updated
 if [ ${#restarted_versions[@]} -gt 0 ]; then
     unique_services=($(printf '%s\n' "${restarted_versions[@]}" | sort -u))

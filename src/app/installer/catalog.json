@@ -1,0 +1,69 @@
+{
+    "updated": "2026-12-07",
+    "about": "Versions the app installer offers: the latest release of each app only (older branches and end-of-life PHP are not offered), the PHP it needs (php_min, optional php_max) and the one its makers recommend (php_rec), its package and the package's sha256. The reqad-installer-catalog rpm ships a newer copy in /usr/share/reqad/installer/catalog.json; installer_catalog() takes each app from the newer file.",
+    "apps": {
+        "drupal": [
+            {
+                "version": "11.4.14",
+                "php_min": "8.3",
+                "php_rec": "8.4",
+                "released": "2026-11-25",
+                "url": "https://ftp.drupal.org/files/projects/drupal-11.4.14.tar.gz",
+                "sha256": "2cd724ca1e93acf05993398533ecd274f0b6b167824638874f3dc1c12732c773"
+            }
+        ],
+        "joomla": [
+            {
+                "version": "6.2.2",
+                "php_min": "8.3",
+                "php_rec": "8.4",
+                "released": "2026-12-01",
+                "url": "https://github.com/joomla/joomla-cms/releases/download/6.2.2/Joomla_6.2.2-Stable-Full_Package.zip",
+                "sha256": "1866010a481cd5c089ab14c839849dcc345427343f0b372ad402a92a23ef6263"
+            }
+        ],
+        "nextcloud": [
+            {
+                "version": "35.0.3",
+                "php_min": "8.3",
+                "php_max": "8.5",
+                "php_rec": "8.5",
+                "released": "2026-11-12",
+                "url": "https://download.nextcloud.com/server/releases/nextcloud-35.0.3.tar.bz2",
+                "sha256": "58401440ce81b7f8d445a8c2a8027572b616ef83592f96b121fd15ec8a1aed35"
+            }
+        ],
+        "opencart": [
+            {
+                "version": "4.1.0.4",
+                "php_min": "8.1",
+                "php_rec": "",
+                "released": "2026-08-11",
+                "url": "https://github.com/opencart/opencart/releases/download/4.1.0.4/opencart-4.1.0.4.zip",
+                "sha256": "cdef537f5a0a7e1b4ddbe16f589dd2e80b10150a09bfbe93ce76ef2d5c3218c0"
+            }
+        ],
+        "prestashop": [
+            {
+                "version": "9.2.1",
+                "php_min": "8.1",
+                "php_max": "8.5",
+                "php_rec": "",
+                "released": "2026-11-09",
+                "url": "https://assets.prestashop3.com/dst/edition/corporate/9.2.1-6.1/prestashop_edition_classic_version_9.2.1-6.1.zip",
+                "sha256": "eb9d701e11baa5bf13f7afbd9179ef8653d6a99e50713cbf4ba85b73910c289b",
+                "files": {
+                    "xml": {
+                        "url": "https://assets.prestashop3.com/dst/edition/corporate/9.2.1-6.1/prestashop_edition_classic_version_9.2.1-6.1.xml",
+                        "sha256": "c495c7a91a851d021ca3ef95016f6f24e30c2782c18e9ec46a43ff436706a00f"
+                    },
+                    "autoupgrade": {
+                        "version": "7.6.6",
+                        "url": "https://github.com/PrestaShop/autoupgrade/releases/download/v7.6.6/autoupgrade-v7.6.6.zip",
+                        "sha256": "5a0fc646a487f764355cf9a5dc990827dc692ac3c98493395c7e7360913177a8"
+                    }
+                }
+            }
+        ]
+    }
+}

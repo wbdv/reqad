@@ -1,12 +1,12 @@
 <?php
 /* Save an account's web-server or php-fpm config from the Advanced Config editor.
-   POST: user, file ('nginx'|'fpm'), content.
+   POST: user, file ('nginx' | 'fpm' | an add-on's key), content.
    The file path is resolved server-side from the account + a whitelisted key —
    never from a client path. apply_account_config() validates before writing,
    backs up the previous version (last 5 kept), and reverts on failure. */
 
 $acct_user = preg_replace('/[^a-z0-9]/', '', trim($_POST['user'] ?? ''));
-$which     = (($_POST['file'] ?? '') === 'fpm') ? 'fpm' : 'nginx';   // enum whitelist
+$which     = account_config_which($_POST['file'] ?? '');   // nginx | fpm | an add-on's key
 $content   = (string)($_POST['content'] ?? '');
 
 $errmsg = '';
@@ -30,7 +30,7 @@ if($errmsg === '') {
 	else                   $successmsg = $r['success'];
 }
 
-$msg_base = $_SERVER['REQUEST_SCHEME'].'://'.$_SERVER['HTTP_HOST'].'/account/'.$acct_user.'/?tab=config';
+$msg_base = $_SERVER['REQUEST_SCHEME'].'://'.$_SERVER['HTTP_HOST'].'/account/'.$acct_user.'/?tab=config'.($which !== 'nginx' ? '&cfg='.$which : '');   // back on the file saved
 if($errmsg !== '')
 	msg_redirect($msg_base, $errmsg, 'error');
 else

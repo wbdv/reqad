@@ -250,6 +250,7 @@ function app_nginx_block(array $a, $php) {
     # files that exist in the document root, the rest goes to the app
     location ~ /\.(?!well-known/) { deny all; }
     location ~* /(claude[^/]*|agents|gemini)\.md$ { return 404; }
+    location ~ /(error_log|php\.ini)$ { deny all; }
     try_files $uri @reqad_app;
     expires 1h;
 }
@@ -301,6 +302,11 @@ function nginx_fpm_root($php) {
     # Instruction files of AI coding assistants (CLAUDE.md, AGENTS.md, GEMINI.md)
     location ~* /(claude[^/]*|agents|gemini)\.md$ {
         return 404;
+    }
+
+    # PHP error logs and php.ini files left in site folders
+    location ~ /(error_log|php\.ini)$ {
+        deny all;
     }
 
     # Deny access to any files with a .php extension in the uploads directory

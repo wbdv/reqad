@@ -1,16 +1,18 @@
 #!/bin/bash
 #
-# csf_open_tcp_out.sh — make sure csf lets an outgoing TCP port through.
+# csf_open_tcp_out.sh — make sure csf lets an outgoing TCP port through
+# (or, with UDP_IN, an incoming UDP port in).
 #
 # The remote backup talks to its server over ssh, often on a custom port. csf
 # drops outbound traffic to ports missing from TCP_OUT, and that failure looks
 # exactly like a backup server that is down (the connection just hangs), so the
 # port is opened here instead of left for the admin to discover.
 #
-# Usage: csf_open_tcp_out.sh <port>
+# Usage: csf_open_tcp_out.sh <port> [TCP_OUT|UDP_IN]
 #
 # The port is appended to TCP_OUT, and to TCP6_OUT when csf runs with IPV6 on
-# (the backup host may well resolve to an IPv6 address). A port already covered
+# (the backup host may well resolve to an IPv6 address). UDP_IN (+ UDP6_IN):
+# HTTP/3, QUIC on UDP 443 (csf_open_udp_in()). A port already covered
 # — listed, or inside a range like 1000:2000 — is left alone. Nothing else in
 # csf.conf is touched.
 #
@@ -27,6 +29,12 @@ if ! [[ "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); th
 	echo "error"; echo "invalid port: ${port}" >&2; exit 1
 fi
 port=$((10#$port))
+list_opt="${2:-TCP_OUT}"
+case "$list_opt" in
+	TCP_OUT) list_opt6=TCP6_OUT ;;
+	UDP_IN)  list_opt6=UDP6_IN ;;
+	*) echo "error"; echo "invalid list: ${list_opt} (TCP_OUT or UDP_IN)" >&2; exit 1 ;;
+esac
 
 if [ ! -f "$CSF_CONF" ] || ! command -v csf >/dev/null 2>&1; then
 	echo "nocsf"
@@ -54,8 +62,8 @@ port_in_list() {   # $1 = port, $2 = list
 	return 1
 }
 
-options=(TCP_OUT)
-[ "$(conf_value IPV6)" = "1" ] && options+=(TCP6_OUT)
+options=("$list_opt")
+[ "$(conf_value IPV6)" = "1" ] && options+=("$list_opt6")
 
 tmp=$(mktemp) || { echo "error"; exit 1; }
 trap 'rm -f "$tmp"' EXIT

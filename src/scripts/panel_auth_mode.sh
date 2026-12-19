@@ -9,7 +9,7 @@
 # login exists. nginx enforces the login in BOTH modes:
 #   basic  auth_basic on `location /` (unchanged from before)
 #   web    auth_request /_reqad_auth on `location /` - every request under it
-#          (PHP, phpMyAdmin, /wetty, /monit, /websocket) needs an active
+#          (PHP, phpMyAdmin, /terminal/ws, /monit, /websocket) needs an active
 #          session; only /login, /dist, /images and favicon are served
 #          without one. PHP gets REQAD_AUTH=web and checks the session again.
 #

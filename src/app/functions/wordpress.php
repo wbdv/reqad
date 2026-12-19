@@ -45,7 +45,7 @@ function wordpress_cli(array $row, $args, $timeout = 900, $stdin = null) {
 	/* a broken or infected site can hang wp-cli (a loop, a plugin waiting on
 	   another server): stopped after $timeout s, rc 124 (wp_cli_error says so) */
 	/* 512M: unpacking WordPress or a big plugin needs more than the CLI's usual 128M */
-	$cmd = 'timeout -k 10 '.(int)$timeout.' sudo -u '.escapeshellarg($row['user']).' '.$bin.' -d memory_limit=512M /usr/local/bin/wp '.$args.' 2>&1';
+	$cmd = 'timeout -k 10 '.(int)$timeout.' sudo -u '.escapeshellarg($row['user']).' '.$bin.' -d memory_limit=512M /usr/bin/wp '.$args.' 2>&1';
 	/* $stdin: what wp-cli's --prompt reads (passwords never go on a command line, where ps shows them) */
 	if ($stdin !== null) {
 		$p = proc_open($cmd, array(0 => array('pipe', 'r'), 1 => array('pipe', 'w')), $pipes);
@@ -150,6 +150,17 @@ function wordpress_find($id) {
  * Versions and updates from one wp-cli start. $refresh asks wordpress.org
  * again first (a few seconds); otherwise the updates are those of WordPress's
  * own last check (twice a day), with its time in updates_checked.
+ *
+ * WordPress is loaded with its plugins and theme, as it runs itself: plugins
+ * and themes that update from their own server (premium ones) add their
+ * updates through WordPress's filters, while the list is saved
+ * (pre_set_site_transient_update_plugins, update_plugins_<host>) or read
+ * (site_transient_update_plugins). Only when WordPress does not start that way
+ * is it read again with them off (safe_mode in the result: those updates may
+ * then be missing). A refresh keeps the updates other servers had offered that
+ * the new check did not answer for (an updater that only runs for a signed-in
+ * administrator), until that version is installed or WordPress's own next
+ * check replaces the list.
  */
 function wordpress_info(array $row, $refresh = false) {
 	global $db;
@@ -157,8 +168,30 @@ function wordpress_info(array $row, $refresh = false) {
 if (!function_exists('get_plugins')) require_once ABSPATH.'wp-admin/includes/plugin.php';
 require_once ABSPATH.'wp-admin/includes/update.php';
 if (REQAD_WP_REFRESH) {
+	$old = array('update_plugins' => get_site_transient('update_plugins'), 'update_themes' => get_site_transient('update_themes'));
 	foreach (array('update_core', 'update_plugins', 'update_themes') as $t) delete_site_transient($t);
 	wp_version_check(array(), true); wp_update_plugins(); wp_update_themes();
+	/* offers from other servers than wordpress.org that the new check left out */
+	$have = array('update_plugins' => array(), 'update_themes' => array());
+	foreach (get_plugins() as $f => $p) $have['update_plugins'][$f] = (string)$p['Version'];
+	foreach (wp_get_themes() as $s => $t) $have['update_themes'][$s] = (string)$t->get('Version');
+	foreach ($old as $t => $o) {
+		$new = get_site_transient($t);
+		if (!is_object($o) || empty($o->response) || !is_object($new)) continue;
+		$add = 0;
+		foreach ((array)$o->response as $k => $e) {
+			$e_id = is_object($e) ? (string)($e->id ?? '') : (string)($e['id'] ?? '');
+			$e_nv = is_object($e) ? (string)($e->new_version ?? '') : (string)($e['new_version'] ?? '');
+			$e_pk = is_object($e) ? (string)($e->package ?? '') : (string)($e['package'] ?? '');
+			if (strpos($e_id, 'w.org/') === 0 || parse_url($e_pk, PHP_URL_HOST) === 'downloads.wordpress.org') continue;
+			if ($e_nv === '' || !isset($have[$t][$k]) || !version_compare($e_nv, $have[$t][$k], '>')) continue;
+			if (isset($new->response[$k]) || isset($new->no_update[$k])) continue;
+			if (!isset($new->response) || !is_array($new->response)) $new->response = array();
+			$new->response[$k] = $e;
+			$add++;
+		}
+		if ($add) set_site_transient($t, $new);
+	}
 }
 $core = get_site_transient('update_core');
 $core_up = array();
@@ -189,12 +222,25 @@ echo "\n##REQAD##".json_encode(array(
 	'title' => get_bloginfo('name'), 'site_url' => home_url('/'), 'multisite' => is_multisite(),
 	'db_version' => (int)get_option('db_version'), 'plugin_dir' => WP_PLUGIN_DIR,
 	'plugins' => $plugins, 'themes' => $themes,
-));
+))."##REQAD-END##\n";
 EOT;
 	$code = str_replace('REQAD_WP_REFRESH', $refresh ? 'true' : 'false', $code);
-	$r = wordpress_cli($row, 'eval '.escapeshellarg($code).' --skip-themes --skip-plugins --path='.escapeshellarg(wordpress_docroot($row)), 120);
-	$pos = strrpos($r['out'], '##REQAD##');
-	$d = $pos !== false ? json_decode(substr($r['out'], $pos + 9), true) : null;
+	$path = ' --path='.escapeshellarg(wordpress_docroot($row));
+	/* the answer between the markers: plugins may print before it and after it (shutdown) */
+	$parse = function (array $r) {
+		$a = strrpos($r['out'], '##REQAD##');
+		$b = $a !== false ? strpos($r['out'], '##REQAD-END##', $a) : false;
+		$d = $b !== false ? json_decode(substr($r['out'], $a + 9, $b - $a - 9), true) : null;
+		return is_array($d) ? $d : null;
+	};
+	$safe = false;
+	$r = wordpress_cli($row, 'eval '.escapeshellarg($code).$path, 90);
+	$d = $parse($r);
+	if ($d === null) {
+		$safe = true;
+		$r = wordpress_cli($row, 'eval '.escapeshellarg($code).' --skip-themes --skip-plugins'.$path, 120);
+		$d = $parse($r);
+	}
 	if (!is_array($d))
 		return result_error('WordPress did not start, even with its plugins and theme off. '
 			.(wp_cli_error(array('out' => $r['out'], 'rc' => $r['rc'] ?: 1)) ?: 'wp-cli gave no answer.'), wordpress_public($row) + array('broken' => true));
@@ -237,6 +283,8 @@ EOT;
 	$d['core_status'] = $stable[$d['version']] ?? null;      // latest | outdated | insecure
 	$d['plugins_with_updates'] = count(array_filter($d['plugins'], function ($p) { return $p['update'] !== null && !$p['needs']; }));
 	$d['themes_with_updates']  = count(array_filter($d['themes'],  function ($t) { return $t['update'] !== null && !$t['needs']; }));
+	/* read with plugins and theme off: updates from their own servers may be missing */
+	$d['safe_mode'] = $safe;
 	return result_ok('', array('php' => $d['php']) + wordpress_public($row) + $d);
 }
 
@@ -535,8 +583,9 @@ function wordpress_job_start(array $row, $steps, $by = '', $kind = 'update') {
 		return result_error('The table for WordPress updates is missing: apply db/1049.sql (the Reqad update does it).');
 	if ($kind !== 'update' && !wordpress_jobs_kinds())
 		return result_error('The table for WordPress jobs is too old: apply db/1052.sql (the Reqad update does it).');
-	/* 'auto': an auto-update run, which decides what to update when it starts (wordpress_auto_update()) */
-	if ($kind === 'update' && $steps !== 'auto') {
+	/* 'auto': an auto-update run, which decides what to update when it starts (wordpress_auto_update());
+	   'db': a database update for newer WordPress files (wordpress_dbupdate_job()) */
+	if ($kind === 'update' && $steps !== 'auto' && $steps !== 'db') {
 		$steps = wordpress_steps_clean((array)$steps, $err);
 		if ($steps === null)
 			return result_error($err);
@@ -594,11 +643,13 @@ function wordpress_job_execute($id) {
 	}
 	$set(array('status' => 'running', 'started' => time()));
 	$auto = json_decode($j['steps'], true) === 'auto';
+	$dbup = json_decode($j['steps'], true) === 'db';
 	$kind = $j['kind'] ?? 'update';
 	try {
 		$r = $kind === 'copy' ? wordpress_copy_run($row, (array)json_decode($j['steps'], true))
 		   : ($kind === 'push' ? wordpress_push_run($row, (array)json_decode($j['steps'], true))
-		   : ($auto ? wordpress_auto_update($row, (int)$id) : wordpress_update_steps($row, (array)json_decode($j['steps'], true))));
+		   : ($auto ? wordpress_auto_update($row, (int)$id)
+		   : ($dbup ? wordpress_dbupdate_job($row) : wordpress_update_steps($row, (array)json_decode($j['steps'], true)))));
 	} catch (Throwable $e) {
 		$r = result_error((array('copy' => 'The copy stopped: ', 'push' => 'The push stopped: ')[$kind] ?? 'The update stopped: ').$e->getMessage());
 	}
@@ -606,6 +657,11 @@ function wordpress_job_execute($id) {
 	/* warn: updated, but WordPress dies loading its plugins or theme (wordpress_update_steps' safe mode) */
 	$set(array('status' => $r['ok'] ? (empty($r['data']['safe_mode']) && empty($r['data']['rolled_back']) ? 'ok' : 'warn') : 'failed', 'finished' => time(), 'message' => substr($msg, 0, 2000),
 	           'backup' => (string)($r['data']['backup'] ?? ''), 'output' => substr((string)($r['data']['output'] ?? ''), 0, 65536)));
+	if ($dbup) {
+		wordpress_dbupdate_done($row, $r);
+		if (!empty($r['data']['nothing']))
+			$db->exec('DELETE FROM wordpress_jobs WHERE id = '.(int)$id);
+	}
 	if ($auto) {
 		wordpress_auto_done($row, $r);
 		/* a run that found nothing to do leaves no trace on the Updates page */
@@ -613,7 +669,7 @@ function wordpress_job_execute($id) {
 			$db->exec('DELETE FROM wordpress_jobs WHERE id = '.(int)$id);
 	}
 	/* the 2087 site page's probe would still count the old plugin updates */
-	@unlink(wp_site_probe_file($row['user']));
+	@unlink(wp_site_probe_file(wp_site_key($row)));
 	health_run($db, array('wordpress'));
 }
 
@@ -724,9 +780,12 @@ function wordpress_scan($account) {
 	$home = '/home/'.$user;
 	$norm = function ($p) { return implode('/', array_filter(explode('/', $p), 'strlen')); };
 	$roots = array('public_html' => strtolower($acct['domain']));
+	/* a site that shows another one's folder (moved from cPanel: an addon
+	   domain in public_html) does not take its WordPress */
 	foreach (addon_domain_list($ini) as $d => $a)
-		if ($a['user'] === $user && strpos((string)$a['docroot'], $home.'/') === 0)
-			$roots[$norm(substr($a['docroot'], strlen($home) + 1))] = strtolower($d);
+		if ($a['user'] === $user && strpos((string)$a['docroot'], $home.'/') === 0
+		    && !isset($roots[$k = $norm(substr($a['docroot'], strlen($home) + 1))]))
+			$roots[$k] = strtolower($d);
 	$r = files_run($user, array('verb' => 'wpfind', 'roots' => array_keys($roots)), null, null, 120);
 	if (empty($r['ok']) || !isset($r['found']) || !is_array($r['found']))
 		return result_error('Could not look for WordPress sites: '.($r['error'] ?? 'no answer.'));
@@ -854,7 +913,7 @@ function wordpress_details(array $row) {
 		if ($name !== '') {
 			$own = database_owner($name) === $user;
 			$size = null;
-			if ($own && preg_match('/^[A-Za-z0-9_]{1,64}$/', $name)) {
+			if ($own && valid_mysql_db_name($name)) {
 				list($rows) = database_mysql_batch(array('SELECT IFNULL(ROUND(SUM(data_length + index_length) / 1048576, 2), 0)'
 				                                         .' FROM information_schema.TABLES WHERE table_schema = \''.$name.'\''));
 				$size = isset($rows[0]) ? (float)$rows[0] : null;
@@ -1034,6 +1093,44 @@ function wordpress_min_php() {
 	return '7.4';
 }
 
+/* The latest WordPress release and its date: array(version, 'YYYY-MM-DD')
+   from wptoolkit/latest-release.json ('' when not known yet). */
+function wordpress_latest_release() {
+	$j = json_decode((string)@file_get_contents(_PATH.'/wptoolkit/latest-release.json'), true);
+	return array((string)($j['version'] ?? ''), (string)($j['released'] ?? ''));
+}
+
+/* After wp_stable_versions() fetched stable-check ($map: version => latest |
+   outdated | insecure): when the latest release changed, its date is read
+   once - wordpress.org's API has none, so it is the Last-Modified of the
+   release's zip (a HEAD request, 10 s at most). */
+function wordpress_latest_release_refresh(array $map) {
+	$latest = '';
+	foreach ($map as $v => $st)
+		if ($st === 'latest' && preg_match('/^\d+(\.\d+){1,3}$/', (string)$v) && ($latest === '' || version_compare((string)$v, $latest, '>')))
+			$latest = (string)$v;
+	list($have, $date) = wordpress_latest_release();
+	if ($latest === '' || ($have === $latest && $date !== ''))
+		return;
+	$head = (string)shell_exec('curl -sSI --max-time 10 '.escapeshellarg('https://downloads.wordpress.org/release/wordpress-'.$latest.'.zip').' 2>/dev/null');
+	if (!preg_match('/^last-modified:\s*(.+)$/mi', $head, $m) || ($ts = strtotime(trim($m[1]))) === false)
+		return;
+	$f = _PATH.'/wptoolkit/latest-release.json';
+	@file_put_contents($f.'.tmp', json_encode(array('version' => $latest, 'released' => gmdate('Y-m-d', $ts))));
+	@chmod($f.'.tmp', 0644);
+	if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+		@chown($f.'.tmp', 'reqad');
+		@chgrp($f.'.tmp', 'reqad');
+	}
+	@rename($f.'.tmp', $f);
+}
+
+/* The PHP wordpress.org recommends (wordpress.org/about/requirements/; a hint
+   only - raise it when they do). */
+function wordpress_php_recommended() {
+	return '8.3';
+}
+
 /*
  * The account's sites a WordPress can go into: domain, folder (~/...),
  * docroot, php, https (the site has a certificate: the new site's address
@@ -1046,6 +1143,8 @@ function wordpress_install_targets($account) {
 	$have = array();
 	foreach (wordpress_sites($account) as $w)
 		$have[strtolower($w['domain'])][] = $w['path'];
+	/* + the app installer's apps: no WordPress into their folders */
+	$taken = installer_taken($account);
 	$out = array();
 	foreach (domain_sites($account) as $s) {
 		$php = wp_site_php_version($ini, $s['domain']);
@@ -1065,8 +1164,12 @@ function wordpress_install_targets($account) {
 			$blocked = 'This site runs a Node.js or Python app.';
 		elseif (strpos($s['docroot'], '/home/'.$account.'/') !== 0)
 			$blocked = 'This site\'s folder is not in your home folder.';
+		else
+			$blocked = installer_site_closed($taken[$s['domain']] ?? array());
 		$out[] = array('domain' => $s['domain'], 'folder' => $s['folder'], 'docroot' => $s['docroot'], 'php' => $php,
-		               'https' => $https, 'trusted' => $trusted, 'installs' => $have[$s['domain']] ?? array(), 'blocked' => $blocked);
+		               'https' => $https, 'trusted' => $trusted, 'installs' => $have[$s['domain']] ?? array(),
+		               'taken' => array_column($taken[$s['domain']] ?? array(), 'name', 'path'), 'inst' => $taken[$s['domain']] ?? array(),
+		               'blocked' => $blocked);
 	}
 	return $out;
 }
@@ -1086,9 +1189,8 @@ function wordpress_install_check($account, array $o, array $targets) {
 	if ($path !== '' && (!preg_match('#^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(/[A-Za-z0-9][A-Za-z0-9._-]{0,63}){0,2}$#', $path)
 	                     || preg_match('#(^|/)(wp-admin|wp-includes|wp-content|cgi-bin|\.well-known)(/|$)#i', $path)))
 		return array(null, 'The folder may have letters, digits, dots, dashes and underscores, at most 3 levels (for example blog or shop/en).');
-	foreach ($t['installs'] as $p)
-		if (strcasecmp($p, $path) === 0)
-			return array(null, 'There is a WordPress at '.$domain.($path !== '' ? '/'.$path : '').' already.');
+	if (($e = installer_folder_conflict($t['inst'], $domain, $path, 'WordPress')) !== '')
+		return array(null, $e);
 	$title = trim(preg_replace('/\s+/u', ' ', (string)($o['title'] ?? '')));
 	if ($title === '')
 		$title = $domain;
@@ -1098,8 +1200,6 @@ function wordpress_install_check($account, array $o, array $targets) {
 	/* WordPress's own rule (sanitize_user, strict): up to 60 of these, no minimum */
 	if (!preg_match('/^[A-Za-z0-9._@-]{1,60}$/', $admin))
 		return array(null, 'The administrator\'s user name may have up to 60 letters, digits or . _ @ -');
-	if (in_array(strtolower($admin), array('admin', 'administrator', 'root', 'wordpress', 'wp', 'user', 'test'), true))
-		return array(null, '"'.$admin.'" is the first name password guessers try. Choose another user name.');
 	$pw = (string)($o['admin_password'] ?? '');
 	$generated = $pw === '';
 	if ($generated)
@@ -1193,8 +1293,12 @@ function wordpress_install($account, array $o) {
 	                               'stage' => '.reqad-wp-'.bin2hex(random_bytes(6)), 'keep' => array_values(array_unique($keep))), null, null, 60);
 	if (empty($prep['ok'])) {
 		$r = files_result($prep);
-		return result_error(($prep['code'] ?? '') === 'notempty'
-			? $r['error'].' WordPress goes into an empty folder: move those files away first, or choose another folder.' : $r['error']);
+		if (($prep['code'] ?? '') !== 'notempty')
+			return result_error($r['error']);
+		/* an app the lists do not know (installed by hand): say which */
+		$other = installer_detect($user, substr($doc, strlen($home) + 1));
+		return result_error($other !== '' ? $other.' is already installed in this folder. Uninstall it first, or choose another folder.'
+		                                  : $r['error'].' WordPress goes into an empty folder: move those files away first, or choose another folder.');
 	}
 	$stage_rel = (string)$prep['stage'];
 	$p = ' --path='.escapeshellarg($home.'/'.$stage_rel);
@@ -1310,7 +1414,8 @@ function wordpress_install($account, array $o) {
  * WordPress in a folder of a site (example.com/blog) on nginx: its own
  * addresses (/blog/hello-world/) must go to its own index.php, not the
  * site's. A "# BEGIN reqad-wp-folders" block at the top of each `location /`
- * of the site's vhost holds one location per folder install in the list;
+ * of the site's vhost holds one location per folder install in the list
+ * (and per app installer install in a folder: installer_folder_paths());
  * rewritten from the list (install, scan), taken out when there is none.
  * The site's Security rules are rendered again too, so they cover every
  * install. Returns '' or the error (the vhost is put back when nginx -t fails).
@@ -1336,6 +1441,11 @@ function wordpress_vhost_folders($user, $domain) {
 		if ($pth !== '' && preg_match('#^[A-Za-z0-9][A-Za-z0-9._/-]*$#', $pth) && strpos($pth, '..') === false)
 			$paths[] = $pth;
 	}
+	/* the app installer's installs in a folder (Joomla, ...) send their addresses to their index.php too */
+	if (function_exists('installer_folder_paths'))
+		foreach (installer_folder_paths($user, $domain) as $pth)
+			if (preg_match('#^[A-Za-z0-9][A-Za-z0-9._/-]*$#', $pth) && strpos($pth, '..') === false)
+				$paths[] = $pth;
 	$new = wordpress_vhost_folders_edit($orig, array_values(array_unique($paths)));
 	$e = $new === $orig ? '' : account_vhost_files_apply(array($file => array($orig, $new)));
 	/* the Security rules of the site must cover a new (or no longer an old) install */

@@ -460,7 +460,7 @@ jQuery(function ($) {
     $('#dz-tbl').on('click', '[data-goto-chk]', function (e) {
       e.preventDefault();
       var li = $('#dz-chk li[data-id="' + $(this).attr('data-id') + '"]');
-      if (li.length) { li[0].scrollIntoView({ behavior: 'smooth', block: 'center' }); li.css('background', '#fff8e1'); setTimeout(function () { li.css('background', ''); }, 1600); }
+      if (li.length) { li[0].scrollIntoView({ block: 'center' }); li.css('background', '#fff8e1'); setTimeout(function () { li.css('background', ''); }, 1600); }
     });
 
     /* ---------- the side cards ---------- */

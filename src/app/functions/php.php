@@ -126,7 +126,11 @@ function php_versions() {
 function php_installable_versions() {
 	$osr = @parse_ini_file('/etc/os-release');
 	$el  = (int)($osr['VERSION_ID'] ?? 0);
-	return array_merge($el === 8 ? array('5.4') : array(), array('5.6', '7.2', '7.3', '7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5'));
+	// 5.4 / 5.5 are EL8 builds of the premium repository; Remi has 7.0 - 7.3 for EL8 only
+	// (7.0 / 7.1: php-mysql = pecl-mysql, php-pecl-redis = pecl-redis4, by Provides)
+	if ($el === 8)
+		return array('5.4', '5.5', '5.6', '7.0', '7.1', '7.2', '7.3', '7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5', '8.6');
+	return array('5.6', '7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5', '8.6');
 }
 
 /* Extensions the installer adds with a version, as remi package names without
@@ -139,10 +143,81 @@ function php_install_modules($version) {
 		'php-bcmath', 'php-pecl-zip', 'php-opcache', 'php-sodium', 'php-pecl-imagick-im7',
 	);
 	// sodium is in PHP from 7.2 on (php-json is pecl-jsonc in remi's 5.6;
-	// in 5.4 json is in php-common and opcache is pecl-zendopcache, both by Provides)
+	// in 5.4 json is in php-common and opcache is pecl-zendopcache, both by Provides;
+	// in our 5.5 json is in php-common by Provides)
 	if (version_compare($version, '7.2', '<'))
 		$mods = array_values(array_diff($mods, array('php-sodium')));
+	// from 8.6 on nothing provides phpNN-php-mysql any more (php-mysqlnd stays)
+	if (version_compare($version, '8.6', '>='))
+		$mods = array_values(array_diff($mods, array('php-mysql')));
 	return $mods;
+}
+
+/* The package prefix of a version's extensions ("php82-php-"; the server
+   default's are plain "php-"), as PHP Settings > PHP Modules names them. */
+function php_ext_prefix($version) {
+	global $ini;
+	return $version === ($ini['php'] ?? '') ? 'php-' : 'php'.str_replace('.', '', $version).'-php-';
+}
+
+/* Which package gives each extension of a version: array(extension => package),
+   extension names lowercase as `php -m` prints them (ioncube for the ionCube
+   loader). Read from what the repositories' packages provide (php82-php-dom is
+   in php82-php-xml, php82-php-redis in php82-php-pecl-redis6), cached 6 hours. */
+function php_ext_packages($version) {
+	if (!preg_match('/^\d\.\d{1,2}$/', (string)$version))
+		return array();
+	$prefix = php_ext_prefix($version);
+	$cache = _PATH.'/log/php_ext_pkgs_'.rtrim($prefix, '-').'.cache';
+	if (is_file($cache) && filemtime($cache) > time() - 6 * 3600 && is_array($c = json_decode((string)@file_get_contents($cache), true)))
+		return $c;
+	// the system's metadata cache first (seconds; root's makecache keeps it fresh):
+	// without it dnf downloads every repository's metadata for the panel user (minutes)
+	$q = ' -q -y --qf '.escapeshellarg('%{name}\t%{provides}').' '.escapeshellarg($prefix.'*').' 2>/dev/null';
+	$out = (string)shell_exec('dnf repoquery -C'.$q);
+	if (trim($out) === '')
+		$out = (string)shell_exec('timeout 240 dnf repoquery'.$q);
+	$cand = array();
+	$name = '';
+	foreach (explode("\n", $out) as $l) {
+		if (strpos($l, "\t") !== false)
+			list($name, $l) = explode("\t", $l, 2);
+		if ($name === '' || strpos($name, $prefix) !== 0 || preg_match('/-(devel|debuginfo|debugsource)$/', $name))
+			continue;
+		$p = strtolower(preg_replace('/\s.*$/', '', trim($l)));
+		if (strpos($p, $prefix) !== 0)
+			continue;
+		$t = substr($p, strlen($prefix));
+		if (preg_match('/^pecl\(([a-z0-9_]+)\)$/', $t, $m))
+			$t = $m[1];
+		elseif ($t === 'ioncube-loader')
+			$t = 'ioncube';
+		elseif (!preg_match('/^[a-z0-9_]+$/', $t))
+			continue;
+		$cand[$t][$name] = true;
+	}
+	$map = array();
+	foreach ($cand as $ext => $names) {
+		$names = array_keys($names);
+		// php82-php-<ext>, else php82-php-pecl-<ext>, else the newest pecl-<ext>N, else the shortest name
+		if (in_array($prefix.$ext, $names, true))
+			$map[$ext] = $prefix.$ext;
+		elseif (in_array($prefix.'pecl-'.$ext, $names, true))
+			$map[$ext] = $prefix.'pecl-'.$ext;
+		else {
+			usort($names, function ($a, $b) { return (strlen($a) - strlen($b)) ?: strnatcmp($b, $a); });
+			$pecl = preg_grep('/^'.preg_quote($prefix.'pecl-'.$ext, '/').'\d+$/', $names);
+			if ($pecl) {
+				usort($pecl, 'strnatcmp');
+				$map[$ext] = end($pecl);
+			} else
+				$map[$ext] = $names[0];
+		}
+	}
+	ksort($map);
+	if ($map)
+		@file_put_contents($cache, json_encode($map));
+	return $map;
 }
 
 /* php.ini of a version (the server default's is /etc/php.ini) */

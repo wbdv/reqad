@@ -25,8 +25,11 @@
 		'upload_max_filesize' => 'numeric',
 		'expose_php' => 'boolean',
 		'zlib.output_compression' => 'boolean',
-		'mail.force_extra_parameters' => 'numeric'
+		'mail.force_extra_parameters' => 'numeric',
+		'pcre.jit' => 'flag01'
 	);
+	// PHP's own default for each 'flag01' key (1/0 switch; no active line = this)
+	$php_ini_flag_defaults = array('pcre.jit' => 1);
 	#echo "<pre>"; print_r($php_ini_allowed);exit;
 
 	// Default value for each numeric field. Used to prefill the input when the
@@ -77,6 +80,8 @@
 		}
 	}
 	ksort($php_ini);
+	foreach($php_ini_flag_defaults as $var => $def)
+		$php_ini[$var] = php_ini_flag_get($phpini_path, $var, $def) ? '1' : '0';
 	#echo "<pre>"; print_r($php_ini);exit;
 
 	// OPcache settings live in a separate ini (key=value, 1/0 booleans)
@@ -290,6 +295,10 @@
 					<label class="form-check form-check-single form-switch" style="max-width:40px;padding:2px;">
 						<input class="form-check-input" name="<?=$var;?>" type="checkbox" <?=$php_ini[$var]=='On'?'checked=""':'';?>>
 					</label>
+					<? } else if($type=='flag01') { ?>
+					<label class="form-check form-check-single form-switch" style="max-width:40px;padding:2px;">
+						<input class="form-check-input" name="<?=$var;?>" type="checkbox" <?=$php_ini[$var]=='1'?'checked=""':'';?>>
+					</label>
 					<? } else if($type=='numeric') {
 						$numval = ($php_ini[$var]==='' && isset($php_numeric_defaults[$var])) ? $php_numeric_defaults[$var] : $php_ini[$var];
 					?>
@@ -303,6 +312,8 @@
 							<code><?=$disable_functions_recommended;?></code><br>
 							<button type="button" class="btn btn-sm btn-primary use-recommended mt-1" style="float:right" data-target="disable_functions" data-value="<?=htmlspecialchars($disable_functions_recommended, ENT_QUOTES);?>">use recommended list</button><br>
 						</div>
+					<? } else if($var=='pcre.jit') { ?>
+						<div class="form-hint" style="clear:both;margin-top:4px;">Compiles regular expressions to machine code, which makes them several times faster (malware scans such as Wordfence, page builders, routers). Default: <code>On</code>. Turn it off only if sites log <code>JIT stack limit exhausted</code>.</div>
 					<? } else if($var=='output_buffering') { ?>
 						<small class="form-hint"><code>0</code> = Off, <code>1</code> = On, or a byte size (e.g. <code>4096</code> = buffer up to 4&nbsp;KB). Default: <code>Off</code>.</small>
 					<? } /* else if($var=='mail.force_extra_parameters') { ?>

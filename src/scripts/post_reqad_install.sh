@@ -399,6 +399,9 @@ fi
 
 (
 	bash /usr/local/reqad/scripts/update/setup_reqad_fpm.sh
+	# The panel's private php.ini without date.timezone = UTC in the panel,
+	# Roundcube and the account panel's broker: give it the server's zone.
+	bash /usr/local/reqad/scripts/update/setup_panel_timezone.sh
 	bash /usr/local/reqad/scripts/update/update_ini.sh
 	bash /usr/local/reqad/scripts/update/update_roundcube.sh
 	# Roundcube is excluded from the RPM, so its plugin is placed from the
@@ -557,14 +560,21 @@ fi
 	# with `exim -bV -C` before it installs anything.
 	bash /usr/local/reqad/scripts/update/setup_root_mail_log.sh
 
-	# Don't forward mail marked as spam. The forwards router passed on everything
-	# SpamAssassin tagged X-Spam-Flag: YES (5-20 points; over 20 is refused at
-	# DATA) to Gmail/Outlook, which scores this server's IP for it. Adds the
+	# Don't forward spam to other mail servers. The forwards router passed on
+	# everything SpamAssassin tagged X-Spam-Flag: YES (below the refuse limit) to
+	# Gmail/Outlook, which scores this server's IP for it. Adds the
 	# REQAD_NO_FORWARD_SPAM macro (default yes, panel: Email > Exim > Settings >
-	# Forwarding) and folds it into the router's condition -- a declined router,
-	# so `unseen` still delivers the local mailbox copy. Keeps an admin's value.
+	# Forwarding); with it, spam is forwarded only to mailboxes on this server
+	# (the first version dropped those too, losing spam sent to a forward-only
+	# address like contact@ -> local mailboxes). Keeps an admin's value.
 	# Idempotent, validated with `exim -bV -C` before it installs anything.
 	bash /usr/local/reqad/scripts/update/setup_forward_spam_gate.sh
+
+	# The stock rule that refuses mail over a fixed spam score (150 = 15 points,
+	# hand-edited on some servers) now reads the macro REQAD_SPAM_REFUSE (whole
+	# points, 0 = never; panel: Email > Exim > Settings > Spam). The server's
+	# current number is carried over. Idempotent, validated with `exim -bV -C`.
+	bash /usr/local/reqad/scripts/update/setup_spam_refuse.sh
 
 	# Mail of a hosted domain handled by another provider (Domains > DNS zone >
 	# Mail provider on 2083): exim delivered mail the server itself sends to

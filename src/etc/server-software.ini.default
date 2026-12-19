@@ -2,9 +2,11 @@
 template=nginx_php-fpm
 ;template=apache_modphp
 email=0
+mailinglists=0
 quota=0
 accounts=100
 wptoolkit=1
+app_installer=1
 backup=1
 backupdb=0
 terminal=0

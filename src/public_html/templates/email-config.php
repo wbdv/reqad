@@ -49,7 +49,7 @@
 	   to. */
 	$limit_groups = array();
 	if ($which === 'exim') {
-		foreach (array('sendlimits', 'limits') as $gid) {
+		foreach (array('sendlimits', 'sendguard', 'limits') as $gid) {
 			if (isset($groups[$gid])) $limit_groups[$gid] = $groups[$gid];
 			unset($groups[$gid]);
 		}
@@ -63,6 +63,11 @@
 	$limits_on   = ($which === 'exim') ? exim_limits_installed() : false;
 	$limit_rows  = ($tab === 'limits' && $limits_on) ? exim_limits_counters() : array();
 	$limit_now   = ($tab === 'limits') ? mail_settings_current($which) : array();
+	/* the stolen-password guard: its fields once setup_mail_limits.sh wrote
+	   its rules; the held mailboxes, and frozen mail left after a hold */
+	$guard       = ($tab === 'limits' && $limits_on && function_exists('mail_guard_settings')) ? mail_guard_settings() : null;
+	$guard_holds = $guard ? mail_holds() : array();
+	$guard_left  = $guard ? mail_hold_released() : array();
 
 	/* The command whose verdict decides whether a save is allowed through --
 	   named in the page text so the admin can run it themselves. */
@@ -253,6 +258,10 @@
                   if ($gid === 'forwarding' && $which === 'exim'
                       && strpos($raw, 'eq{REQAD_NO_FORWARD_SPAM}{yes}') === false)
                       echo '<div class="alert alert-warning">The forwards router is not wired to this switch yet, so it has no effect. Run <code>'.h(_PATH.'/scripts/update/setup_forward_spam_gate.sh').'</code> as root.</div>';
+                  /* Same for the spam limit: the deny rule has to read the macro. */
+                  if ($gid === 'spam' && $which === 'exim'
+                      && strpos($raw, '{>{REQAD_SPAM_REFUSE}{0}}') === false)
+                      echo '<div class="alert alert-warning">The spam refuse rule is not wired to this setting yet, so it has no effect. Run <code>'.h(_PATH.'/scripts/update/setup_spam_refuse.sh').'</code> as root.</div>';
                 ?>
                 <?php foreach ($g['keys'] as $key => $def)
                         mailcfg_field($key, $def,
@@ -293,12 +302,19 @@
           <pre class="mt-2 mb-0">bash <?=h(_PATH);?>/scripts/update/setup_mail_limits.sh</pre>
           The message and connection limits below are part of exim itself and work either way.
         </div>
+      <?php } elseif ($guard && !$guard['installed']) { ?>
+        <div class="alert alert-info">
+          <h4 class="alert-title">The stolen-password checks are not installed yet</h4>
+          Exim's sending limits predate them. Add them once, as root (your limits are kept):
+          <pre class="mt-2 mb-0">bash <?=h(_PATH);?>/scripts/update/setup_mail_limits.sh</pre>
+        </div>
       <?php }
         /* Without the managed block the sending-limit macros are read by nothing,
            so hide that group rather than offer fields that do nothing -- but keep
            the rest of the tab usable. */
         $show = $limit_groups;
         if (!$limits_on) unset($show['sendlimits']);
+        if (!$guard || !$guard['installed']) unset($show['sendguard']);
       ?>
 
       <div class="row">
@@ -320,6 +336,16 @@
                       those deliveries may fail, before exim acts. Counted per <strong>sending
                       domain</strong>, from the mailbox that authenticated — one setting for the
                       whole server, not one per domain.
+                    </p>
+                  <?php } ?>
+                  <?php if ($gid === 'sendguard') { ?>
+                    <p class="text-muted" style="margin-bottom:15px;">
+                      A mailbox whose password someone else knows usually sends spam from many
+                      places at once, or a burst from somewhere it never used. Counted per
+                      <strong>mailbox login</strong>. The messages are frozen (nothing is lost)
+                      and the mailbox is put on hold: mail sent with its login is refused until
+                      it gets a new password or you release it. Reading mail still works. You are
+                      emailed at once, and its account sees it in its panel.
                     </p>
                   <?php } ?>
                   <?php if ($gid === 'limits') { ?>
@@ -345,6 +371,64 @@
 
         <?php if ($limits_on) { ?>
         <div class="col-md-5">
+          <?php if ($guard && ($guard_holds || $guard_left)) { ?>
+          <div class="card mb-3 border-danger">
+            <div class="card-header">
+              <h3 class="card-title">Mailboxes on hold</h3>
+            </div>
+            <div class="card-body p-0">
+              <div class="table-responsive">
+              <table class="table table-vcenter card-table">
+                <tbody>
+                <?php foreach ($guard_holds as $addr => $hd) { $nf = count(mail_hold_frozen($addr)); ?>
+                  <tr>
+                    <td>
+                      <strong><?=h($addr);?></strong> <span class="badge bg-red-lt border">Sending held</span><br>
+                      <small class="text-muted">Since <?=h(date('Y-m-d H:i', $hd['since']));?>:
+                        <?=h($hd['kind'] === 'admin' ? $hd['reason'] : 'it '.$hd['reason'].'.');?>
+                        <?=$nf ? ' '.(int)$nf.' frozen message'.($nf === 1 ? '' : 's').'.' : '';?></small>
+                      <form method="post" action="/email-config/exim/?tab=limits" class="d-flex flex-wrap align-items-center mt-2" style="gap:8px;">
+                        <input type="hidden" name="action" value="mail-hold-release">
+                        <input type="hidden" name="email" value="<?=h($addr);?>">
+                        <?php if ($nf) { ?>
+                        <select name="frozen" class="form-select form-select-sm" style="width:auto;" title="Its frozen messages">
+                          <option value="delete">Delete its <?=(int)$nf;?> frozen message<?=$nf === 1 ? '' : 's';?></option>
+                          <option value="keep">Keep them in the queue</option>
+                          <option value="deliver">Deliver them</option>
+                        </select>
+                        <?php } else { ?><input type="hidden" name="frozen" value="keep"><?php } ?>
+                        <button type="submit" class="btn btn-sm btn-white"
+                                onclick="return confirm('Allow sending from <?=h($addr);?> again? Give it a new password first, or the same person sends again.');">Release</button>
+                      </form>
+                    </td>
+                  </tr>
+                <?php } ?>
+                <?php foreach ($guard_left as $addr => $rl) { $nf = count(mail_hold_frozen($addr)); if (!$nf) continue; ?>
+                  <tr>
+                    <td>
+                      <strong><?=h($addr);?></strong> <span class="badge bg-orange-lt border">Released</span><br>
+                      <small class="text-muted">Allowed to send again since <?=h(date('Y-m-d H:i', (int)$rl['at']));?><?=$rl['by'] === 'password' ? ' (it got a new password)' : '';?>.
+                        <?=(int)$nf;?> message<?=$nf === 1 ? ' frozen during the hold waits' : 's frozen during the hold wait';?>: probably spam.</small>
+                      <form method="post" action="/email-config/exim/?tab=limits" class="d-flex flex-wrap mt-2" style="gap:8px;">
+                        <input type="hidden" name="action" value="mail-hold-frozen">
+                        <input type="hidden" name="email" value="<?=h($addr);?>">
+                        <button type="submit" name="do" value="delete" class="btn btn-sm btn-white">Delete them</button>
+                        <button type="submit" name="do" value="deliver" class="btn btn-sm btn-white"
+                                onclick="return confirm('Deliver the <?=(int)$nf;?> frozen message(s) of <?=h($addr);?>? Only if they are real mail.');">Deliver them</button>
+                      </form>
+                    </td>
+                  </tr>
+                <?php } ?>
+                </tbody>
+              </table>
+              </div>
+            </div>
+            <div class="card-footer text-muted">
+              A new password allows sending again by itself; its frozen messages stay here for you.
+              <code>reqad email holds</code> lists them on the server.
+            </div>
+          </div>
+          <?php } ?>
           <div class="card">
             <div class="card-header">
               <h3 class="card-title">This hour</h3>
@@ -725,7 +809,7 @@ jQuery(function ($) {
 			'<div class="alert alert-' + cls + '"><pre style="margin:0;white-space:pre-wrap;font-size:12px;">' +
 			$('<span>').text(msg).html() + '</pre></div>'
 		);
-		$('html, body').animate({ scrollTop: $('#mailcfg-alert').offset().top - 80 }, 200);
+		$('html, body').scrollTop($('#mailcfg-alert').offset().top - 80);
 	}
 	function clearAlert() { $('#mailcfg-alert').addClass('d-none').empty(); }
 

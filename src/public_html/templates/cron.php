@@ -47,6 +47,16 @@
 	}
 	#echo '<pre>'; print_r($crons); exit;
 
+	// Hosting accounts' crontabs are read the way the account panel (2083) reads
+	// them (app/functions/cron.php): paused jobs ("#reqad-off " lines) and job
+	// names show too, and an edit writes the same format back.
+	$acct_users = array();
+	$q = $db->query('SELECT user FROM accounts ORDER BY user');
+	while ($ur = $q->fetchArray()) { $acct_users[$ur["user"]] = true; }
+	$spool_files = array_flip(preg_split('/\s+/', trim((string)shell_exec('sudo ls -1 /var/spool/cron/ 2>/dev/null')), -1, PREG_SPLIT_NO_EMPTY));
+	$cron_read_errors = array();
+
+	// Other crontabs in the spool (root's, system users'): plain lines, as before.
 	$cron_list = `sudo /usr/local/reqad/scripts/list_user_cron.sh`;
 	#echo '<pre>'; print_r($cron_list);
 	if(trim($cron_list)!='') {
@@ -57,9 +67,10 @@
             $cron0 = trim($cron0);
             // Skip root's user crontab when root access is disabled.
             if (!$root_access && preg_match('/^root\s/', $cron0)) { continue; }
+            // accounts are listed below, from their parsed crontab
+            if (preg_match('/^(\S+)\s/', $cron0, $cu) && isset($acct_users[$cu[1]])) { continue; }
             $i++;
             preg_match('/^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*$)/', $cron0, $cron1);
-            #echo '<pre>'; print_r($cron0); print_r($cron1); echo '</pre>';
             if (count($cron1)>=6) {
                 $crons[$i]["user"]      = $cron1[1];
                 $crons[$i]["date"]      = $cron1[2].' '.$cron1[3].' '.$cron1[4].' '.$cron1[5].' '.$cron1[6];
@@ -67,7 +78,6 @@
                 $crons[$i]["global"]    = false;
             } else {
                 preg_match('/^(\S+)\s+(\S+)\s+(\S+)(.*$)/', $cron0, $cron1);
-                #echo '<pre>'; print_r($cron0); print_r($cron1); echo '</pre>';
                 if (count($cron1)>=4) {
                     $crons[$i]["user"]      = $cron1[1];
                     $crons[$i]["date"]      = $cron1[2];
@@ -76,7 +86,23 @@
                 }
             }
         }
+	}
 
+	foreach (array_keys($acct_users) as $au) {
+		if (!isset($spool_files[$au]))
+			continue;
+		list($c_hash, $c_text) = cron_read($au);
+		if ($c_hash === null) {
+			$cron_read_errors[] = "$au: $c_text";
+			continue;
+		}
+		list($c_lines, $c_jobs) = cron_parse($c_text);
+		foreach ($c_jobs as $cj) {
+			$i++;
+			$crons[$i] = array('user' => $au, 'date' => $cj['schedule'], 'cmd' => $cj['command'], 'global' => false,
+			                   'account' => true, 'id' => $cj['id'], 'on' => $cj['on'], 'kind' => $cj['kind'],
+			                   'name' => $cj['name'], 'line' => $c_lines[$cj['at']]);
+		}
 	}
 
 	#rsort($crons);
@@ -100,9 +126,9 @@
 						$crond_status = trim(shell_exec("systemctl is-active crond 2>/dev/null"));
 						if($crond_status == 'active') {
 					?>
-						<span class="badge bg-success sm" style="position:relative;top:-2px;">running</span>
+						<span class="badge border bg-green-lt" style="position:relative;top:-2px;">running</span>
 					<? } else { ?>
-						<span class="badge bg-danger sm" style="position:relative;top:-2px;"><?=htmlspecialchars($crond_status)?></span>
+						<span class="badge border bg-red-lt" style="position:relative;top:-2px;"><?=htmlspecialchars($crond_status)?></span>
 					<? } ?>
 					</div>
               	</div>
@@ -128,6 +154,11 @@
 				 <div class="text-danger"><?=str_replace('Error: ', '', clean($errmsg));?></div>
               	</div>
             </div>
+          </div>
+<? } ?>
+<? if (!empty($cron_read_errors)) { ?>
+          <div class="alert alert-warning" role="alert">
+            Some crontabs could not be read: <?=htmlspecialchars(implode('; ', $cron_read_errors));?>
           </div>
 <? } ?>
 <?	if(count($crons) == 0) { ?>
@@ -172,8 +203,10 @@
                     <tbody>
                     <?
 						foreach($crons as $i => $cron) {
+							$c_acct   = !empty($cron["account"]);
+							$c_paused = $c_acct && !$cron["on"];
                     ?>
-                      <tr>
+                      <tr<?=$c_paused ? ' style="opacity:.6;"' : '';?>>
                         <td data-label="ID">
                           <div class="d-flex">
                             <div class="flex-fill">
@@ -191,7 +224,7 @@
                         <td data-label="User">
                           <div class="d-flex py-1 align-items-center">
                             <div class="flex-fill">
-                              <div class="font-weight-medium"><span class="badge <?=$cron["user"]=='root'?' bg-lime':' bg-cyan';?>"><?=$cron["user"];?></span></div>
+                              <div class="font-weight-medium"><span class="badge border <?=$cron["user"]=='root'?'bg-lime-lt':'bg-cyan-lt';?>"><?=$cron["user"];?></span></div>
                             </div>
                           </div>
                         </td>
@@ -205,6 +238,13 @@
                           ?>
                           <div class="d-flex py-1 align-items-center">
                             <div class="flex-fill">
+                              <? if ($c_acct && ($c_paused || $cron["name"] !== '' || $cron["kind"] === 'builtin')) { ?>
+                              <div style="white-space:nowrap;">
+                                <? if ($c_paused) { ?><span class="badge border bg-red-lt" title="Disabled: the line is kept in the crontab with #reqad-off in front, as in the account panel">Disabled</span><? } ?>
+                                <? if ($cron["kind"] === 'builtin') { ?><span class="badge border bg-azure-lt">WP Toolkit</span><? } ?>
+                                <? if ($cron["name"] !== '') { ?><span class="text-muted"><?=htmlspecialchars($cron["name"]);?></span><? } ?>
+                              </div>
+                              <? } ?>
                               <div class="font-weight-medium" style="font-family:monospace;white-space:nowrap;" title="<?=htmlspecialchars($cmd_full, ENT_QUOTES);?>"><?=htmlspecialchars($cmd_short);?></div>
                             </div>
                           </div>
@@ -218,6 +258,14 @@
                             // field — the 5-field edit form cannot represent them,
                             // so only offer Delete on those rows.
                             $editable = count($sched_parts) == 5;
+                            // An account's job goes through cron_edit() / cron_delete()
+                            // by its id, like on 2083; the WordPress Toolkit's own line
+                            // is changed only there (deleting it stays a plain line delete).
+                            $c_id = $c_acct && $cron["kind"] !== 'builtin' ? $cron["id"] : '';
+                            if ($c_acct && $cron["kind"] === 'builtin') {
+                              $editable  = false;
+                              $orig_line = $cron["line"];
+                            }
                           ?>
                           <div class="btn-list flex-nowrap">
                           <? if ($editable) { ?>
@@ -230,7 +278,12 @@
                                data-bs-cron-dom="<?=htmlspecialchars($sched_parts[2] ?? '*', ENT_QUOTES);?>"
                                data-bs-cron-mon="<?=htmlspecialchars($sched_parts[3] ?? '*', ENT_QUOTES);?>"
                                data-bs-cron-dow="<?=htmlspecialchars($sched_parts[4] ?? '*', ENT_QUOTES);?>"
-                               data-bs-cron-cmd="<?=htmlspecialchars($cron["cmd"], ENT_QUOTES);?>">Edit</a>
+                               data-bs-cron-cmd="<?=htmlspecialchars($cron["cmd"], ENT_QUOTES);?>"
+                               data-bs-cron-id="<?=htmlspecialchars($c_id, ENT_QUOTES);?>"
+                               data-bs-cron-on="<?=$c_paused ? '0' : '1';?>"
+                               data-bs-cron-name="<?=htmlspecialchars($cron["name"] ?? '', ENT_QUOTES);?>">Edit</a>
+                          <? } elseif ($c_acct && $cron["kind"] === 'builtin') { ?>
+                            <span class="btn btn-white btn-md disabled" title="This job belongs to the WordPress Toolkit; change it there">Edit</span>
                           <? } else { ?>
                             <span class="btn btn-white btn-md disabled" title="Special schedules (<?=htmlspecialchars($cron["date"], ENT_QUOTES);?>) cannot be edited here">Edit</span>
                           <? } ?>
@@ -238,7 +291,8 @@
                                data-bs-cron-line="<?=htmlspecialchars($orig_line, ENT_QUOTES);?>"
                                data-bs-cron-type="<?=$cron_type;?>"
                                data-bs-cron-user="<?=htmlspecialchars($cron["user"], ENT_QUOTES);?>"
-                               data-bs-cron-display="<?=htmlspecialchars($cron["cmd"], ENT_QUOTES);?>">Delete</a>
+                               data-bs-cron-display="<?=htmlspecialchars($cron["cmd"], ENT_QUOTES);?>"
+                               data-bs-cron-id="<?=htmlspecialchars($c_id, ENT_QUOTES);?>">Delete</a>
                           </div>
                         </td>
                       </tr>
@@ -274,7 +328,7 @@
                           </div>
                         </td>
                         <td class="text-muted" data-label="Status">
-                          <span class="badge bg-success">Active</span>
+                          <span class="badge border bg-green-lt">Active</span>
                         </td>
                         <td>
                           <div class="btn-list flex-nowrap">
@@ -319,6 +373,11 @@
       </div>
     </div>
 
+<style>
+	/* switch geometry of the Settings page */
+	#create-cron .form-switch .form-check-input, #edit-cron .form-switch .form-check-input { margin-right: 10px; margin-bottom: 1px; }
+	#create-cron .form-switch .form-check-label, #edit-cron .form-switch .form-check-label { line-height: 21px; cursor: pointer; }
+</style>
 	<form method="post" action="/" id="create-cron" class="needs-validation" novalidate>
     <input type="hidden" name="action" value="create-cron">
     <div class="modal modal-blur fade" id="modal-create-cron" tabindex="-1" role="dialog" aria-hidden="true">
@@ -338,6 +397,11 @@
                 <? } ?>
               </select>
               <div class="invalid-feedback">Please select a user.</div>
+            </div>
+            <div class="mb-3" id="create-cron-name-wrap" style="display:none;">
+              <label class="form-label">Name <span class="text-muted" style="font-weight:normal;">(optional)</span></label>
+              <input type="text" class="form-control" name="cron_name" maxlength="80" autocomplete="off" placeholder="such as Nightly import">
+              <small class="form-text text-muted">Shown with the job here and in the account's panel.</small>
             </div>
             <div class="mb-3">
               <label class="form-label">Schedule</label>
@@ -364,24 +428,32 @@
               <small class="form-text text-muted">Use * for any, */n for every n, ranges (1-5), or lists (1,3,5).</small>
               <div style="margin-top:8px;">
                 <small class="text-muted">Examples: </small>
-                <a href="#" class="cron-example badge bg-azure-lt" data-min="*"    data-hour="*"  data-dom="*" data-mon="*" data-dow="*">every minute</a>
-                <a href="#" class="cron-example badge bg-azure-lt" data-min="*/5"  data-hour="*"  data-dom="*" data-mon="*" data-dow="*">every 5 min</a>
-                <a href="#" class="cron-example badge bg-azure-lt" data-min="0"    data-hour="*"  data-dom="*" data-mon="*" data-dow="*">every hour</a>
-                <a href="#" class="cron-example badge bg-azure-lt" data-min="0"    data-hour="0"  data-dom="*" data-mon="*" data-dow="*">every day at midnight</a>
-                <a href="#" class="cron-example badge bg-azure-lt" data-min="0"    data-hour="12" data-dom="*" data-mon="*" data-dow="*">every day at noon</a>
-                <a href="#" class="cron-example badge bg-azure-lt" data-min="0"    data-hour="0"  data-dom="*" data-mon="*" data-dow="1">every Monday</a>
-                <a href="#" class="cron-example badge bg-azure-lt" data-min="0"    data-hour="0"  data-dom="1" data-mon="*" data-dow="*">every 1st of month</a>
-                <a href="#" class="cron-example badge bg-azure-lt" data-min="0"    data-hour="0"  data-dom="1" data-mon="1" data-dow="*">every year (Jan 1st)</a>
+                <a href="#" class="cron-example badge border bg-azure-lt" data-min="*"    data-hour="*"  data-dom="*" data-mon="*" data-dow="*">every minute</a>
+                <a href="#" class="cron-example badge border bg-azure-lt" data-min="*/5"  data-hour="*"  data-dom="*" data-mon="*" data-dow="*">every 5 min</a>
+                <a href="#" class="cron-example badge border bg-azure-lt" data-min="0"    data-hour="*"  data-dom="*" data-mon="*" data-dow="*">every hour</a>
+                <a href="#" class="cron-example badge border bg-azure-lt" data-min="0"    data-hour="0"  data-dom="*" data-mon="*" data-dow="*">every day at midnight</a>
+                <a href="#" class="cron-example badge border bg-azure-lt" data-min="0"    data-hour="12" data-dom="*" data-mon="*" data-dow="*">every day at noon</a>
+                <a href="#" class="cron-example badge border bg-azure-lt" data-min="0"    data-hour="0"  data-dom="*" data-mon="*" data-dow="1">every Monday</a>
+                <a href="#" class="cron-example badge border bg-azure-lt" data-min="0"    data-hour="0"  data-dom="1" data-mon="*" data-dow="*">every 1st of month</a>
+                <a href="#" class="cron-example badge border bg-azure-lt" data-min="0"    data-hour="0"  data-dom="1" data-mon="1" data-dow="*">every year (Jan 1st)</a>
               </div>
             </div>
             <div class="mb-3">
               <label class="form-label">Command</label>
-              <input type="text" class="form-control" name="cron_cmd" placeholder="/usr/local/reqad/scripts/example.sh" required maxlength="512" autocomplete="off" style="font-family:monospace;">
+              <input type="text" class="form-control" name="cron_cmd" placeholder="/usr/local/reqad/scripts/example.sh" required maxlength="1000" autocomplete="off" style="font-family:monospace;">
               <div class="invalid-feedback">Please enter a command.</div>
               <div style="margin-top:8px;font-size:11pt;line-height:2;">
                 <div><span class="text-muted">Absolute path:</span> <code>/usr/bin/php /home/user/script.php</code></div>
                 <div><span class="text-muted">Redirect output</span> <span class="text-muted">(suppress email):</span> <code>/usr/local/bin/script.sh &gt;&gt; /var/log/mycron.log 2&gt;&amp;1</code></div>
               </div>
+            </div>
+            <div class="mb-3" id="create-cron-on-wrap" style="display:none;padding-top:4px;">
+              <label class="form-check form-switch d-inline-flex align-items-center mb-0" style="cursor:pointer">
+                <input class="form-check-input state-switch" type="checkbox" name="cron_on" value="1" id="create-cron-on" checked>
+                <span class="form-check-label">Cron job</span>
+                <span class="badge border ms-2 bg-green-lt">Active</span>
+              </label>
+              <small class="form-text text-muted d-block mt-1">An account's job is saved the way its panel saves it: it runs through <code>reqad-cron</code> in the account's jail, its runs are recorded, and the account sees it in its own Cron jobs page.</small>
             </div>
           </div>
           <div class="modal-footer">
@@ -401,6 +473,8 @@
     <input type="hidden" name="orig_line" id="edit-orig-line" value="">
     <input type="hidden" name="cron_type" id="edit-cron-type" value="">
     <input type="hidden" name="cron_user" id="edit-cron-user" value="">
+    <input type="hidden" name="cron_id" id="edit-cron-id" value="">
+    <input type="hidden" name="cron_was_on" id="edit-cron-was-on" value="1">
     <div class="modal modal-blur fade" id="modal-edit-cron" tabindex="-1" role="dialog" aria-hidden="true">
       <div class="modal-dialog modal-lg" role="document">
         <div class="modal-content">
@@ -412,6 +486,11 @@
             <div class="mb-3">
               <label class="form-label">User</label>
               <input type="text" class="form-control" id="edit-cron-user-display" readonly style="font-family:monospace;background:#f4f6fa;">
+            </div>
+            <div class="mb-3" id="edit-cron-name-wrap" style="display:none;">
+              <label class="form-label">Name <span class="text-muted" style="font-weight:normal;">(optional)</span></label>
+              <input type="text" class="form-control" name="cron_name" maxlength="80" autocomplete="off" placeholder="such as Nightly import">
+              <small class="form-text text-muted">Shown with the job here and in the account's panel.</small>
             </div>
             <div class="mb-3">
               <label class="form-label">Schedule</label>
@@ -439,8 +518,16 @@
             </div>
             <div class="mb-3">
               <label class="form-label">Command</label>
-              <input type="text" class="form-control" name="cron_cmd" required maxlength="512" autocomplete="off" style="font-family:monospace;">
+              <input type="text" class="form-control" name="cron_cmd" required maxlength="1000" autocomplete="off" style="font-family:monospace;">
               <div class="invalid-feedback">Please enter a command.</div>
+            </div>
+            <div class="mb-3" id="edit-cron-on-wrap" style="display:none;padding-top:4px;">
+              <label class="form-check form-switch d-inline-flex align-items-center mb-0" style="cursor:pointer">
+                <input class="form-check-input state-switch" type="checkbox" name="cron_on" value="1" id="edit-cron-on" checked>
+                <span class="form-check-label">Cron job</span>
+                <span class="badge border ms-2 bg-green-lt">Active</span>
+              </label>
+              <small class="form-text text-muted d-block mt-1">A disabled job stays in the account's crontab with <code>#reqad-off</code> in front, the same as when the account pauses it in its panel. A line written by hand is saved as a panel job (it then runs through <code>reqad-cron</code>, in the account's jail, with its runs recorded).</small>
             </div>
           </div>
           <div class="modal-footer">
@@ -457,6 +544,7 @@
     <input type="hidden" name="cron_line" id="delete-cron-line" value="">
     <input type="hidden" name="cron_type" id="delete-cron-type" value="">
     <input type="hidden" name="cron_user" id="delete-cron-user" value="">
+    <input type="hidden" name="cron_id" id="delete-cron-id" value="">
     <div class="modal modal-blur fade" id="modal-delete-cron" tabindex="-1" role="dialog" aria-hidden="true">
       <div class="modal-dialog modal-sm modal-dialog-centered" role="document">
         <div class="modal-content">
@@ -491,6 +579,7 @@ jQuery(document).ready(function () {
         $('#delete-cron-line').val(btn.getAttribute('data-bs-cron-line'));
         $('#delete-cron-type').val(btn.getAttribute('data-bs-cron-type'));
         $('#delete-cron-user').val(btn.getAttribute('data-bs-cron-user'));
+        $('#delete-cron-id').val(btn.getAttribute('data-bs-cron-id') || '');
         $('#delete-cron-display').text(btn.getAttribute('data-bs-cron-display'));
     });
 
@@ -507,8 +596,29 @@ jQuery(document).ready(function () {
         $('#edit-cron [name="cron_mon"]').val(btn.getAttribute('data-bs-cron-mon'));
         $('#edit-cron [name="cron_dow"]').val(btn.getAttribute('data-bs-cron-dow'));
         $('#edit-cron [name="cron_cmd"]').val(btn.getAttribute('data-bs-cron-cmd'));
+        var cronId = btn.getAttribute('data-bs-cron-id') || '';
+        var cronOn = btn.getAttribute('data-bs-cron-on') !== '0';
+        $('#edit-cron-id').val(cronId);
+        $('#edit-cron-was-on').val(cronOn ? '1' : '0');
+        $('#edit-cron-on').prop('checked', cronOn).trigger('change');
+        $('#edit-cron-on-wrap, #edit-cron-name-wrap').toggle(cronId !== '');
+        $('#edit-cron [name="cron_name"]').val(btn.getAttribute('data-bs-cron-name') || '');
         $('#edit-cron').removeClass('was-validated');
         $('#edit-cron input').removeClass('is-invalid');
+    });
+
+    /* Active/Disabled badge + red label follow the switch, as on the Settings page */
+    $('.state-switch').on('change', function () {
+        var on = $(this).is(':checked');
+        $(this).siblings('.badge').text(on ? 'Active' : 'Disabled')
+            .toggleClass('bg-green-lt', on).toggleClass('bg-red-lt', !on);
+        $(this).siblings('.form-check-label').toggleClass('text-red', !on);
+    });
+
+    // the switch is for hosting accounts only (root's jobs live in /etc/crontab)
+    $('#create-cron [name="cron_user"]').on('change', function () {
+        var u = $(this).val() || '';
+        $('#create-cron-on-wrap, #create-cron-name-wrap').toggle(u !== '' && u !== 'root');
     });
 
     // Reset edit form when modal closes
@@ -576,6 +686,8 @@ jQuery(document).ready(function () {
     // Reset create form when modal closes
     $('#modal-create-cron').on('hidden.bs.modal', function () {
         $('#create-cron')[0].reset();
+        $('#create-cron-on').trigger('change');
+        $('#create-cron-on-wrap, #create-cron-name-wrap').hide();
         $('#create-cron').removeClass('was-validated');
     });
 

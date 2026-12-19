@@ -96,7 +96,9 @@ DOMAIN="${DOMAIN,,}"
     || die "Domain name '$DOMAIN' is not valid."
 
 # .sqliterc forces box mode, so query with -batch -noheader -list
-sq() { sqlite3 -batch -noheader -list "$DB" "$1"; }
+# (waits up to 15 s for a busy database: a locked one answered nothing, and
+#  an existing account was "does not exist")
+sq() { sqlite3 -batch -noheader -list -cmd '.timeout 15000' "$DB" "$1"; }
 
 [ "$(sq "SELECT count(*) FROM accounts WHERE user='${USER//\'/\'\'}'")" = "1" ] \
     || die "Account '$USER' does not exist in Reqad."
@@ -235,6 +237,15 @@ if [ "$DOCROOT_READY" -eq 1 ]; then
     [ "$(stat -c %U "$DOCROOT")" = "$USER" ] || die "Document root $DOCROOT does not belong to ${USER}."
     if [ "$(dirname "$DOCROOT")" = "/home/${USER}" ]; then
         run chgrp -h "$FPM_GROUP" "$DOCROOT"
+    else
+        # deeper (~/app/public): the web server must pass through the top
+        # folder, which is right under the home too (public_html has it already)
+        rel="${DOCROOT#/home/${USER}/}"
+        TOP="/home/${USER}/${rel%%/*}"
+        if [ "$TOP" != "/home/${USER}/public_html" ] && [ -d "$TOP" ] && [ ! -L "$TOP" ] \
+           && [ "$(stat -c %U "$TOP")" = "$USER" ]; then
+            run chgrp -h "$FPM_GROUP" "$TOP"
+        fi
     fi
 elif [ ! -d "$DOCROOT" ]; then
     run mkdir -p "$DOCROOT"
@@ -390,6 +401,7 @@ nginx_server_body() {
     autoindex   off;
     index       index.php index.html index.htm;
 $([ -f /etc/nginx/reqad-error-pages.conf ] && echo "    include /etc/nginx/reqad-error-pages.conf;" || echo "#SKIP")
+$([ -f /etc/nginx/reqad-mailing-lists.conf ] && echo "    include /etc/nginx/reqad-mailing-lists.conf;  # mailing list pages" || echo "#SKIP")
 
     # Allow OPTIONS for Wordpress
     allow_methods "^(GET|POST|HEAD|OPTIONS)\$";
@@ -414,6 +426,17 @@ $([ -f /etc/nginx/reqad-error-pages.conf ] && echo "    include /etc/nginx/reqad
         # Instruction files of AI coding assistants (CLAUDE.md, AGENTS.md, GEMINI.md)
         location ~* /(claude[^/]*|agents|gemini)\\.md\$ {
             return 404;
+        }
+
+        # PHP error logs and php.ini files left in site folders
+        location ~ /(error_log|php\\.ini)\$ {
+            deny all;
+        }
+
+        # WooCommerce downloadable product files: only through WooCommerce's own
+        # download link (X-Accel-Redirect or Force downloads), never straight off the disk
+        location ~* /wp-content/uploads/woocommerce_uploads/ {
+            internal;
         }
 
         # Deny access to any files with a .php extension in the uploads directory
@@ -466,6 +489,7 @@ nginx_backend_body() {
     autoindex   off;
     index       index.php index.html index.htm;
 $([ -f /etc/nginx/reqad-error-pages.conf ] && echo "    include /etc/nginx/reqad-error-pages.conf;" || echo "#SKIP")
+$([ -f /etc/nginx/reqad-mailing-lists.conf ] && echo "    include /etc/nginx/reqad-mailing-lists.conf;  # mailing list pages" || echo "#SKIP")
 
     # Allow OPTIONS for Wordpress
     allow_methods "^(GET|POST|HEAD|OPTIONS)\$";
@@ -485,6 +509,17 @@ $([ -f /etc/nginx/reqad-error-pages.conf ] && echo "    include /etc/nginx/reqad
         # Instruction files of AI coding assistants (CLAUDE.md, AGENTS.md, GEMINI.md)
         location ~* /(claude[^/]*|agents|gemini)\\.md\$ {
             return 404;
+        }
+
+        # PHP error logs and php.ini files left in site folders
+        location ~ /(error_log|php\\.ini)\$ {
+            deny all;
+        }
+
+        # WooCommerce downloadable product files: only through WooCommerce's own
+        # download link (X-Accel-Redirect or Force downloads), never straight off the disk
+        location ~* /wp-content/uploads/woocommerce_uploads/ {
+            internal;
         }
 
         # Deny access to any files with a .php extension in the uploads directory
@@ -667,7 +702,7 @@ php_admin_value[upload_tmp_dir] = "/home/${USER}/tmp"
 php_admin_value[memory_limit] = 2048M
 php_value[session.save_handler] = files
 php_value[session.save_path] = "/home/${USER}/tmp"
-php_value[soap.wsdl_cache_dir]  = /var/lib/php/wsdlcache
+php_value[soap.wsdl_cache_dir] = "/home/${USER}/tmp"
 EOF
     chmod 0644 "$POOL"
     echo "Wrote ${POOL}"
@@ -699,13 +734,38 @@ if [ -n "$BACKEND_VHOST" ] && ! httpd -t >/dev/null 2>&1; then
 fi
 
 if [ -n "$FPM_SERVICE" ]; then
-    if ! systemctl restart "$FPM_SERVICE"; then
+    # Test the pools, then a graceful reload: the master re-reads its config and
+    # keeps its sockets. A restart made the new master start while the old one
+    # still held the account's socket ("another FPM instance seems to already
+    # listen"), and several sites added in a row (a transfer) then hit systemd's
+    # start limit (5 in 10 s), so the next sites failed too and were rolled back.
+    if [ "$IS_DEFAULT_PHP" -eq 1 ]; then FPM_BIN=/usr/sbin/php-fpm; else FPM_BIN="/opt/remi/php${PHP_SHORT}/root/usr/sbin/php-fpm"; fi
+    if [ -x "$FPM_BIN" ] && ! FPM_T=$("$FPM_BIN" -t 2>&1); then
+        echo "Error: ${FPM_SERVICE} refused the new pool, rolling back:" >&2
+        echo "$FPM_T" | tail -n 3 | sed 's/^/    /' >&2
+        rollback
+        exit 1
+    fi
+    fpm_up() {
+        if systemctl is-active --quiet "$FPM_SERVICE"; then
+            systemctl reload "$FPM_SERVICE" && return 0
+        fi
+        local i
+        for i in 1 2 3; do
+            systemctl reset-failed "$FPM_SERVICE" >/dev/null 2>&1
+            systemctl restart "$FPM_SERVICE" && return 0
+            sleep 3
+        done
+        return 1
+    }
+    if ! fpm_up; then
         echo "Error: failed to restart ${FPM_SERVICE}, rolling back." >&2
         rollback
+        systemctl reset-failed "$FPM_SERVICE" >/dev/null 2>&1
         systemctl restart "$FPM_SERVICE" >/dev/null 2>&1
         exit 1
     fi
-    echo "Restarted ${FPM_SERVICE}"
+    echo "Reloaded ${FPM_SERVICE}"
 fi
 if [ -n "$BACKEND_VHOST" ]; then
     systemctl reload httpd 2>/dev/null || systemctl restart httpd || die "Failed to reload httpd."

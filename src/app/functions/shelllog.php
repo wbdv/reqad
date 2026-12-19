@@ -17,7 +17,7 @@
  * read-only). Per command it keeps:
  *   src   ssh        the account's own SSH session (sshd's USER_START record
  *                    gives the address; scp/rsync/git too)
- *         terminal   no login uid + a terminal: the 2083 Terminal (su on a pty)
+ *         terminal   no login uid + a terminal: a panel Terminal (su on a pty: 2083, or 2087's Terminal page)
  *         cron       the account's cron jobs (crond / atd sessions)
  *         web        no login uid, no terminal: a site's PHP, an app, a job the
  *                    panel started as the account
@@ -60,7 +60,7 @@ function shelllog_days() {
 function shelllog_sources() {
 	return array(
 		'ssh'      => array('SSH', 'The account\'s own SSH session (also scp, rsync, git over SSH)'),
-		'terminal' => array('Terminal', 'The Terminal of the account panel'),
+		'terminal' => array('Terminal', 'A panel Terminal (the account panel, or the server panel opened as the account)'),
 		'cron'     => array('Cron', 'The account\'s cron jobs'),
 		'web'      => array('Website / jobs', 'A site\'s PHP, an app, or a job the panel ran as the account'),
 		'account'  => array('Other account', 'Another hosting account switched to this one (su with its password)'),
@@ -366,6 +366,43 @@ function shelllog_jail_setup($cmd, $user) {
 	return (bool)preg_match('#^(?:id -(?:u|un|g)|getent passwd '.$u.'|cut -d: -f6|hostname -s|dirname .*|awk -F: -v me='.$u.' .*|bwrap .*)$#', $cmd);
 }
 
+/* Reqad's own programs that run as the account, by their exact command lines
+   ('' = not ours):
+   - the spam-learning program (scripts/mail/spam-learn/reqad-sa-learn): Dovecot's
+     IMAPSieve pipe (`spam|ham`) when a mailbox owner moves mail in or out of the
+     spam folder, and the worker's `--drain` (runuser -> env -> nice -> ionice ->
+     bash, one pid): the wrappers 'skip', the script 'quiet' = shown but never a
+     red flag (its path is under /var/lib/reqad/);
+   - the file helper as scripts/files/fm-run.sh starts it (env -> timeout -> php
+     reading fm-helper.php from fd 3, so its path is not on the line): 'skip';
+   - bin/reqad-cron removing a job's run record past the newest 20 (one file
+     name a minute, so it never merges into one row): 'skip'.
+   Only for the source they come from (web / cron). What these programs run
+   after that is logged like anything else, so nothing an account starts can
+   hide behind them (BASH_ENV, PATH). */
+function shelllog_reqad_own($cmd, $exe, $user, $home, $src) {
+	$u = $user; $h = rtrim($home, '/');
+	if ($src === 'cron')
+		return $exe === '/usr/bin/rm' && preg_match('#^rm -f '.preg_quote($h, '#').'/\.reqad/cron/[0-9a-z]{1,32}/\d+\.out$#D', $cmd) ? 'skip' : '';
+	if ($src !== 'web')
+		return '';
+	$prog = '/var/lib/reqad/sieve/bin/reqad-sa-learn';
+	if (preg_match('#^(?:/usr)?/bin/bash '.preg_quote($prog, '#').' (?:spam|ham|--drain)$#D', $cmd))
+		return 'quiet';
+	$tail = 'nice -n 19 ionice -c 3 '.$prog.' --drain';
+	if (($exe === '/usr/bin/env' && $cmd === "/usr/bin/env -i PATH=/usr/bin:/bin HOME=$h USER=$u LOGNAME=$u $tail")
+	    || ($exe === '/usr/bin/nice' && $cmd === $tail)
+	    || ($exe === '/usr/bin/ionice' && $cmd === 'ionice -c 3 '.$prog.' --drain'))
+		return 'skip';
+	$fm = '/opt/reqad/php-current/usr/bin/php -n -d memory_limit=256M -d display_errors=stderr -d log_errors=0 /dev/fd/3 '.$h;
+	$to = '/usr/bin/timeout -k 5 \d+ ';
+	if (($exe === '/usr/bin/env' && preg_match('#^'.preg_quote("/usr/bin/env -i PATH=/usr/bin:/bin HOME=$h USER=$u LANG=C.UTF-8 ", '#').$to.preg_quote($fm, '#').'$#D', $cmd))
+	    || ($exe === '/usr/bin/timeout' && preg_match('#^'.$to.preg_quote($fm, '#').'$#D', $cmd))
+	    || $cmd === $fm)
+		return 'skip';
+	return '';
+}
+
 /* ---- red flags ----------------------------------------------------------- */
 
 /* id => [label, regex on the command line (case-insensitive)] */
@@ -582,7 +619,12 @@ function shelllog_collect() {
 
 	/* first pass: who, from where, what - and what to leave out */
 	$rows = array();
-	$jail_start = array();   // euid:ses => time the jail wrapper started
+	/* euid:ses => time the jail wrapper started; kept from the last run, since a
+	   run can stop between the wrapper's start and its set-up (a line auditd is
+	   still writing) */
+	$jail_start = json_decode(shelllog_meta_get('jail-start', ''), true);
+	if (!is_array($jail_start))
+		$jail_start = array();
 	$names = array();
 	foreach ($events as $ev) {
 		$s = $ev['sys'];
@@ -642,11 +684,15 @@ function shelllog_collect() {
 		/* the panel's own file helper, run as the account for an admin or the account panel */
 		if ($src !== 'ssh' && $src !== 'terminal' && $src !== 'cron' && strpos($cmd, '/usr/local/reqad/scripts/files/fm-helper.php') !== false)
 			continue;
+		/* Reqad's own programs (spam learning, the file helper, the cron wrapper) */
+		$own = shelllog_reqad_own($cmd, $exe, $acct['user'], $acct['home'], $src);
+		if ($own === 'skip')
+			continue;
 
 		$rows[] = array('user' => $acct['user'], 'home' => $acct['home'], 'src' => $src, 'via' => $via, 'addr' => $addr,
 		                't' => $t, 'cwd' => $ev['cwd'], 'exe' => $exe, 'argv0' => $argv0, 'cmd' => $cmd, 'err' => $err,
 		                'ppid' => (int)($s['ppid'] ?? 0), 'pid' => (int)($s['pid'] ?? 0), 'euid' => $euid,
-		                'flag' => $src === 'admin' ? '' : shelllog_flag($cmd, $exe, $argv0, $acct['user'], $acct['home']));
+		                'flag' => $src === 'admin' || $own === 'quiet' ? '' : shelllog_flag($cmd, $exe, $argv0, $acct['user'], $acct['home']));
 	}
 
 	/* second pass: `curl ... | sh` typed at a prompt is two processes of one
@@ -725,6 +771,7 @@ function shelllog_collect() {
 	$sdb->exec('COMMIT');
 	shelllog_meta_put('log', $newstate);
 	shelllog_meta_put('done', implode(',', array_slice($newdone, -2000)));
+	shelllog_meta_put('jail-start', json_encode(array_filter($jail_start, function ($t) use ($now) { return $t >= $now - 60; })));
 	shelllog_meta_put('collected', (string)$now);
 	return result_ok("$count command(s) logged".($flagged ? ", $flagged flagged" : '').'.', array('commands' => $count, 'flagged' => $flagged));
 }

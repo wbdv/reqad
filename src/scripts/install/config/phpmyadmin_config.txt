@@ -175,3 +175,4 @@ $cfg['SaveDir'] = '/var/lib/phpMyAdmin/save';
  * You can find more configuration options in the documentation
  * in the doc/ folder or at <https://docs.phpmyadmin.net/>.
  */
+$cfg['ExecTimeLimit'] = 3500; // reqad-panel-timeout: under the panel nginx's 3600 s (scripts/update/setup_panel_phpmyadmin.sh)

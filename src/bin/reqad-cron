@@ -40,6 +40,9 @@ if [ -z "$H" ] || [ ! -d "$H" ]; then
 	exit 2
 fi
 
+# The job keeps the umask cron gave us (022: files it makes are -rw-r--r--,
+# as the account expects); only our own records below are private.
+job_umask=$(umask)
 umask 077
 base=$H/.reqad/cron
 dir=$base/$id
@@ -62,7 +65,7 @@ record "$id $start - -"
 cd "$H" || exit 2
 # fd 9 (the lock) is not passed on: something the job leaves running in the
 # background must not keep every later run waiting
-nice -n 10 ionice -c 2 -n 7 /bin/bash -c "$cmd" </dev/null 9>&- 2>&1 | { head -c 65536 > "$dir/$start.out"; cat > /dev/null; }
+( umask "$job_umask"; exec nice -n 10 ionice -c 2 -n 7 /bin/bash -c "$cmd" ) </dev/null 9>&- 2>&1 | { head -c 65536 > "$dir/$start.out"; cat > /dev/null; }
 rc=${PIPESTATUS[0]}
 record "$id $start $(( $(now_ms) - start )) $rc"
 exec 9>&-

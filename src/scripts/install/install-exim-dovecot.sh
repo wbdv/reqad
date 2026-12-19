@@ -331,6 +331,11 @@ sieve_script autoresponder {
 sieve_plugins           = sieve_extprograms
 sieve_global_extensions = vnd.dovecot.pipe
 sieve_pipe_bin_dir      = /var/lib/reqad/sieve/bin
+# How many addresses one filter may redirect a message to (Pigeonhole's own
+# default is 4: a group filter with more fails on every message and the mail
+# only stays in the mailbox). Raise it here for a bigger group; Reqad's updates
+# never lower a value set here (setup_sieve_limits.sh).
+sieve_max_redirects = 10
 SIEVEEOF
 
 		# LMTP drops to the mailbox owner, so every uid must be able to traverse into
@@ -463,6 +468,13 @@ else
 fi
 echo
 
+# The dovecot rpm's own conf.d/10-mail.conf has "separator = /" and no
+# special-use folders. post_reqad_install.sh fixes both, but on a new server it
+# ran before dovecot was installed, so do it here (dovecot is running and
+# enabled by now; both scripts reload it and are no-ops once done).
+( bash /usr/local/reqad/scripts/update/fix_imap_separator.sh
+  bash /usr/local/reqad/scripts/update/setup_special_use.sh ) >> ./install_reqad.log 2>&1
+
 if [ "$(grep -e '^email=0$' /usr/local/reqad/etc/server-software.ini)" == "email=0" ]; then
     echo -n "Enabling email in Reqad config      ";
     ( sed -i 's/email=0/email=1/' /usr/local/reqad/etc/server-software.ini ) >> ./install_reqad.log 2>&1
@@ -580,4 +592,20 @@ fi
 if [ -f "${ROUNDCUBE_INSTALL_DIR}/public_html/index.php" ] && [ -d /etc/reqad/conf.d ] \
    && [ -f /usr/local/reqad/scripts/update/setup_webmail_port.sh ]; then
 	bash /usr/local/reqad/scripts/update/setup_webmail_port.sh >> ./install_reqad.log 2>&1 || true
+fi
+
+# The package's post-install ran when reqad was installed, before this script:
+# exim.conf was still the distribution's and Dovecot was not there, so every
+# update step that edits them found no Reqad config and left it alone, and the
+# exim.conf written above is only the template (s10, 2026-11-21: no
+# refuse_incoming or root_mail_log router until the next update). Run it again
+# now that the mail stack is here - it runs on every update, so it is safe to
+# repeat. setsid: without a terminal it does not print the login box again.
+if [ -x /usr/local/reqad/scripts/post_reqad_install.sh ]; then
+	echo -n "Mail server update steps            "
+	if setsid -w /usr/local/reqad/scripts/post_reqad_install.sh < /dev/null >> ./install_reqad.log 2>&1; then
+		echo -e "[ ${GREEN}OK${NC} ]"
+	else
+		echo -e "[ ${YELLOW}CHECK${NC} ] see install_reqad.log"
+	fi
 fi

@@ -1,0 +1,14 @@
+# Reqad mailing lists: expired confirmations and held posts, bounce warnings
+# and removals, jobs set aside for another try.
+[Unit]
+Description=Reqad mailing lists: housekeeping
+
+[Service]
+Type=oneshot
+User=reqadlist
+Group=reqadlist
+UMask=0007
+ExecStart=/usr/local/bin/reqad-mailing-list housekeeping
+Nice=10
+PrivateTmp=yes
+ProtectSystem=full

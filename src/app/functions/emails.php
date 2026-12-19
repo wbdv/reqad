@@ -61,6 +61,7 @@ function email_list($domain = '') {
 	$domain = strtolower(trim((string)$domain));
 	$list   = array();
 	$refuse = email_refuse_list();
+	$holds  = function_exists('mail_holds') ? mail_holds() : array();
 	foreach (explode("\n", (string)shell_exec('sudo cat /etc/dovecot/users 2>/dev/null')) as $line) {
 		$f = explode(':', trim($line));
 		if (count($f) < 6 || strpos($f[0], '@') === false)
@@ -77,6 +78,9 @@ function email_list($domain = '') {
 			'enabled' => !mailbox_login_disabled($f[1]),
 			'refuse_incoming' => isset($refuse[strtolower($f[0])]),
 			'refuse_message'  => $refuse[strtolower($f[0])] ?? '',
+			/* sending held by the stolen-password guard (mail_guard.php):
+			   null, or array(since, kind, reason) */
+			'send_hold'       => $holds[strtolower($f[0])] ?? null,
 		);
 	}
 	usort($list, function($a, $b) { return strcmp($a['email'], $b['email']); });
@@ -113,6 +117,8 @@ function email_create(array $o) {
 		return result_error("Email $email already exists in /etc/exim/domains/$domain.");
 	if (in_array(strtolower($email), mailbox_list(true), true))
 		return result_error("Email $email already exists in /etc/dovecot/users.");
+	if (function_exists('mailing_list_claims') && ($l = mailing_list_claims($email)) !== '')
+		return result_error("$email is an address of the mailing list $l.");
 	if (strlen($password) < 8)
 		return result_error("Password should be at least 8 characters long.");
 	$owner = email_domain_owner($domain);
@@ -149,8 +155,20 @@ function email_create(array $o) {
 function mailbox_set_hash($email, $hash) {
 	$email = strtolower(trim((string)$email));
 	$hash = (string)$hash;
+	/* one '!' in front = login turned off, the password kept behind it
+	   (mailbox_login_disabled()) */
+	$off = '';
+	if (substr($hash, 0, 1) === '!') {
+		$off = '!';
+		$hash = substr($hash, 1);
+	}
+	/* an old DES crypt hash (13 characters, old cPanel mailboxes): Dovecot's
+	   CRYPT scheme still takes it */
+	if (preg_match('#^[./0-9A-Za-z]{13}$#', $hash))
+		$hash = '{CRYPT}'.$hash;
 	if (!preg_match('/^(\$[0-9a-z]{1,3}\$|\{[A-Z0-9.-]{2,30}\})[^:\s!]{8,400}$/', $hash))
 		return 'Not a password hash Reqad can use.';
+	$hash = $off.$hash;
 	$line = '';
 	foreach (explode("\n", (string)shell_exec('sudo cat /etc/dovecot/users 2>/dev/null')) as $l) {
 		$f = explode(':', trim($l), 3);
@@ -253,6 +271,19 @@ function email_edit(array $o) {
 	$changes  = array_values(array_filter((array)($more['changes'] ?? array()), 'is_string'));
 	$warnings = array_values(array_filter((array)($more['warnings'] ?? array()), 'is_string'));
 
+	/* A new password is the fix for a mailbox held by the stolen-password
+	   guard, from whichever panel: sending is allowed again. Its frozen
+	   messages stay for the server's admin to look at (mail_guard.php). */
+	$released = false;
+	if ($password !== '' && function_exists('mail_hold_get') && mail_hold_get($email)) {
+		$rel = mail_hold_release($email, 'keep', 'password');
+		if ($rel['ok']) {
+			$changes[] = 'sending from it is allowed again';
+			$released = true;
+		} else
+			$warnings[] = 'Sending from it is still held: '.$rel['error'];
+	}
+
 	if ($refuse_new !== $refuse_was) {
 		if (($e = email_refuse_set($email, $refuse_new)) !== '')
 			$warnings[] = 'Incoming mail setting not changed: '.$e;
@@ -280,6 +311,7 @@ function email_edit(array $o) {
 		$message .= ' '.ucfirst(implode(', ', $changes)).'.';
 
 	return result_ok($message, array('email' => $email, 'enabled' => $enabled, 'password_changed' => $password !== '', 'changes' => $changes,
+		'hold_released' => $released,
 		'refuse_incoming' => $refuse_new !== null, 'refuse_message' => (string)$refuse_new), $warnings);
 }
 
@@ -310,6 +342,10 @@ function email_delete($db, $email) {
 	foreach (ef_purge_mailbox($db, $email) as $line)
 		route_log("delete email $email: $line");
 	email_refuse_set($email, null);
+	/* its hold goes with it (a new mailbox by the same name starts free);
+	   frozen messages it sent stay in the queue for the admin */
+	if (function_exists('mail_hold_get') && mail_hold_get($email))
+		mail_hold_release($email, 'keep', 'deleted');
 	mailbox_list(true);
 
 	plugin_hook('mailbox.deleted', array('email' => $email));
@@ -515,6 +551,8 @@ function forwarder_create(array $o) {
 		return result_error('Give at least one address to forward to.');
 	if (forwarder_get($email))
 		return result_error("$email already forwards. Change that forwarder instead.");
+	if (function_exists('mailing_list_claims') && ($l = mailing_list_claims($email)) !== '')
+		return result_error("$email is an address of the mailing list $l.");
 	$owner = email_domain_owner($domain);
 	if (($e = limit_allows($owner, 'forwarder', array('email' => $email))) !== '')
 		return result_error($e);
@@ -563,6 +601,8 @@ function forwarder_edit(array $o) {
 			return result_error("Mail is not turned on for $ndomain.");
 		if (forwarder_get($new))
 			return result_error("$new already forwards. Change that forwarder instead.");
+		if (function_exists('mailing_list_claims') && ($l = mailing_list_claims($new)) !== '')
+			return result_error("$new is an address of the mailing list $l.");
 	}
 
 	route_log("edit forwarder {$old['email']}".($new !== $old['email'] ? " => $new" : '').' -> '.implode(', ', $to));
@@ -610,7 +650,10 @@ function forwarder_delete($email) {
    The autoresponders table holds them (one per mailbox); the live part is a
    Sieve vacation script (or, on old servers, an exim autoreply file) that
    autoresponder_apply() writes while today is inside date_from..date_to.
-   scripts/manage_autoresponders.php turns them on and off as the dates come. */
+   scripts/manage_autoresponders.php turns them on and off as the dates come.
+   html = the formatted message ('' = plain text; db 1057, the rules above
+   autoresponder_html_clean() in modules/functions.php); message is then its
+   plain text, made from it, so readers of message alone still get the words. */
 
 function autoresponder_row_out(array $r) {
 	$today = date('Y-m-d');
@@ -621,7 +664,7 @@ function autoresponder_row_out(array $r) {
 	else
 		$state = 'on';
 	return array('id' => (int)$r['id'], 'email' => strtolower($r['user'].'@'.$r['domain']), 'domain' => $r['domain'],
-		'subject' => (string)$r['subject'], 'message' => (string)$r['message'],
+		'subject' => (string)$r['subject'], 'message' => (string)$r['message'], 'html' => (string)($r['html'] ?? ''),
 		'date_from' => (string)$r['date_from'], 'date_to' => (string)$r['date_to'], 'state' => $state);
 }
 
@@ -657,11 +700,25 @@ function autoresponder_get($key) {
 	return $r ? autoresponder_row_out($r) : null;
 }
 
-/* subject, message, date_from, date_to from $o -> array(values, error). */
+/* subject, message or html, date_from, date_to from $o -> array(values, error).
+   html given: cleaned; with formatting left it is kept and message is its
+   text, without it only the text is kept. message alone (no html key) is a
+   plain message: the formatting goes. Neither: both stay as they were. */
 function autoresponder_fields(array $o, array $old = null) {
 	$v = array();
 	foreach (array('subject', 'message', 'date_from', 'date_to') as $k)
 		$v[$k] = array_key_exists($k, $o) && $o[$k] !== null ? trim(str_replace("\r\n", "\n", (string)$o[$k])) : ($old ? $old[$k] : '');
+	$v['html'] = $old ? (string)($old['html'] ?? '') : '';
+	if (array_key_exists('html', $o) && $o['html'] !== null) {
+		if (strlen((string)$o['html']) > 100000)
+			return array($v, 'The formatted message is too long.');
+		$h = autoresponder_html_clean((string)$o['html']);
+		$v['message'] = $h === '' ? '' : autoresponder_html_text($h);
+		$v['html'] = autoresponder_html_formatted($h) ? $h : '';
+		if (strlen($v['html']) > 50000)
+			return array($v, 'The formatted message is too long.');
+	} elseif (array_key_exists('message', $o) && $o['message'] !== null)
+		$v['html'] = '';
 	$v['subject'] = str_replace(array("\r", "\n"), ' ', $v['subject']);
 	if ($v['subject'] === '')
 		return array($v, 'The subject cannot be empty.');
@@ -684,13 +741,14 @@ function autoresponder_sync(array $a) {
 	list($user, $domain) = email_split($a['email']);
 	$today = date('Y-m-d');
 	$on = ($a['date_from'] === '' || $a['date_from'] <= $today) && ($a['date_to'] === '' || $a['date_to'] >= $today);
-	return $on ? autoresponder_apply($user, $domain, $a['subject'], $a['message']) : autoresponder_remove($user, $domain);
+	return $on ? autoresponder_apply($user, $domain, $a['subject'], $a['message'], (string)($a['html'] ?? '')) : autoresponder_remove($user, $domain);
 }
 
 /*
  * Create an autoresponder.
  * $o keys: email (a mailbox), subject, message (%subject% = the subject of the
- *   message answered), date_from / date_to (YYYY-MM-DD, '' = no limit).
+ *   message answered) or html (a formatted message, see autoresponder_fields()),
+ *   date_from / date_to (YYYY-MM-DD, '' = no limit).
  */
 function autoresponder_create(array $o) {
 	global $db;
@@ -709,8 +767,8 @@ function autoresponder_create(array $o) {
 	if (($e = limit_allows($owner, 'autoresponder', array('email' => $email))) !== '')
 		return result_error($e);
 
-	$stmt = $db->prepare('INSERT INTO autoresponders (user, domain, subject, message, date_from, date_to) VALUES (:u, :d, :s, :m, :df, :dt)');
-	foreach (array(':u' => $user, ':d' => $domain, ':s' => $v['subject'], ':m' => $v['message'], ':df' => $v['date_from'], ':dt' => $v['date_to']) as $k => $x)
+	$stmt = $db->prepare('INSERT INTO autoresponders (user, domain, subject, message, html, date_from, date_to) VALUES (:u, :d, :s, :m, :h, :df, :dt)');
+	foreach (array(':u' => $user, ':d' => $domain, ':s' => $v['subject'], ':m' => $v['message'], ':h' => $v['html'], ':df' => $v['date_from'], ':dt' => $v['date_to']) as $k => $x)
 		$stmt->bindValue($k, $x, SQLITE3_TEXT);
 	if (!$stmt->execute())
 		return result_error('The autoresponder could not be saved.');
@@ -731,8 +789,8 @@ function autoresponder_edit(array $o) {
 	list($v, $e) = autoresponder_fields($o, $old);
 	if ($e !== '')
 		return result_error($e);
-	$stmt = $db->prepare('UPDATE autoresponders SET subject = :s, message = :m, date_from = :df, date_to = :dt WHERE id = :id');
-	foreach (array(':s' => $v['subject'], ':m' => $v['message'], ':df' => $v['date_from'], ':dt' => $v['date_to']) as $k => $x)
+	$stmt = $db->prepare('UPDATE autoresponders SET subject = :s, message = :m, html = :h, date_from = :df, date_to = :dt WHERE id = :id');
+	foreach (array(':s' => $v['subject'], ':m' => $v['message'], ':h' => $v['html'], ':df' => $v['date_from'], ':dt' => $v['date_to']) as $k => $x)
 		$stmt->bindValue($k, $x, SQLITE3_TEXT);
 	$stmt->bindValue(':id', $old['id'], SQLITE3_INTEGER);
 	if (!$stmt->execute())
@@ -759,6 +817,60 @@ function autoresponder_delete($key) {
 	$e = autoresponder_remove($user, $domain);
 	plugin_hook('autoresponder.deleted', array('email' => $old['email']));
 	return result_ok("Autoresponder for {$old['email']} deleted.", array('email' => $old['email']), $e !== '' ? array("Its script could not be removed: $e") : array());
+}
+
+/* ---- a mailbox's own password (Webmail Home, reqad-account on 2096) --------------- */
+
+/* $email's line in /etc/dovecot/users split in its fields (address, hash, uid,
+   gid, gecos, home, shell, extra fields), or null. Exact address only: a grep
+   for "bob@x.com:" would also find "jbob@x.com:". */
+function mailbox_entry($email) {
+	$email = strtolower(trim((string)$email));
+	if ($email === '' || strpos($email, '@') === false || strpos($email, ':') !== false)
+		return null;
+	foreach (explode("\n", (string)shell_exec('sudo cat /etc/dovecot/users 2>/dev/null')) as $line) {
+		$f = explode(':', rtrim($line, "\r"), 8);
+		if (count($f) >= 6 && strtolower(trim($f[0])) === $email)
+			return $f;
+	}
+	return null;
+}
+
+/*
+ * Check what a mailbox's owner typed against its password hash. Returns
+ *   'ok'         the password is right and the mailbox may log in
+ *   'bad'        wrong password, or no such mailbox (the same time is spent)
+ *   'disabled'   right password, but its login is turned off ('!' before the hash)
+ *   'suspended'  right password, but it is suspended (Hosting Pro: '*' before
+ *                the hash, or the field nologin=y; scripts/hosting/suspend-helper.sh)
+ * The state is only told after the right password. crypt() hashes only
+ * ($1$ $5$ $6$ $2y$, also behind a {SHA512-CRYPT}-style scheme name).
+ */
+function mailbox_password_verify($email, $password) {
+	$f = mailbox_entry($email);
+	$hash = $f ? (string)$f[1] : '';
+	$state = 'ok';
+	if ($hash !== '' && $hash[0] === '!') {
+		$hash = substr($hash, 1);
+		$state = 'disabled';
+	}
+	if ($hash !== '' && $hash[0] === '*') {
+		$hash = substr($hash, 1);
+		$state = 'suspended';
+	}
+	if ($f && isset($f[7]) && preg_match('/(^|\s)nologin=y(\s|$)/i', $f[7]))
+		$state = 'suspended';
+	$hash = preg_replace('/^\{(SHA512-CRYPT|SHA256-CRYPT|MD5-CRYPT|BLF-CRYPT|CRYPT)\}/i', '', $hash);
+	$password = (string)$password;
+	if ($password === '' || !preg_match('/^\$(1|5|6|2[aby])\$/', $hash)) {
+		/* as long as a real check: an unknown address must not answer faster */
+		crypt($password, '$6$rounds=5000$reqadreqadreqad$');
+		return 'bad';
+	}
+	$c = crypt($password, $hash);
+	if (!is_string($c) || strlen($c) < 13 || !hash_equals($hash, $c))
+		return 'bad';
+	return $state;
 }
 
 /* ---- http(s)://<site>/webmail opens webmail ----------------------------------------- */
@@ -877,6 +989,9 @@ function webmail_links_sync_all($remove = false) {
 		elseif ($ch)
 			$per[$a['user']] = $ch;
 	}
+	/* webmail.<domain> follows the same switch (app/functions/webmail_names.php) */
+	if (($e = webmail_names_sync($remove)) !== '')
+		$warn[] = $e;
 	if (!$per)
 		return $warn;
 	if (account_vhost_files_apply(array_merge(...array_values($per))) === '')

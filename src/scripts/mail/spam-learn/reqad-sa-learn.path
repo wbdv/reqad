@@ -1,0 +1,13 @@
+# Reqad: SpamAssassin learns from the spam folder (scripts/update/setup_spam_learning.sh).
+# Dovecot's IMAPSieve pipe (reqad-sa-learn spam|ham, as the account) leaves a
+# file here when it queued a message; the service then runs sa-learn as the
+# account.
+[Unit]
+Description=Reqad spam learning: wake-up folder
+
+[Path]
+DirectoryNotEmpty=/var/lib/reqad/sa-learn/pending
+Unit=reqad-sa-learn.service
+
+[Install]
+WantedBy=multi-user.target

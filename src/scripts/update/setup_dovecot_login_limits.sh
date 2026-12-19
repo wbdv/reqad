@@ -142,6 +142,11 @@ if [ "$MODE" = "apply" ]; then
         mv -f "$HANDMADE" "/etc/dovecot/21-reqad-login-limits.conf.moved-$(date +%Y%m%d-%H%M%S)"
         echo "  Moving the limit from $HANDMADE into $CONF ..."
         [ -n "$LIMIT" ] || LIMIT=$DEFAULT_LIMIT
+    elif [ -f "$CONF" ] && ! grep -q '^service auth ' "$CONF"; then
+        # ours, written before it raised auth/anvil's client_limit: again, same limit
+        LIMIT=$(grep -oP '^\s*process_limit\s*=\s*\K[0-9]+' "$CONF" | head -1)
+        [ -n "$LIMIT" ] || LIMIT=$DEFAULT_LIMIT
+        echo "  Adding auth / anvil client_limit to $CONF ..."
     elif [ -f "$CONF" ]; then
         # ours, already there: only make sure local.conf still pulls it in
         if [ -f "$LOCAL_CONF" ] && ! grep -qF "$INCLUDE_LINE" "$LOCAL_CONF"; then
@@ -206,6 +211,23 @@ service pop3 {
 }
 EOF
 fi
+# Every login process keeps a connection to auth and to anvil. Their default
+# client_limit (1000) is below what two login services of 1024 need, so Dovecot
+# warns at every start ("service auth { client_limit=1000 } is lower than
+# required under max. load") and, when that many apps are connected, new
+# logins wait for auth. Room for both login services plus the small ones
+# (managesieve-login, imap-urlauth-login, submission-login: 100 each).
+CLIENTS=$(( LIMIT * 2 + 512 ))
+cat >> "$CONF" <<EOF
+
+# Each login process is a client of auth and of anvil.
+service auth {
+  client_limit = ${CLIENTS}
+}
+service anvil {
+  client_limit = ${CLIENTS}
+}
+EOF
 sed -i "s/__LIMIT__/${LIMIT}/g" "$CONF"
 chown root:root "$CONF"
 chmod 0644 "$CONF"

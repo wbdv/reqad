@@ -78,6 +78,36 @@ $fix_letsencrypt_chain = function($ssl_cert) {
 	return $ssl_cert;
 };
 
+/* Would a mail client accept $cert_file for $name: it names it (a *.x covers
+   one label), is in date and chains to the system trust store (the file is
+   also the pool of intermediates). One that would not (a bought certificate
+   for the site that leaves mail.<domain> out, a self-signed placeholder) is
+   no better than the default certificate, so the name gets no block. */
+$cert_serves = function($cert_file, $name) {
+	$pem = (string)@file_get_contents($cert_file);
+	$c = strpos($pem, '-----BEGIN CERTIFICATE-----') !== false ? @openssl_x509_parse($pem) : false;
+	if(!is_array($c) || (int)($c['validTo_time_t'] ?? 0) < time())
+		return false;
+	$names = [];
+	if(preg_match_all('/DNS:([^,\s]+)/', (string)($c['extensions']['subjectAltName'] ?? ''), $m))
+		$names = array_map('strtolower', $m[1]);
+	elseif(!empty($c['subject']['CN']))
+		$names = [strtolower((string)$c['subject']['CN'])];
+	$name = strtolower($name);
+	$dot = strpos($name, '.');
+	if(!in_array($name, $names, true) && ($dot === false || !in_array('*'.substr($name, $dot), $names, true)))
+		return false;
+	$bundle = '/etc/pki/tls/certs/ca-bundle.crt';
+	return !is_file($bundle) || @openssl_x509_checkpurpose($pem, X509_PURPOSE_SSL_SERVER, [$bundle], $cert_file) === true;
+};
+
+/* mail.<domain>'s own Let's Encrypt certificate (`reqad ssl mail`, for a
+   site whose certificate leaves mail.<domain> out): [cert, key] or ['', '']. */
+$mail_lineage = function($d) {
+	$dir = '/etc/letsencrypt/live/mail.'.$d;
+	return is_file($dir.'/fullchain.pem') && is_file($dir.'/privkey.pem') ? [$dir.'/fullchain.pem', $dir.'/privkey.pem'] : ['', ''];
+};
+
 $get_ssl_from_domain = function($d) use ($fix_letsencrypt_chain) {
 	// Try nginx (template nginx_php-fpm)
 	$ssl_cert = trim(shell_exec('sudo grep ssl_certificate /etc/nginx/conf.d/'.$d.'.conf 2>/dev/null | grep -v ssl_certificate_key | head -n 1 | awk {\'print $2\'} | sed \'s/;//\''));
@@ -150,10 +180,20 @@ foreach ($mail_domains as $d) {
 	} else {
 		// check if ssl exists
 		[$ssl_cert, $ssl_cert_key] = $get_ssl_from_domain($d);
+		/* mail.<domain>: the site's certificate when it serves that name,
+		   else its own one; neither = the default (hostname) certificate */
+		[$mail_cert, $mail_key] = $mail_lineage($d);
+		if($mail_cert != '' && !($ssl_cert != '' && $cert_serves($ssl_cert, 'mail.'.$d)) && $cert_serves($mail_cert, 'mail.'.$d)) {
+			$get_cert_sans($mail_cert, $mail_key);   // permissions
+			$sni .= $sni_block('mail.'.$d, $mail_cert, $mail_key);
+		} else
+			$mail_cert = '';
 		if($ssl_cert!='') {
 			#echo $d."---------\n".$ssl_cert."\n".$ssl_cert_key."\n\n";
-			$sni .= $sni_block('mail.'.$d, $ssl_cert, $ssl_cert_key);
-			$sni .= $sni_block($d, $ssl_cert, $ssl_cert_key);
+			if($mail_cert == '' && $cert_serves($ssl_cert, 'mail.'.$d))
+				$sni .= $sni_block('mail.'.$d, $ssl_cert, $ssl_cert_key);
+			if($cert_serves($ssl_cert, $d))
+				$sni .= $sni_block($d, $ssl_cert, $ssl_cert_key);
 
 			$sans = $get_cert_sans($ssl_cert, $ssl_cert_key);
 			if(!empty($sans)) {
@@ -167,6 +207,10 @@ foreach ($mail_domains as $d) {
 				$sni_keys[$d]          = $ssl_cert_key;
 				$sni_keys['mail.'.$d]  = $ssl_cert_key;
 			}
+		}
+		if($mail_cert != '') {
+			$sni_certs['mail.'.$d] = $mail_cert;
+			$sni_keys['mail.'.$d]  = $mail_key;
 		}
 	}
 }

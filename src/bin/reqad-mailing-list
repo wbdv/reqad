@@ -1,0 +1,3751 @@
+#!/usr/libexec/platform-python -I
+"""
+Reqad mailing lists - the mail engine (replaces cPanel's Mailman 2).
+
+Runs as the system user `reqadlist` (no shell, no sudo): mail from the
+internet is parsed here and nowhere with more rights. Python 3.6 stdlib only
+(EL8's platform-python; EL9's is 3.9), standalone: it never loads core code.
+The installed copy is /usr/local/bin/reqad-mailing-list (root 0755), made by
+scripts/update/setup_mailing_lists.sh, which also adds the exim router and
+transport and the systemd units.
+
+Data: /var/lib/reqad/mailing-lists/ (reqadlist:reqad 2770)
+  lists.db              settings, members, sender rules, held messages,
+                        pending confirmations (PRAGMA user_version = schema)
+  secret                key for one-click unsubscribe tokens (0640)
+  spool/out/<job>.eml   accepted posts waiting for delivery (+ <job>.json);
+                        written in spool/tmp/ and moved in, so out/ only ever
+                        holds whole jobs (reqad-mailing-list-run.path watches it)
+  spool/bad/            jobs that failed hard, and mail the engine could not
+                        handle (kept for the admin)
+  spool/retry/          jobs with recipients exim did not take; housekeeping
+                        puts them back (out/ must empty itself: the path unit
+                        starts the runner again while it holds anything)
+  lists/<id>/held/      held messages, <held id>.eml
+  lists/<id>/archive/   accepted posts, one mbox (mboxrd) a month: YYYY-MM.mbox,
+                        indexed in lists.db (archive_msgs); the list pages
+                        show it at /pipermail/<id>/ and /mailman/private/<id>/
+  log/mailing-lists.log what happened (rotated at 10 MB, one old copy)
+
+A list is <name>@<domain>, its id is "<name>_<domain>" (Mailman's internal
+name, so the old /mailman/... and /pipermail/... addresses keep their form).
+
+Commands
+  deliver <name@domain> [s=<suffix> f=<envelope sender>]
+        (exim pipe, message on stdin). Exim refuses tainted data (the sender,
+        the suffix) in a pipe's arguments, so without s=/f= the engine reads
+        the top Envelope-to: and Return-Path: headers the transport adds
+        (envelope_to_add, return_path_add; exim drops such headers from
+        incoming mail first). suffix: '' = a post, -request, -owner, -admin,
+        -bounces[+verp], -confirm[+cookie], -join, -leave, -subscribe,
+        -unsubscribe
+  run                         deliver queued posts (reqad-mailing-list-run.service)
+  housekeeping                expiry, bounce warnings/removals, spool leftovers
+  init                        create folders, secret and schema (idempotent)
+  exim-map                    "<domain> <name>" lines for mailing-list-helper.sh
+  held-approve <held id>      send a held post / accept a held subscription
+  held-discard <held id> [--notify]
+  held-reject <held id> [reason]
+  welcome <list id> <address>... / goodbye <list id> <address>...
+                              ('-' = the addresses one a line on stdin)
+  drop <list id>              delete a list: its rows, held messages, archive
+  archive-import <list id> [--dry-run] [--numbers=<file>]
+                              an mbox on stdin (Mailman's <list>.mbox) joins
+                              the archive (numbers as its pipermail pages had
+                              them: a JSON file in import/); JSON result
+  archive-reindex <list id>|--all
+                              make the archive index again from the files
+  archive-remove <list id> <number>...
+                              take messages out of the archive (their bytes
+                              are overwritten)
+  export <list id>...         the lists as a tar on stdout (list.json with
+                              settings, members, sender lists, held items and
+                              the key its links are signed with; held
+                              messages; the archive's mbox files)
+  import-scan <file>          what such a tar holds (JSON)
+  import <file> --account=<user> <list id>...
+                              make those lists from it (lists already here
+                              are left as they are); JSON
+  token <list id> <address>   one-click unsubscribe token
+  web                         one request of the list pages (/mailman/...,
+                              /pipermail/...) on stdin: the systemd socket
+                              reqad-mailing-list-web.socket (Accept=yes) the
+                              web server passes those paths to
+
+The panel side (app/functions/mailing_lists.php, `reqad mailing-list`) edits
+settings and members in lists.db directly and calls the commands above (as
+reqadlist) for everything that sends mail.
+
+Exit codes for exim: 0 done, 75 try again later (temp_errors), 67 no list.
+"""
+
+import email
+import email.header
+import email.charset
+import email.message
+import email.policy
+import email.utils
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.mime.message import MIMEMessage
+
+BASE = os.environ.get('REQAD_ML_BASE', '/var/lib/reqad/mailing-lists')     # tests only
+DB = BASE + '/lists.db'
+SECRET = BASE + '/secret'
+SPOOL = BASE + '/spool/out'
+BAD = BASE + '/spool/bad'
+RETRY = BASE + '/spool/retry'
+TMP = BASE + '/spool/tmp'
+LOGF = BASE + '/log/mailing-lists.log'
+SENDMAIL = os.environ.get('REQAD_ML_SENDMAIL', '/usr/sbin/sendmail')   # tests only
+SCHEMA_VERSION = 3
+MAX_MESSAGE = 60 * 1024 * 1024      # a hard cap whatever the list allows
+WORKERS = 4                         # parallel sendmail -odi during a fan-out
+PENDING_DAYS = 3                    # Mailman's PENDING_REQUEST_LIFE
+EX_OK, EX_NOUSER, EX_TEMPFAIL = 0, 67, 75
+
+# utf-8 text we write (footers, notices) as quoted-printable, readable in the
+# raw message, instead of the stdlib's base64
+email.charset.add_charset('utf-8', email.charset.SHORTEST, email.charset.QP, 'utf-8')
+
+NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
+DOMAIN_RE = re.compile(r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
+ADDR_RE = re.compile(r'^[^\s@<>()",;:\\]{1,64}@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
+COOKIE_RE = re.compile(r'^[0-9a-f]{40}$')
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS lists (
+  id TEXT PRIMARY KEY,                 -- <name>_<domain>
+  name TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  account TEXT NOT NULL DEFAULT '',    -- hosting account that owns it
+  real_name TEXT NOT NULL DEFAULT '',  -- shown name, List-Id, [prefix]
+  description TEXT NOT NULL DEFAULT '',
+  info TEXT NOT NULL DEFAULT '',
+  owners TEXT NOT NULL DEFAULT '',     -- addresses, one a line
+  moderators TEXT NOT NULL DEFAULT '',
+  web_url TEXT NOT NULL DEFAULT '',    -- base of the list pages, ends in /
+  subject_prefix TEXT NOT NULL DEFAULT '',
+  reply_goes_to_list INTEGER NOT NULL DEFAULT 0,   -- 0 poster, 1 list, 2 reply_to_address
+  reply_to_address TEXT NOT NULL DEFAULT '',
+  first_strip_reply_to INTEGER NOT NULL DEFAULT 0,
+  msg_header TEXT NOT NULL DEFAULT '',
+  msg_footer TEXT NOT NULL DEFAULT '',
+  max_message_size INTEGER NOT NULL DEFAULT 40,    -- KB, 0 = no limit
+  max_num_recipients INTEGER NOT NULL DEFAULT 10,  -- 0 = no limit
+  require_explicit_destination INTEGER NOT NULL DEFAULT 1,
+  acceptable_aliases TEXT NOT NULL DEFAULT '',     -- one a line, regex
+  administrivia INTEGER NOT NULL DEFAULT 1,
+  default_member_moderation INTEGER NOT NULL DEFAULT 0,
+  member_moderation_action INTEGER NOT NULL DEFAULT 0,  -- 0 hold, 1 reject, 2 discard
+  member_moderation_notice TEXT NOT NULL DEFAULT '',
+  generic_nonmember_action INTEGER NOT NULL DEFAULT 1,  -- 0 accept, 1 hold, 2 reject, 3 discard
+  nonmember_rejection_notice TEXT NOT NULL DEFAULT '',
+  forward_auto_discards INTEGER NOT NULL DEFAULT 1,
+  spam_action INTEGER NOT NULL DEFAULT 1,               -- X-Spam-Flag YES: 0 as usual, 1 hold, 3 discard
+  emergency INTEGER NOT NULL DEFAULT 0,
+  max_days_to_hold INTEGER NOT NULL DEFAULT 0,          -- 0 = keep until handled
+  subscribe_policy INTEGER NOT NULL DEFAULT 1,          -- 0 open, 1 confirm, 2 approve, 3 confirm+approve
+  unsubscribe_policy INTEGER NOT NULL DEFAULT 0,        -- 1 = owner approves
+  send_welcome_msg INTEGER NOT NULL DEFAULT 1,
+  welcome_msg TEXT NOT NULL DEFAULT '',
+  send_goodbye_msg INTEGER NOT NULL DEFAULT 1,
+  goodbye_msg TEXT NOT NULL DEFAULT '',
+  admin_immed_notify INTEGER NOT NULL DEFAULT 1,
+  admin_notify_mchanges INTEGER NOT NULL DEFAULT 0,
+  respond_to_post_requests INTEGER NOT NULL DEFAULT 1,
+  include_rfc2369_headers INTEGER NOT NULL DEFAULT 1,
+  include_list_post_header INTEGER NOT NULL DEFAULT 1,
+  include_sender_header INTEGER NOT NULL DEFAULT 1,
+  bounce_processing INTEGER NOT NULL DEFAULT 1,
+  bounce_score_threshold REAL NOT NULL DEFAULT 5.0,
+  bounce_info_stale_after INTEGER NOT NULL DEFAULT 7,   -- days
+  bounce_you_are_disabled_warnings INTEGER NOT NULL DEFAULT 3,
+  bounce_you_are_disabled_warnings_interval INTEGER NOT NULL DEFAULT 7,
+  bounce_notify_owner_on_disable INTEGER NOT NULL DEFAULT 1,
+  bounce_notify_owner_on_removal INTEGER NOT NULL DEFAULT 1,
+  bounce_unrecognized_goes_to_list_owner INTEGER NOT NULL DEFAULT 1,
+  archive INTEGER NOT NULL DEFAULT 1,
+  archive_private INTEGER NOT NULL DEFAULT 1,
+  advertised INTEGER NOT NULL DEFAULT 0,
+  private_roster INTEGER NOT NULL DEFAULT 1,
+  new_member_nodupes INTEGER NOT NULL DEFAULT 1,
+  preferred_language TEXT NOT NULL DEFAULT 'en',
+  created INTEGER NOT NULL DEFAULT 0,
+  updated INTEGER NOT NULL DEFAULT 0,
+  post_id INTEGER NOT NULL DEFAULT 0,
+  last_post INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (name, domain)
+);
+CREATE TABLE IF NOT EXISTS members (
+  list_id TEXT NOT NULL,
+  address TEXT NOT NULL,               -- lower case
+  name TEXT NOT NULL DEFAULT '',
+  delivery INTEGER NOT NULL DEFAULT 1, -- 0 = no mail (see disabled_reason)
+  disabled_reason TEXT NOT NULL DEFAULT '',   -- '', bounce, user, admin
+  disabled_at INTEGER NOT NULL DEFAULT 0,
+  moderate INTEGER NOT NULL DEFAULT 0,
+  ack INTEGER NOT NULL DEFAULT 0,
+  not_metoo INTEGER NOT NULL DEFAULT 0,
+  nodupes INTEGER NOT NULL DEFAULT 1,
+  conceal INTEGER NOT NULL DEFAULT 0,
+  digest INTEGER NOT NULL DEFAULT 0,   -- kept from imports; digests are not sent
+  bounce_score REAL NOT NULL DEFAULT 0,
+  bounce_date TEXT NOT NULL DEFAULT '',       -- YYYY-MM-DD of the last counted bounce
+  bounce_warnings INTEGER NOT NULL DEFAULT 0, -- "you are disabled" notices sent
+  bounce_warned_at INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (list_id, address)
+);
+CREATE TABLE IF NOT EXISTS sender_rules (
+  list_id TEXT NOT NULL,
+  kind TEXT NOT NULL,                  -- accept, hold, reject, discard, ban
+  pattern TEXT NOT NULL,               -- address, or a regex starting with ^
+  PRIMARY KEY (list_id, kind, pattern)
+);
+CREATE TABLE IF NOT EXISTS held (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  list_id TEXT NOT NULL,
+  kind TEXT NOT NULL,                  -- post, subscribe, unsubscribe
+  address TEXT NOT NULL DEFAULT '',    -- sender / (un)subscriber
+  name TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  spam INTEGER NOT NULL DEFAULT 0,
+  size INTEGER NOT NULL DEFAULT 0,
+  received INTEGER NOT NULL,
+  cookie TEXT NOT NULL DEFAULT ''      -- poster's cancel link
+);
+CREATE INDEX IF NOT EXISTS held_list ON held (list_id);
+CREATE TABLE IF NOT EXISTS pending (
+  cookie TEXT PRIMARY KEY,
+  list_id TEXT NOT NULL,
+  action TEXT NOT NULL,                -- subscribe, unsubscribe, cancel_held
+  address TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  held_id INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL,
+  expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS web_hits (  -- mails the list pages sent, for their limits
+  k TEXT NOT NULL,                     -- ip:<visitor> / to:<address>
+  t INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS web_hits_k ON web_hits (k, t);
+CREATE TABLE IF NOT EXISTS archive_msgs (   -- index of lists/<id>/archive/*.mbox
+  list_id TEXT NOT NULL,
+  num INTEGER NOT NULL,                -- Mailman's message number (000123.html), from 0
+  month TEXT NOT NULL,                 -- YYYY-MM, its file is <month>.mbox
+  file TEXT NOT NULL,
+  offset INTEGER NOT NULL,             -- of its From_ line
+  length INTEGER NOT NULL,
+  date INTEGER NOT NULL,
+  author TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '',
+  subj_key TEXT NOT NULL DEFAULT '',   -- subject without prefixes / Re:
+  message_id TEXT NOT NULL DEFAULT '',
+  parent INTEGER NOT NULL DEFAULT -1,  -- the message it answers, -1 none (0 before 2026-12-06:
+                                       -- archives then started at 1, so no message 0)
+  thread INTEGER NOT NULL DEFAULT -1,  -- the first message of its thread
+  hidden INTEGER NOT NULL DEFAULT 0,   -- removed (a placeholder in the file)
+  PRIMARY KEY (list_id, num)
+);
+CREATE INDEX IF NOT EXISTS archive_month ON archive_msgs (list_id, month);
+CREATE INDEX IF NOT EXISTS archive_msgid ON archive_msgs (list_id, message_id);
+CREATE TABLE IF NOT EXISTS state (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL DEFAULT ''
+);
+"""
+
+
+# ---------------------------------------------------------------- basics
+
+def log(msg):
+    line = time.strftime('%Y-%m-%d %H:%M:%S') + ' [%d] ' % os.getpid() + msg.replace('\n', ' ') + '\n'
+    try:
+        if os.path.exists(LOGF) and os.path.getsize(LOGF) > 10 * 1024 * 1024:
+            os.replace(LOGF, LOGF + '.1')
+        with open(LOGF, 'a') as f:
+            f.write(line)
+    except OSError:
+        sys.stderr.write(line)
+
+
+def now():
+    return int(time.time())
+
+
+def db():
+    c = sqlite3.connect(DB, timeout=30, isolation_level=None)
+    c.row_factory = sqlite3.Row
+    c.execute('PRAGMA busy_timeout = 30000')
+    return c
+
+
+def lc_addr(a):
+    a = (a or '').strip().strip('<>').strip()
+    if '@' not in a:
+        return a.lower()
+    local, _, dom = a.rpartition('@')
+    return local.lower() + '@' + dom.lower()
+
+
+def addr_ok(a):
+    return bool(a) and len(a) <= 254 and bool(ADDR_RE.match(a))
+
+
+def hdr_addrs(msg, *names):
+    vals = []
+    for n in names:
+        vals += msg.get_all(n, [])
+    out = []
+    for _, a in email.utils.getaddresses([str(v) for v in vals]):
+        a = lc_addr(a)
+        if a and a not in out:
+            out.append(a)
+    return out
+
+
+def hdr_text(v):
+    """A header as text (RFC 2047 decoded)."""
+    if v is None:
+        return ''
+    try:
+        return str(email.header.make_header(email.header.decode_header(str(v))))
+    except Exception:
+        return str(v)
+
+
+def get_list(c, list_id):
+    return c.execute('SELECT * FROM lists WHERE id = ?', (list_id,)).fetchone()
+
+
+def list_addr(L, suffix=''):
+    return L['name'] + suffix + '@' + L['domain']
+
+
+def owners_of(L, with_moderators=True):
+    out = []
+    for a in (L['owners'] + ('\n' + L['moderators'] if with_moderators else '')).split('\n'):
+        a = lc_addr(a)
+        if addr_ok(a) and a not in out:
+            out.append(a)
+    return out
+
+
+def web_url(L):
+    u = L['web_url'] or ('https://%s/mailman/' % L['domain'])
+    return u if u.endswith('/') else u + '/'
+
+
+def list_vars(L, member=None):
+    d = {
+        'real_name': L['real_name'] or L['name'],
+        'list_name': L['real_name'] or L['name'],
+        'host_name': L['domain'],
+        'web_page_url': web_url(L),
+        'description': L['description'],
+        'info': L['info'],
+        'cgiext': '',
+        '_internal_name': L['id'],
+        'listaddr': list_addr(L),
+        'requestaddr': list_addr(L, '-request'),
+        'owneraddr': list_addr(L, '-owner'),
+        'listinfo_url': web_url(L) + 'listinfo/' + L['id'],
+    }
+    if member:
+        d['user_address'] = member
+        d['user_delivered_to'] = member
+        d['user_name'] = member
+        d['user_optionsurl'] = web_url(L) + 'options/' + L['id'] + '/' + member
+    return d
+
+
+def interpolate(text, vars_):
+    """Mailman's %(name)s placeholders; unknown ones stay as they are."""
+    def rep(m):
+        return str(vars_.get(m.group(1), m.group(0)))
+    return re.sub(r'%\((\w+)\)s', rep, text or '')
+
+
+def secret_key():
+    with open(SECRET, 'rb') as f:
+        return f.read().strip()
+
+
+_LIST_KEYS = {}
+
+
+def list_key(list_id):
+    """The key a list's links are signed with (unsubscribe, options, archive):
+    made from the server's secret and the list's id, so the key of one list
+    opens nothing of another. A list moved here from another server (import)
+    keeps the key it had there in state 'key:<list id>', so the links in mail
+    already sent keep working; app/functions/mailing_lists.php (the panel's
+    archive link) does the same."""
+    k = _LIST_KEYS.get(list_id)
+    if k is None:
+        try:
+            r = db().execute('SELECT v FROM state WHERE k = ?', ('key:' + list_id,)).fetchone()
+        except sqlite3.Error:
+            r = None
+        if r is not None and re.match(r'^[0-9a-f]{64}$', r[0] or ''):
+            k = bytes.fromhex(r[0])
+        else:
+            k = hmac.new(secret_key(), b'list\0' + list_id.encode(), hashlib.sha256).digest()
+        _LIST_KEYS[list_id] = k
+    return k
+
+
+def unsub_token(list_id, address):
+    mac = hmac.new(list_key(list_id), (list_id + '\0' + address).encode(), hashlib.sha256)
+    return mac.hexdigest()[:32]
+
+
+def b64addr(a):
+    import base64
+    return base64.urlsafe_b64encode(a.encode()).decode().rstrip('=')
+
+
+def unsub_url(L, address):
+    return '%sunsubscribe/%s/%s.%s' % (web_url(L), L['id'], b64addr(address), unsub_token(L['id'], address))
+
+
+# ---------------------------------------------------------------- sending
+
+# How notices go out. A short-lived systemd service (the runner, housekeeping,
+# a web request) ends with its whole cgroup killed, and with it the delivery
+# process sendmail leaves behind: those wait for exim's next queue run, or are
+# delivered twice when the kill comes mid-delivery. So they deliver in the
+# foreground (-odi); the web pages first answer, then send (defer).
+SEND_MODE = {'interactive': False, 'defer': None}
+
+
+def sendmail(envelope_from, rcpts, data, interactive=False):
+    """Hand one message to exim. True when exim took it."""
+    if not rcpts:
+        return True
+    if SEND_MODE['defer'] is not None:
+        SEND_MODE['defer'].append((envelope_from, list(rcpts), data))
+        return True
+    interactive = interactive or SEND_MODE['interactive']
+    cmd = [SENDMAIL, '-i', '-f', envelope_from]
+    if interactive:
+        cmd.append('-odi')
+    cmd.append('--')
+    cmd += rcpts
+    try:
+        p = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    except Exception as e:
+        log('sendmail failed to run: %s' % e)
+        return False
+    if p.returncode != 0:
+        log('sendmail exit %d for %s: %s' % (p.returncode, ','.join(rcpts)[:200],
+                                             p.stderr.decode('utf-8', 'replace')[:300]))
+        return False
+    return True
+
+
+def as_bytes(msg):
+    from email.generator import BytesGenerator
+    import io
+    buf = io.BytesIO()
+    BytesGenerator(buf, mangle_from_=False, policy=email.policy.compat32.clone(linesep='\n')).flatten(msg)
+    return buf.getvalue()
+
+
+def notice(L, to, subject, body, from_addr=None, attach=None, reply_to=None):
+    """A message from the list's robot (-bounces envelope, so a loop ends)."""
+    to = [a for a in to if addr_ok(a)]
+    if not to:
+        return
+    text = MIMEText(body, 'plain', 'utf-8')
+    if attach is not None:
+        msg = MIMEMultipart()
+        msg.attach(text)
+        for a in (attach if isinstance(attach, list) else [attach]):
+            msg.attach(a)
+    else:
+        msg = text
+    msg['From'] = from_addr or list_addr(L, '-bounces')
+    msg['To'] = ', '.join(to)
+    set_subject(msg, subject)
+    msg['Date'] = email.utils.formatdate(localtime=True)
+    msg['Message-ID'] = email.utils.make_msgid(domain=L['domain'])
+    msg['Auto-Submitted'] = 'auto-generated'
+    msg['Precedence'] = 'bulk'
+    msg['X-BeenThere'] = list_addr(L)
+    msg['List-Id'] = list_id_header(L)
+    if reply_to:
+        msg['Reply-To'] = reply_to
+    sendmail(list_addr(L, '-bounces'), to, as_bytes(msg))
+
+
+def set_subject(msg, text):
+    del msg['Subject']
+    try:
+        text.encode('ascii')
+        msg['Subject'] = text
+    except UnicodeEncodeError:
+        msg['Subject'] = email.header.Header(text, 'utf-8').encode()
+
+
+def notify_owners(L, subject, body, attach=None):
+    notice(L, owners_of(L), subject, body, attach=attach)
+
+
+def list_id_header(L):
+    rn = (L['real_name'] or L['name']).replace('"', '')
+    return '%s <%s.%s>' % (rn, L['name'], L['domain'])
+
+
+def original_part(raw):
+    try:
+        return MIMEMessage(email.message_from_bytes(raw, policy=email.policy.compat32))
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- deliver
+
+def cmd_deliver(argv):
+    if len(argv) < 1:
+        return EX_TEMPFAIL
+    target = lc_addr(argv[0])
+    suffix, env_sender = None, None
+    for i, a in enumerate(argv[1:3]):
+        if a.startswith('s='):
+            suffix = a[2:]
+        elif a.startswith('f='):
+            env_sender = a[2:]
+        elif i == 0:
+            suffix = a
+        else:
+            env_sender = a
+    name, _, domain = target.rpartition('@')
+    list_id = name + '_' + domain
+    raw = sys.stdin.buffer.read(MAX_MESSAGE + 1)
+    if suffix is None or env_sender is None:
+        raw, env_to, rpath = envelope_headers(raw)
+        if suffix is None:
+            local = env_to.rpartition('@')[0]
+            suffix = local[len(name):] if local.startswith(name) else ''
+            if not env_to:
+                log('%s: no Envelope-to: header from exim - taken as a post' % list_id)
+        if env_sender is None:
+            env_sender = rpath
+    suffix = suffix.lower().lstrip('-')
+    env_sender = lc_addr(env_sender)
+    try:
+        c = db()
+        L = get_list(c, list_id)
+    except sqlite3.Error as e:
+        log('db error for %s: %s' % (target, e))
+        return EX_TEMPFAIL
+    if L is None:
+        sys.stdout.write('No such list: %s\n' % target)
+        return EX_NOUSER
+    if len(raw) > MAX_MESSAGE:
+        sys.stdout.write('Message too large for the list.\n')
+        log('%s: refused a message over %d bytes' % (list_id, MAX_MESSAGE))
+        return 1
+    msg = email.message_from_bytes(raw, policy=email.policy.compat32)
+    kind, _, extra = suffix.partition('+')
+    try:
+        if kind == '':
+            return post(c, L, msg, raw, env_sender)
+        if kind in ('request',):
+            return request(c, L, msg, env_sender)
+        if kind in ('join', 'subscribe'):
+            return do_subscribe_request(c, L, msg, env_sender, None)
+        if kind in ('leave', 'unsubscribe'):
+            return do_unsubscribe_request(c, L, msg, env_sender, None)
+        if kind == 'confirm':
+            return confirm_mail(c, L, msg, env_sender, extra)
+        if kind == 'owner':
+            return to_owners(L, msg, raw)
+        if kind in ('bounces', 'admin'):
+            return bounce(c, L, msg, raw, extra)
+    except sqlite3.OperationalError as e:
+        log('%s: db busy/error (%s), exim retries' % (list_id, e))
+        return EX_TEMPFAIL
+    except Exception as e:
+        # a bug or a message we cannot take apart: keep it for the admin
+        # instead of letting exim retry it for days
+        keep = '%s/%d-%s.eml' % (BAD, time.time(), secrets.token_hex(4))
+        try:
+            os.makedirs(BAD, exist_ok=True)
+            with open(keep, 'wb') as f:
+                f.write(raw)
+        except OSError:
+            return EX_TEMPFAIL
+        log('%s: could not handle a message to -%s (%r), kept in %s' % (list_id, suffix, e, keep))
+        return EX_OK
+    log('%s: unknown suffix %r, dropped' % (list_id, suffix))
+    return EX_OK
+
+
+def envelope_headers(raw):
+    """Take the Envelope-to: / Return-Path: lines exim put at the top of the
+    message off it: (rest of the message, recipient, sender)."""
+    env_to, rpath = '', ''
+    # an mbox "From " line (the pipe transport's default message_prefix)
+    if raw.startswith(b'From '):
+        raw = raw[raw.find(b'\n') + 1:] if b'\n' in raw else b''
+    while True:
+        m = re.match(rb'(?i)(envelope-to|return-path):[ \t]*([^\r\n]*)\r?\n', raw)
+        if not m:
+            break
+        val = m.group(2).decode('utf-8', 'replace').strip()
+        if m.group(1).lower() == b'envelope-to' and not env_to:
+            env_to = lc_addr(val.split(',')[0])
+        elif m.group(1).lower() == b'return-path' and not rpath:
+            rpath = lc_addr(val)
+        raw = raw[m.end():]
+    return raw, env_to, rpath
+
+
+# ---- posts
+
+def senders_of(msg, env_sender):
+    """Mailman's SENDER_HEADERS: From, envelope, Reply-To, Sender."""
+    out = []
+    for a in hdr_addrs(msg, 'From') + [env_sender] + hdr_addrs(msg, 'Reply-To', 'Sender'):
+        a = lc_addr(a)
+        if a and a not in out:
+            out.append(a)
+    return out
+
+
+def rule_match(c, list_id, kind, addr):
+    for r in c.execute('SELECT pattern FROM sender_rules WHERE list_id = ? AND kind = ?', (list_id, kind)):
+        p = r['pattern']
+        if p.startswith('^'):
+            try:
+                if re.match(p, addr, re.IGNORECASE):
+                    return True
+            except re.error:
+                continue
+        elif lc_addr(p) == addr:
+            return True
+    return False
+
+
+ADMIN_WORDS = {'subscribe', 'unsubscribe', 'join', 'leave', 'remove', 'help', 'set', 'who',
+               'info', 'lists', 'options', 'password', 'confirm', 'end'}
+
+
+def is_administrivia(msg):
+    subj = hdr_text(msg.get('Subject')).strip().lower().split()
+    if subj and subj[0] in ADMIN_WORDS and len(subj) <= 3:
+        return True
+    part = first_text_part(msg)
+    if part is None:
+        return False
+    try:
+        body = part.get_payload(decode=True) or b''
+    except Exception:
+        return False
+    text = body.decode(part.get_content_charset() or 'utf-8', 'replace')
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()][:5]
+    for ln in lines:
+        w = ln.lower().split()
+        if w and w[0] in ADMIN_WORDS and len(w) <= 3:
+            return True
+        break
+    return False
+
+
+def first_text_part(msg):
+    for part in msg.walk():
+        if part.get_content_type() == 'text/plain' and not part.is_multipart():
+            return part
+    return None
+
+
+def post(c, L, msg, raw, env_sender):
+    lid = L['id']
+    me = list_addr(L).lower()
+    # a copy of our own mail coming back = a loop
+    for v in msg.get_all('X-BeenThere', []):
+        if lc_addr(str(v)) == me:
+            log('%s: loop (X-BeenThere), discarded' % lid)
+            return EX_OK
+    senders = senders_of(msg, env_sender)
+    sender = senders[0] if senders else ''
+    subject = hdr_text(msg.get('Subject'))
+    spam = str(msg.get('X-Spam-Flag', '')).strip().upper() == 'YES'
+
+    # moderation (Mailman's Moderate handler): members first, then non-members
+    member = None
+    for a in senders:
+        member = c.execute('SELECT * FROM members WHERE list_id = ? AND address = ?', (lid, a)).fetchone()
+        if member:
+            break
+    decision, reason = 'accept', ''
+    if member:
+        if member['moderate']:
+            act = L['member_moderation_action']
+            decision = {0: 'hold', 1: 'reject', 2: 'discard'}.get(act, 'hold')
+            reason = 'Post by a moderated member'
+            if decision == 'reject':
+                reason = L['member_moderation_notice'] or 'Your message was rejected by the list moderator.'
+    else:
+        decided = False
+        for kind in ('accept', 'hold', 'reject', 'discard'):
+            if sender and rule_match(c, lid, kind, sender):
+                decision, decided = kind, True
+                reason = 'Posting from a listed non-member (%s list)' % kind
+                if kind == 'reject':
+                    reason = L['nonmember_rejection_notice'] or 'Your message was rejected by the list moderator.'
+                break
+        if not decided:
+            act = L['generic_nonmember_action']
+            decision = {0: 'accept', 1: 'hold', 2: 'reject', 3: 'discard'}.get(act, 'hold')
+            reason = 'Post by non-member to a members-only list'
+            if decision == 'reject':
+                reason = L['nonmember_rejection_notice'] or 'Non-members are not allowed to post messages to this list.'
+
+    # Mailman's Hold handler: only for what moderation let through
+    if decision == 'accept':
+        hold = hold_reason(c, L, msg, raw, sender)
+        if hold:
+            decision, reason = 'hold', hold
+    if spam and decision in ('accept', 'hold'):
+        if L['spam_action'] == 3:
+            decision, reason = 'discard', 'Marked as spam by the server'
+        elif L['spam_action'] == 1 and decision == 'accept':
+            decision, reason = 'hold', 'Marked as spam by the server'
+
+    if decision == 'accept':
+        enqueue(L, raw, sender, False)
+        log('%s: post from %s accepted (%s)' % (lid, sender, subject[:80]))
+        if member and member['ack']:
+            notice(L, [member['address']], '%s post acknowledgement' % (L['real_name'] or L['name']),
+                   'Your message entitled\n\n    %s\n\nwas successfully received by the %s mailing list.\n'
+                   % (subject, L['real_name'] or L['name']))
+        return EX_OK
+    if decision == 'hold':
+        hold_post(c, L, raw, sender, subject, reason, spam, env_sender)
+        return EX_OK
+    if decision == 'reject':
+        log('%s: post from %s rejected: %s' % (lid, sender, reason))
+        if not spam and sender and addr_ok(sender) and env_sender:
+            notice(L, [sender], 'Your message to %s was rejected' % list_addr(L),
+                   '%s\n\nYour message (subject: %s) was not sent to the list.\n' % (reason, subject),
+                   from_addr=list_addr(L, '-owner'), attach=original_part(raw))
+        return EX_OK
+    # discard
+    log('%s: post from %s discarded: %s' % (lid, sender, reason))
+    if L['forward_auto_discards'] and not spam:
+        notify_owners(L, 'Auto-discard notification',
+                      'The attached message from %s to %s was discarded (%s).\n'
+                      % (sender, list_addr(L), reason), attach=original_part(raw))
+    return EX_OK
+
+
+def hold_reason(c, L, msg, raw, sender):
+    if L['emergency']:
+        return 'Emergency hold is on: every post is moderated'
+    if L['require_explicit_destination']:
+        dest = hdr_addrs(msg, 'To', 'Cc', 'Resent-To', 'Resent-Cc')
+        ok = list_addr(L).lower() in dest
+        if not ok and L['acceptable_aliases'].strip():
+            for pat in L['acceptable_aliases'].split('\n'):
+                pat = pat.strip()
+                if not pat:
+                    continue
+                for d in dest:
+                    try:
+                        if re.match(pat, d, re.IGNORECASE) or re.match(pat, d.split('@')[0], re.IGNORECASE):
+                            ok = True
+                    except re.error:
+                        if pat.lower() == d:
+                            ok = True
+        if not ok:
+            return 'Message has implicit destination'
+    if L['max_num_recipients'] > 0:
+        if len(hdr_addrs(msg, 'To', 'Cc')) >= L['max_num_recipients']:
+            return 'Too many recipients to the message'
+    if L['max_message_size'] > 0 and len(raw) > L['max_message_size'] * 1024:
+        return 'Message body is too big: %d bytes with a limit of %d KB' % (len(raw), L['max_message_size'])
+    if L['administrivia'] and is_administrivia(msg):
+        return 'Message may contain administrivia'
+    return ''
+
+
+def held_dir(L):
+    return '%s/lists/%s/held' % (BASE, L['id'])
+
+
+def hold_post(c, L, raw, sender, subject, reason, spam, env_sender):
+    os.makedirs(held_dir(L), exist_ok=True)
+    cookie = secrets.token_hex(20)
+    c.execute('BEGIN IMMEDIATE')
+    cur = c.execute('INSERT INTO held (list_id, kind, address, subject, reason, spam, size, received, cookie) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (L['id'], 'post', sender, subject[:500], reason, 1 if spam else 0, len(raw), now(), cookie))
+    hid = cur.lastrowid
+    path = '%s/%d.eml' % (held_dir(L), hid)
+    with open(path + '.tmp', 'wb') as f:
+        f.write(raw)
+    os.replace(path + '.tmp', path)
+    c.execute('INSERT INTO pending (cookie, list_id, action, address, held_id, created, expires) '
+              'VALUES (?, ?, ?, ?, ?, ?, ?)',
+              (cookie, L['id'], 'cancel_held', sender, hid, now(), now() + 86400 * 30))
+    c.execute('COMMIT')
+    log('%s: post from %s held #%d: %s' % (L['id'], sender, hid, reason))
+    rn = L['real_name'] or L['name']
+    if L['admin_immed_notify']:
+        notify_owners(L, '%s post from %s requires approval' % (rn, sender),
+                      'As list administrator, your authorization is requested for the\n'
+                      'following mailing list posting:\n\n'
+                      '    List:    %s\n    From:    %s\n    Subject: %s\n    Reason:  %s\n\n'
+                      'Approve or discard it in your hosting panel (Email > Mailing lists >\n'
+                      'Held messages). Held message #%d.\n' % (list_addr(L), sender, subject, reason, hid),
+                      attach=original_part(raw))
+    # tell the poster, Mailman-style - never for spam or a forged/empty sender
+    if (L['respond_to_post_requests'] and not spam and env_sender and sender
+            and addr_ok(sender) and env_sender == sender):
+        notice(L, [sender], 'Your message to %s awaits moderator approval' % rn,
+               'Your mail to \'%s\' with the subject\n\n    %s\n\nIs being held until the list moderator can review it for approval.\n\n'
+               'The reason it is being held:\n\n    %s\n\n'
+               'Either the message will get posted to the list, or you will receive\n'
+               'notification of the moderator\'s decision.  If you would like to cancel\n'
+               'this posting, please visit the following URL:\n\n    %sconfirm/%s/%s\n'
+               % (rn, subject, reason, web_url(L), L['id'], cookie),
+               from_addr=list_addr(L, '-owner'))
+
+
+def enqueue(L, raw, sender, approved):
+    os.makedirs(SPOOL, exist_ok=True)
+    os.makedirs(TMP, exist_ok=True)
+    job = '%d-%s' % (time.time() * 1000, secrets.token_hex(4))
+    with open('%s/%s.eml' % (TMP, job), 'wb') as f:
+        f.write(raw)
+    with open('%s/%s.json' % (TMP, job), 'w') as f:
+        json.dump({'list': L['id'], 'sender': sender, 'approved': approved, 'queued': now(),
+                   'done': [], 'archived': False}, f)
+    os.replace('%s/%s.eml' % (TMP, job), '%s/%s.eml' % (SPOOL, job))
+    # the .json last: the runner only picks up jobs with both files
+    os.replace('%s/%s.json' % (TMP, job), '%s/%s.json' % (SPOOL, job))
+    return job
+
+
+# ---- owner mail
+
+def to_owners(L, msg, raw):
+    owners = owners_of(L)
+    if not owners:
+        log('%s: mail to -owner, but the list has no owners' % L['id'])
+        return EX_OK
+    if str(msg.get('X-Spam-Flag', '')).strip().upper() == 'YES':
+        log('%s: spam to -owner dropped' % L['id'])
+        return EX_OK
+    data = b'X-BeenThere: ' + list_addr(L, '-owner').encode() + b'\n' + raw
+    sendmail(list_addr(L, '-bounces'), owners, data)
+    log('%s: mail to -owner passed to %d owner(s)' % (L['id'], len(owners)))
+    return EX_OK
+
+
+# ---------------------------------------------------------------- the runner
+
+def cmd_run(argv):
+    os.makedirs(SPOOL, exist_ok=True)
+    os.makedirs(BAD, exist_ok=True)
+    lock = open(BASE + '/spool/.run.lock', 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0        # another runner is at it; it loops until the spool is empty
+    rounds = 0
+    while True:
+        jobs = sorted(f[:-5] for f in os.listdir(SPOOL) if f.endswith('.json'))
+        jobs = [j for j in jobs if os.path.exists('%s/%s.eml' % (SPOOL, j))]
+        if not jobs:
+            break
+        for j in jobs:
+            try:
+                run_job(j)
+            except Exception as e:
+                log('job %s failed: %r - moved to spool/bad' % (j, e))
+                for ext in ('.eml', '.json'):
+                    try:
+                        os.replace('%s/%s%s' % (SPOOL, j, ext), '%s/%s%s' % (BAD, j, ext))
+                    except OSError:
+                        pass
+        rounds += 1
+        if rounds > 1000:
+            break
+    # anything else in out/ (half a job left by a crash) goes to bad/ once it
+    # is a minute old, or the path unit would start the runner for ever
+    for f in os.listdir(SPOOL):
+        p = '%s/%s' % (SPOOL, f)
+        base = f.rsplit('.', 1)[0]
+        whole = os.path.exists('%s/%s.eml' % (SPOOL, base)) and os.path.exists('%s/%s.json' % (SPOOL, base))
+        try:
+            if not whole and time.time() - os.path.getmtime(p) > 60:
+                os.replace(p, '%s/%s' % (BAD, f))
+                log('spool: %s moved to bad/ (not a whole job)' % f)
+        except OSError:
+            pass
+    return 0
+
+
+def run_job(job):
+    jpath = '%s/%s.json' % (SPOOL, job)
+    epath = '%s/%s.eml' % (SPOOL, job)
+    with open(jpath) as f:
+        meta = json.load(f)
+    with open(epath, 'rb') as f:
+        raw = f.read()
+    c = db()
+    L = get_list(c, meta['list'])
+    if L is None:
+        log('job %s: list %s is gone, dropped' % (job, meta['list']))
+        os.unlink(epath)
+        os.unlink(jpath)
+        return
+    msg = email.message_from_bytes(raw, policy=email.policy.compat32)
+    sender = meta.get('sender', '')
+    cooked = cook(L, msg, c)
+    if not meta.get('archived'):
+        if L['archive']:
+            archive_append(L, cooked, sender)
+        c.execute('UPDATE lists SET post_id = post_id + 1, last_post = ? WHERE id = ?', (now(), L['id']))
+        meta['archived'] = True
+        save_meta(jpath, meta)
+
+    done = set(meta.get('done', []))
+    cc = set(hdr_addrs(msg, 'To', 'Cc'))
+    rcpts = []
+    for m in c.execute('SELECT * FROM members WHERE list_id = ? AND delivery = 1 ORDER BY address', (L['id'],)):
+        a = m['address']
+        if a in done:
+            continue
+        if m['not_metoo'] and a == sender:
+            continue
+        if m['nodupes'] and a in cc:
+            continue
+        rcpts.append(a)
+
+    lock = threading.Lock()
+    failed = []
+    pending_save = [0]
+
+    def worker(chunk):
+        for a in chunk:
+            try:
+                data = personalize(L, cooked, a)
+                env = '%s-bounces+%s@%s' % (L['name'], a.replace('@', '='), L['domain'])
+                ok = sendmail(env, [a], data, interactive=True)
+            except Exception as e:
+                log('%s: job %s - could not send to %s: %r' % (L['id'], job, a, e))
+                ok = False
+            with lock:
+                if ok:
+                    done.add(a)
+                else:
+                    failed.append(a)
+                pending_save[0] += 1
+                if pending_save[0] >= 25:
+                    meta['done'] = sorted(done)
+                    save_meta(jpath, meta)
+                    pending_save[0] = 0
+
+    n = min(WORKERS, max(1, len(rcpts)))
+    chunks = [rcpts[i::n] for i in range(n)]
+    threads = [threading.Thread(target=worker, args=(ch,)) for ch in chunks]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if failed:
+        meta['done'] = sorted(done)
+        meta['tries'] = meta.get('tries', 0) + 1
+        save_meta(jpath, meta)
+        if meta['tries'] < 5:
+            # set aside; housekeeping puts it back into the spool later
+            log('%s: job %s - %d recipient(s) not handed to exim, will try again' % (L['id'], job, len(failed)))
+            os.makedirs(RETRY, exist_ok=True)
+            os.replace(epath, '%s/%s.eml' % (RETRY, job))
+            os.replace(jpath, '%s/%s.json' % (RETRY, job))
+            return
+        log('%s: job %s - gave up on %d recipient(s): %s' % (L['id'], job, len(failed), ','.join(failed)[:300]))
+    log('%s: job %s delivered to %d member(s)' % (L['id'], job, len(done)))
+    os.unlink(epath)
+    os.unlink(jpath)
+
+
+def save_meta(path, meta):
+    tmp = '%s/%s' % (TMP, os.path.basename(path))
+    with open(tmp, 'w') as f:
+        json.dump(meta, f)
+    os.replace(tmp, path)
+
+
+# ---- decorating a post (Mailman's CookHeaders + Decorate)
+
+STRIP_HEADERS = ('X-Spam-Subject', 'X-Spam-Status', 'X-Spam-Score', 'X-Spam-Bar', 'X-Spam-Report',
+                 'X-Spam-Flag', 'X-Spam-Level', 'X-Spam-Checker-Version', 'X-Spam-Note', 'X-Ham-Report',
+                 'Return-Path', 'Delivered-To', 'X-Original-To', 'Envelope-To',
+                 'List-Id', 'List-Post', 'List-Help', 'List-Subscribe', 'List-Unsubscribe',
+                 'List-Unsubscribe-Post', 'List-Archive', 'List-Owner', 'Errors-To', 'Approved', 'Approve')
+
+
+def cook(L, msg, c):
+    msg = email.message_from_bytes(as_bytes(msg), policy=email.policy.compat32)
+    for h in STRIP_HEADERS:
+        del msg[h]
+    # subject prefix, Mailman 2 style: "[Prefix] Re: subject"
+    prefix = interpolate(L['subject_prefix'], {'real_name': L['real_name'] or L['name'], 'list_name': L['name']}).strip()
+    if prefix:
+        subj = hdr_text(msg.get('Subject')) or '(no subject)'
+        idx = subj.lower().find(prefix.lower())
+        rest = (subj[:idx] + subj[idx + len(prefix):]).strip() if idx >= 0 else subj.strip()
+        had_re = False
+        m = re.match(r'^((re|aw|sv|vs|r|ref|antw|odp)(\[\d+\])?\s*:\s*)+', rest, re.IGNORECASE)
+        if m:
+            had_re = True
+            rest = rest[m.end():]
+        new = prefix + ' ' + ('Re: ' if had_re else '') + rest
+        set_subject(msg, new)
+    # Reply-To
+    if L['reply_goes_to_list'] in (1, 2):
+        old = [] if L['first_strip_reply_to'] else [str(v) for v in msg.get_all('Reply-To', [])]
+        del msg['Reply-To']
+        target = list_addr(L) if L['reply_goes_to_list'] == 1 else L['reply_to_address'].strip()
+        vals = [target] + [v for v in old if lc_addr(email.utils.parseaddr(v)[1]) != lc_addr(target)]
+        if target:
+            msg['Reply-To'] = ', '.join(vals)
+        elif old:
+            msg['Reply-To'] = ', '.join(old)
+    elif L['first_strip_reply_to']:
+        del msg['Reply-To']
+    # list headers
+    if L['include_sender_header']:
+        del msg['Sender']
+        msg['Sender'] = list_addr(L, '-bounces')
+    msg['X-BeenThere'] = list_addr(L)
+    msg['List-Id'] = list_id_header(L)
+    if not msg.get('Precedence'):
+        msg['Precedence'] = 'list'
+    if L['include_rfc2369_headers']:
+        base = web_url(L)
+        msg['List-Help'] = '<mailto:%s?subject=help>' % list_addr(L, '-request')
+        msg['List-Subscribe'] = '<%slistinfo/%s>,\n <mailto:%s?subject=subscribe>' % (base, L['id'], list_addr(L, '-request'))
+        if L['archive']:
+            msg['List-Archive'] = '<%sprivate/%s/>' % (base, L['id']) if L['archive_private'] \
+                else '<https://%s/pipermail/%s/>' % (L['domain'], L['id'])
+        if L['include_list_post_header']:
+            msg['List-Post'] = '<mailto:%s>' % list_addr(L)
+    return msg
+
+
+def personalize(L, cooked, address):
+    msg = email.message_from_bytes(as_bytes(cooked), policy=email.policy.compat32)
+    if L['include_rfc2369_headers']:
+        msg['List-Unsubscribe'] = '<%s>,\n <mailto:%s?subject=unsubscribe>' % (unsub_url(L, address), list_addr(L, '-request'))
+        msg['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click'
+    v = list_vars(L, address)
+    header = interpolate(L['msg_header'], v)
+    footer = interpolate(L['msg_footer'], v)
+    if header.strip() or footer.strip():
+        msg = decorate(msg, header, footer)
+    return as_bytes(msg)
+
+
+def decorate(msg, header, footer):
+    """Mailman's Decorate: text/plain gets the text in place, anything else a
+    multipart/mixed with the header/footer as their own parts."""
+    if not msg.is_multipart() and msg.get_content_type() == 'text/plain':
+        cs = msg.get_content_charset() or 'us-ascii'
+        try:
+            body = (msg.get_payload(decode=True) or b'').decode(cs)
+        except (LookupError, UnicodeDecodeError):
+            body = None
+        if body is not None:
+            if header and not header.endswith('\n'):
+                header += '\n'
+            if footer and body and not body.endswith('\n'):
+                body += '\n'
+            text = (header if header.strip() else '') + body + (footer if footer.strip() else '')
+            fmt = msg.get_param('format')
+            delsp = msg.get_param('delsp')
+            try:
+                text.encode(cs)
+                out_cs = cs
+            except (UnicodeEncodeError, LookupError):
+                out_cs = 'utf-8'
+            del msg['Content-Transfer-Encoding']
+            msg.set_payload(text, out_cs)
+            if fmt:
+                msg.set_param('format', fmt)
+            if delsp:
+                msg.set_param('delsp', delsp)
+            return msg
+    if msg.is_multipart() and msg.get_content_subtype() == 'mixed':
+        if header.strip():
+            msg.get_payload().insert(0, MIMEText(header, 'plain', 'utf-8'))
+        if footer.strip():
+            msg.attach(MIMEText(footer, 'plain', 'utf-8'))
+        return msg
+    # wrap: copy the content headers into an inner part, keep the rest outside
+    inner = email.message.Message()
+    for k, v in msg.items():
+        if k.lower().startswith('content-') or k.lower() == 'mime-version':
+            inner[k] = v
+    # the raw payload: get_payload() would decode an 8bit body by its charset
+    inner._payload = msg._payload
+    if not inner.get('Content-Type'):
+        inner['Content-Type'] = 'text/plain'
+    outer = MIMEMultipart('mixed')
+    for k, v in msg.items():
+        if not (k.lower().startswith('content-') or k.lower() == 'mime-version'):
+            outer[k] = v
+    if header.strip():
+        outer.attach(MIMEText(header, 'plain', 'utf-8'))
+    outer.attach(inner)
+    if footer.strip():
+        outer.attach(MIMEText(footer, 'plain', 'utf-8'))
+    return outer
+
+
+# ---- archive
+#
+# lists/<id>/archive/YYYY-MM.mbox (mboxrd) holds the posts of a month, the
+# month of their Date: (Mailman's rule: when it is within 15 days of their
+# arrival, else the arrival). Each message starts with our own line
+# "X-Reqad-Archive: <number>" after its From_ line: the number is Mailman's
+# (000123.html), kept in the file so the index (table archive_msgs) can be
+# made again from the files alone (archive-reindex, init after a restore).
+# A removed message is overwritten in place by a placeholder of the same
+# length (X-Reqad-Removed: yes), so the other offsets stay right.
+
+MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
+          'October', 'November', 'December')
+ARCH_TAG = b'X-Reqad-Archive: '
+ARCH_SKEW = 15 * 86400              # Mailman's ARCHIVER_ALLOWABLE_SANE_DATE_SKEW
+ARCH_FILE_RE = re.compile(r'^\d{4}-\d{2}\.mbox$')
+MSGID_RE = re.compile(r'<[^<>\s]{1,250}>')
+
+
+def arch_dir(lid):
+    return '%s/lists/%s/archive' % (BASE, lid)
+
+
+def arch_month_name(month):
+    """'2026-12' -> '2026-December' (Mailman's folder name)"""
+    y, m = month.split('-')
+    return '%s-%s' % (y, MONTHS[int(m) - 1])
+
+
+def arch_month_title(month):
+    y, m = month.split('-')
+    return '%s %s' % (MONTHS[int(m) - 1], y)
+
+
+def arch_month_parse(s):
+    """'2026-December' -> '2026-12', '' when it is not one"""
+    m = re.match(r'^(\d{4})-([A-Z][a-z]{2,8})$', s or '')
+    if not m or m.group(2) not in MONTHS:
+        return ''
+    return '%s-%02d' % (m.group(1), MONTHS.index(m.group(2)) + 1)
+
+
+def msg_ids(v):
+    return MSGID_RE.findall(str(v or ''))
+
+
+def msg_time(msg, fallback, skew=None):
+    """The Date: header as a time, when it is a sane one, else fallback."""
+    try:
+        t = email.utils.parsedate_tz(str(msg.get('Date', '') or ''))
+        if t:
+            v = int(email.utils.mktime_tz(t))
+            if 631152000 < v < now() + 2 * 86400 and (skew is None or abs(v - fallback) <= skew):
+                return v
+    except (TypeError, ValueError, OverflowError, IndexError):
+        pass
+    return int(fallback)
+
+
+def from_line_time(line):
+    """The date of an mbox From_ line, 0 when it has none we can read."""
+    try:
+        parts = line.decode('latin-1').split()
+        return int(time.mktime(time.strptime(' '.join(parts[2:7]), '%a %b %d %H:%M:%S %Y')))
+    except (ValueError, IndexError, OverflowError):
+        return 0
+
+
+def subj_key(s):
+    """A subject without list prefixes and Re:/Fwd:, for sorting and threads."""
+    s = s or ''
+    while True:
+        n = re.sub(r'^\s*\[[^\]]{0,80}\]\s*', '', s)
+        n = re.sub(r'(?i)^\s*(re|fw|fwd|aw|sv|vs|antw|odp|ref)\s*(\[\d+\])?\s*:\s*', '', n)
+        if n == s:
+            break
+        s = n
+    return re.sub(r'\s+', ' ', s).strip().lower()[:200]
+
+
+def arch_meta(c, lid, msg, date, mid=None):
+    """The index columns of a message: author, address, subject, subj_key,
+    message_id, parent, thread (-1 = it starts one: numbers start at 0,
+    like Mailman's 000000.html)."""
+    name, addr = email.utils.parseaddr(hdr_text(msg.get('From', '')))
+    subject = hdr_text(msg.get('Subject', '')).strip()[:300]
+    sk = subj_key(subject)
+    if mid is None:
+        mid = (msg_ids(msg.get('Message-ID')) or [''])[0]
+    parent = thread = -1
+    refs = msg_ids(msg.get('In-Reply-To'))[:1] + list(reversed(msg_ids(msg.get('References'))))
+    for r in refs[:20]:
+        row = c.execute('SELECT num, thread FROM archive_msgs WHERE list_id = ? AND message_id = ? '
+                        'ORDER BY num LIMIT 1', (lid, r)).fetchone()
+        if row:
+            parent, thread = row['num'], row['thread']
+            break
+    if parent < 0 and sk and re.match(r'(?i)^\s*(\[[^\]]{0,80}\]\s*)?(re|aw|sv|vs|antw|odp)\s*(\[\d+\])?\s*:', subject):
+        row = c.execute('SELECT num, thread FROM archive_msgs WHERE list_id = ? AND subj_key = ? AND hidden = 0 '
+                        'AND date BETWEEN ? AND ? ORDER BY num DESC LIMIT 1',
+                        (lid, sk, date - 60 * 86400, date)).fetchone()
+        if row:
+            parent, thread = row['num'], row['thread']
+    return {'author': re.sub(r'[\x00-\x1f\x7f]', '', name).strip()[:200], 'address': lc_addr(addr)[:254],
+            'subject': subject, 'subj_key': sk, 'message_id': mid[:254], 'parent': parent, 'thread': thread}
+
+
+def arch_insert(c, lid, num, month, off, length, date, meta, hidden=0):
+    c.execute('INSERT OR REPLACE INTO archive_msgs (list_id, num, month, file, offset, length, date, author, address, '
+              'subject, subj_key, message_id, parent, thread, hidden) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+              (lid, num, month, month + '.mbox', off, length, date, meta['author'], meta['address'], meta['subject'],
+               meta['subj_key'], meta['message_id'], meta['parent'], meta['thread'] if meta['thread'] >= 0 else num, hidden))
+
+
+def arch_store(c, lid, data, msg, sender, date, mid=None, num=None, month=None):
+    """Append a message (bytes without a From_ line) to the archive and index
+    it; its number. The caller holds a write transaction. An import may give
+    the number (free) and the month the old archive had it in."""
+    # Mailman's numbering: the first message is 000000.html
+    if num is None:
+        num = c.execute('SELECT COALESCE(MAX(num) + 1, 0) FROM archive_msgs WHERE list_id = ?', (lid,)).fetchone()[0]
+    meta = arch_meta(c, lid, msg, date, mid)
+    month = month or time.strftime('%Y-%m', time.localtime(date))
+    d = arch_dir(lid)
+    os.makedirs(d, exist_ok=True)
+    # mboxrd: ">From " gets one more ">" so the reader can undo it exactly
+    data = re.sub(rb'(?m)^(>*From )', rb'>\1', data)
+    if not data.endswith(b'\n'):
+        data += b'\n'
+    frm = sender if addr_ok(sender) else 'MAILER-DAEMON'
+    blob = (('From %s %s\n' % (frm, time.asctime(time.localtime(date)))).encode()
+            + ARCH_TAG + str(num).encode() + b'\n' + data + b'\n')
+    with open('%s/%s.mbox' % (d, month), 'ab') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0, 2)
+        off = f.tell()
+        f.write(blob)
+        f.flush()
+        fcntl.flock(f, fcntl.LOCK_UN)
+    arch_insert(c, lid, num, month, off, len(blob), date, meta)
+    return num
+
+
+def archive_append(L, msg, sender):
+    """A post that went out joins the archive (a failure never stops the post)."""
+    try:
+        c = db()
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            num = arch_store(c, L['id'], as_bytes(msg), msg, sender, msg_time(msg, now(), ARCH_SKEW))
+            c.execute('COMMIT')
+        except Exception:
+            c.execute('ROLLBACK')
+            raise
+        return num
+    except Exception as e:
+        log('%s: the post could not be archived: %r' % (L['id'], e))
+        return 0
+
+
+def mbox_messages(f):
+    """(offset, length, lines) for each message of an mbox stream; lines[0] is
+    its From_ line. A From_ line counts at the start or after an empty line."""
+    start, lines, pos, blank = None, [], 0, True
+    for line in f:
+        if blank and line.startswith(b'From '):
+            if start is not None:
+                yield start, pos - start, lines
+            start, lines = pos, [line]
+        elif start is not None:
+            lines.append(line)
+        blank = line in (b'\n', b'\r\n')
+        pos += len(line)
+    if start is not None:
+        yield start, pos - start, lines
+
+
+def mbox_data(lines):
+    """The message of mbox_messages() lines: no From_ line, no separator line,
+    mboxrd quoting undone."""
+    data = b''.join(lines[1:])
+    if data.endswith(b'\r\n\r\n'):
+        data = data[:-2]
+    elif data.endswith(b'\n\n'):
+        data = data[:-1]
+    return re.sub(rb'(?m)^>(>*From )', rb'\1', data)
+
+
+def arch_split_tag(data):
+    """(number or None, data without our X-Reqad-Archive line)"""
+    if data.startswith(ARCH_TAG):
+        nl = data.find(b'\n')
+        try:
+            return int(data[len(ARCH_TAG):nl].strip()), data[nl + 1:]
+        except ValueError:
+            return None, data[nl + 1:]
+    return None, data
+
+
+def arch_msgid(msg, data):
+    """Its Message-ID, or one made from its bytes (duplicates are found by it)."""
+    return (msg_ids(msg.get('Message-ID')) or [''])[0] or '<%s@archive.invalid>' % hashlib.sha1(data).hexdigest()
+
+
+def arch_headers(data):
+    import email.parser
+    return email.parser.BytesParser(policy=email.policy.compat32).parsebytes(data[:262144], headersonly=True)
+
+
+def arch_read(lid, row):
+    """The message bytes of an index row."""
+    if not ARCH_FILE_RE.match(row['file'] or ''):
+        return b''
+    with open('%s/%s' % (arch_dir(lid), row['file']), 'rb') as f:
+        f.seek(row['offset'])
+        blob = f.read(row['length'])
+    if not blob.startswith(b'From '):
+        return b''
+    return arch_split_tag(mbox_data(blob.splitlines(True)))[1]
+
+
+def arch_reindex(c, lid):
+    """Make the index of a list again from its mbox files; how many messages."""
+    d = arch_dir(lid)
+    files = sorted(f for f in os.listdir(d) if ARCH_FILE_RE.match(f)) if os.path.isdir(d) else []
+    entries = []
+    for fn in files:
+        with open('%s/%s' % (d, fn), 'rb') as f:
+            for off, ln, lines in mbox_messages(f):
+                num, data = arch_split_tag(mbox_data(lines))
+                msg = arch_headers(data)
+                fb = from_line_time(lines[0]) or int(time.mktime(time.strptime(fn[:7], '%Y-%m')))
+                entries.append([num, fn[:7], off, ln, msg, msg_time(msg, fb), arch_msgid(msg, data)])
+    # numbers from the files; messages without one (archived before the index
+    # existed) take the free numbers from 0 up, in file order - from 1 up in
+    # an archive numbered from 1 (engines before 2026-12-06 started there),
+    # so making the index again never moves a message
+    used, seen = set(), set()
+    for e in entries:
+        if e[0] is not None and (e[0] < 0 or e[0] in seen):
+            e[0] = None
+        if e[0] is not None:
+            seen.add(e[0])
+    used = set(seen)
+    nxt = 1 if seen and min(seen) >= 1 else 0
+    for e in entries:
+        if e[0] is None:
+            while nxt in used:
+                nxt += 1
+            e[0] = nxt
+            used.add(nxt)
+    entries.sort(key=lambda e: e[0])
+    c.execute('BEGIN IMMEDIATE')
+    try:
+        c.execute('DELETE FROM archive_msgs WHERE list_id = ?', (lid,))
+        for num, month, off, ln, msg, date, mid in entries:
+            hidden = 1 if str(msg.get('X-Reqad-Removed', '')).strip().lower() == 'yes' else 0
+            meta = arch_meta(c, lid, msg, date, mid)
+            if hidden:
+                meta.update(author='', address='', subject='', subj_key='')
+            arch_insert(c, lid, num, month, off, ln, date, meta, hidden)
+        c.execute('COMMIT')
+    except Exception:
+        c.execute('ROLLBACK')
+        raise
+    return len(entries)
+
+
+def arch_remove(c, lid, num):
+    """Overwrite a message in its mbox with a placeholder of the same length
+    and mark it removed; '' or why not."""
+    row = c.execute('SELECT * FROM archive_msgs WHERE list_id = ? AND num = ?', (lid, num)).fetchone()
+    if row is None:
+        return 'There is no message %d in the archive.' % num
+    if row['hidden']:
+        return ''
+    if not ARCH_FILE_RE.match(row['file']):
+        return 'The archive file of message %d is not valid.' % num
+    ph = [('From MAILER-DAEMON %s\n' % time.asctime(time.localtime(row['date']))).encode(),
+          ARCH_TAG + str(num).encode() + b'\n', b'X-Reqad-Removed: yes\n',
+          ('Date: %s\n' % email.utils.formatdate(row['date'], localtime=True)).encode()]
+    if row['message_id']:
+        ph.append(('Message-ID: %s\n' % row['message_id']).encode())
+    par = c.execute('SELECT message_id FROM archive_msgs WHERE list_id = ? AND num = ?', (lid, row['parent'])).fetchone() \
+        if row['parent'] >= 0 else None
+    if par and par['message_id']:
+        ph.append(('In-Reply-To: %s\n' % par['message_id']).encode())   # its place in the thread stays
+    while len(ph) > 3 and sum(map(len, ph)) + 2 > row['length']:
+        ph.pop()
+    head = b''.join(ph)
+    if len(head) + 2 > row['length']:
+        return 'Message %d is too short to be replaced.' % num
+    with open('%s/%s' % (arch_dir(lid), row['file']), 'r+b') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(row['offset'])
+        if f.read(5) != b'From ':
+            fcntl.flock(f, fcntl.LOCK_UN)
+            return 'The archive index does not match its file (run archive-reindex).'
+        f.seek(row['offset'])
+        f.write(head + b'\n' * (row['length'] - len(head)))
+        f.flush()
+        os.fsync(f.fileno())
+        fcntl.flock(f, fcntl.LOCK_UN)
+    c.execute("UPDATE archive_msgs SET hidden = 1, author = '', address = '', subject = '', subj_key = '' "
+              "WHERE list_id = ? AND num = ?", (lid, num))
+    log('%s: archive message %d removed' % (lid, num))
+    return ''
+
+
+def arch_numbers_read(path):
+    """The numbers an import gives (--numbers=, written by the panel from the
+    old server's pipermail pages): {Message-ID: [(number, month or ''), ...]}
+    in page order, and the highest number. Only files in <base>/import/."""
+    if not re.match(r'^%s/import/[0-9a-f]{8,64}\.json$' % re.escape(BASE), path):
+        raise ValueError('the numbers file must be in %s/import/' % BASE)
+    with open(path, 'rb') as f:
+        rows = json.loads(f.read().decode('utf-8')).get('pipermail') or []
+    plan, top = {}, -1
+    for r in rows:
+        if not isinstance(r, list) or len(r) != 3 or not isinstance(r[0], int) or r[0] < 0 or r[2] is None:
+            continue
+        top = max(top, r[0])
+        plan.setdefault(str(r[2]).strip(), []).append((r[0], arch_month_parse(str(r[1] or ''))))
+    for v in plan.values():
+        v.sort()
+    return plan, top
+
+
+def cmd_archive_import(argv):
+    """archive-import <list id> [--dry-run] [--numbers=<file>]: an mbox on
+    stdin (Mailman's archives/private/<list>.mbox/<list>.mbox) joins the
+    list's archive, in its order; messages whose Message-ID is there already
+    are skipped. Without --numbers they are numbered on from the archive's
+    last one and a Message-ID met twice is taken once; with it each message
+    gets the number (and month) its old pipermail page had - a Message-ID
+    sent twice has two pages, a message without a page gets a number after
+    the last page's. Prints JSON: imported, duplicates, empty, first, last,
+    numbers, had, and with --numbers: unpaged (messages without a page),
+    pages_missing (pages whose message the mbox does not have), taken
+    (pages whose number was in use here)."""
+    args = [a for a in argv if not a.startswith('--')]
+    dry = '--dry-run' in argv
+    nums_file = next((a[10:] for a in argv if a.startswith('--numbers=')), '')
+    if len(args) != 1:
+        print('usage: archive-import <list id> [--dry-run] [--numbers=<file>] < mbox')
+        return 2
+    c = db()
+    L = get_list(c, args[0])
+    if L is None:
+        print('no such list: %s' % args[0])
+        return 1
+    lid = L['id']
+    plan = None
+    if nums_file:
+        try:
+            plan, top = arch_numbers_read(nums_file)
+        except (OSError, ValueError) as e:
+            print(json.dumps({'error': 'The numbers file cannot be read: %s' % e}))
+            return 1
+    seen = set(r[0] for r in c.execute('SELECT message_id FROM archive_msgs WHERE list_id = ?', (lid,)))
+    taken = set(r[0] for r in c.execute('SELECT num FROM archive_msgs WHERE list_id = ?', (lid,)))
+    had = len(taken)
+    out = {'imported': 0, 'duplicates': 0, 'empty': 0, 'first': 0, 'last': 0, 'numbers': [None, None], 'had': had}
+    if plan is not None:
+        out.update(unpaged=0, pages_missing=0, taken=0)
+        nxt = max([top] + list(taken)) + 1      # messages without a page: after every page's number
+    run = set()
+    if not dry:
+        c.execute('BEGIN IMMEDIATE')
+    try:
+        for off, ln, lines in mbox_messages(sys.stdin.buffer):
+            data = arch_split_tag(mbox_data(lines))[1]
+            if not data.strip():
+                out['empty'] += 1
+                continue
+            msg = arch_headers(data)
+            mid = arch_msgid(msg, data)
+            num = month = None
+            if plan is not None:
+                # its page: the first one left for its Message-ID ('' when
+                # the message has none, as pipermail's reply link then has)
+                q = plan.get((msg_ids(msg.get('Message-ID')) or [''])[0])
+                if q:
+                    num, month = q.pop(0)
+            if mid in seen or (num is None and mid in run):
+                out['duplicates'] += 1
+                continue
+            run.add(mid)
+            if plan is not None:
+                if num is not None and num in taken:
+                    out['taken'] += 1
+                    num = None
+                if num is None:
+                    while nxt in taken:
+                        nxt += 1
+                    num, month = nxt, None
+                    out['unpaged'] += 1
+                taken.add(num)
+            date = msg_time(msg, from_line_time(lines[0]) or now())
+            parts = lines[0].split()
+            sender = parts[1].decode('latin-1') if len(parts) > 1 else ''
+            out['first'] = min(out['first'] or date, date)
+            out['last'] = max(out['last'], date)
+            if not dry:
+                num = arch_store(c, lid, data, msg, sender, date, mid, num, month or None)
+                out['numbers'] = [num if out['numbers'][0] is None else min(out['numbers'][0], num),
+                                  num if out['numbers'][1] is None else max(out['numbers'][1], num)]
+            out['imported'] += 1
+            if not dry and out['imported'] % 200 == 0:
+                c.execute('COMMIT')
+                c.execute('BEGIN IMMEDIATE')
+        if not dry:
+            c.execute('COMMIT')
+    except Exception as e:
+        if not dry:
+            c.execute('ROLLBACK')
+        log('%s: archive import stopped: %r' % (lid, e))
+        print(json.dumps(dict(out, error='The import stopped: %s' % e)))
+        return 1
+    if plan is not None:
+        out['pages_missing'] = sum(len(v) for v in plan.values())
+    if not dry:
+        log('%s: archive import: %d messages (%d already there)' % (lid, out['imported'], out['duplicates']))
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_archive_reindex(argv):
+    """archive-reindex <list id>|--all"""
+    c = db()
+    ids = [r[0] for r in c.execute('SELECT id FROM lists ORDER BY id')] if argv == ['--all'] else argv[:1]
+    if not ids:
+        print('usage: archive-reindex <list id>|--all')
+        return 2
+    for lid in ids:
+        if get_list(c, lid) is None:
+            print('no such list: %s' % lid)
+            return 1
+        print('%s %d' % (lid, arch_reindex(c, lid)))
+    return 0
+
+
+def cmd_archive_remove(argv):
+    """archive-remove <list id> <number>..."""
+    if len(argv) < 2 or not all(a.isdigit() for a in argv[1:]):
+        print('usage: archive-remove <list id> <number>...')
+        return 2
+    c = db()
+    if get_list(c, argv[0]) is None:
+        print('no such list: %s' % argv[0])
+        return 1
+    for n in argv[1:]:
+        e = arch_remove(c, argv[0], int(n))
+        if e:
+            print(e)
+            return 1
+    print('ok')
+    return 0
+
+
+# ---------------------------------------------------------------- held messages (panel)
+
+def held_row(c, hid):
+    return c.execute('SELECT * FROM held WHERE id = ?', (hid,)).fetchone()
+
+
+def held_file(L, hid):
+    return '%s/%d.eml' % (held_dir(L), hid)
+
+
+def held_forget(c, L, h):
+    c.execute('DELETE FROM held WHERE id = ?', (h['id'],))
+    c.execute('DELETE FROM pending WHERE held_id = ?', (h['id'],))
+    try:
+        os.unlink(held_file(L, h['id']))
+    except OSError:
+        pass
+
+
+def cmd_held(argv, action):
+    if not argv or not argv[0].isdigit():
+        print('usage: held-%s <held id>' % action)
+        return 2
+    c = db()
+    h = held_row(c, int(argv[0]))
+    if h is None:
+        print('No such held item.')
+        return 1
+    L = get_list(c, h['list_id'])
+    if L is None:
+        print('Its list is gone.')
+        return 1
+    rn = L['real_name'] or L['name']
+    if h['kind'] == 'post':
+        raw = b''
+        try:
+            with open(held_file(L, h['id']), 'rb') as f:
+                raw = f.read()
+        except OSError:
+            if action == 'approve':
+                print('The held message file is missing.')
+                return 1
+        if action == 'approve':
+            enqueue(L, raw, h['address'], True)
+            held_forget(c, L, h)
+            log('%s: held #%d approved' % (L['id'], h['id']))
+            ensure_runner()
+        elif action == 'reject':
+            reason = ' '.join(argv[1:]) or 'Your message was rejected by the list moderator.'
+            if addr_ok(h['address']) and not h['spam']:
+                notice(L, [h['address']], 'Your message to %s was rejected' % rn,
+                       '%s\n\nSubject: %s\n' % (reason, h['subject']), from_addr=list_addr(L, '-owner'),
+                       attach=original_part(raw) if raw else None)
+            held_forget(c, L, h)
+            log('%s: held #%d rejected' % (L['id'], h['id']))
+        else:
+            if '--notify' in argv and addr_ok(h['address']) and not h['spam']:
+                notice(L, [h['address']], 'Your message to %s was not posted' % rn,
+                       'The list moderator discarded your message (subject: %s).\n' % h['subject'],
+                       from_addr=list_addr(L, '-owner'))
+            held_forget(c, L, h)
+            log('%s: held #%d discarded' % (L['id'], h['id']))
+        print('ok')
+        return 0
+    # subscription requests waiting for the owner
+    if h['kind'] == 'subscribe':
+        if action == 'approve':
+            add_member(c, L, h['address'], h['name'], how='approved by the owner')
+        elif action == 'reject':
+            notice(L, [h['address']], 'Request to mailing list %s rejected' % rn,
+                   'Your request to subscribe to the %s mailing list was rejected.\n%s\n'
+                   % (rn, ' '.join(argv[1:])), from_addr=list_addr(L, '-owner'))
+        c.execute('DELETE FROM held WHERE id = ?', (h['id'],))
+    elif h['kind'] == 'unsubscribe':
+        if action == 'approve':
+            remove_member(c, L, h['address'], how='approved by the owner')
+        c.execute('DELETE FROM held WHERE id = ?', (h['id'],))
+    log('%s: held %s #%d %s' % (L['id'], h['kind'], h['id'], action))
+    print('ok')
+    return 0
+
+
+def ensure_runner():
+    """The path unit starts the runner; when called outside it (tests, no
+    systemd), run the spool here."""
+    if os.environ.get('REQAD_ML_RUN_INLINE'):
+        cmd_run([])
+
+
+# ---------------------------------------------------------------- members
+
+def add_member(c, L, address, name='', how=''):
+    address = lc_addr(address)
+    if not addr_ok(address):
+        return False
+    cur = c.execute('INSERT OR IGNORE INTO members (list_id, address, name, nodupes, moderate, created) '
+                    'VALUES (?, ?, ?, ?, ?, ?)',
+                    (L['id'], address, name or '', L['new_member_nodupes'], L['default_member_moderation'], now()))
+    if not cur.rowcount:
+        return False
+    log('%s: %s subscribed (%s)' % (L['id'], address, how))
+    if L['send_welcome_msg']:
+        send_welcome(L, address)
+    if L['admin_notify_mchanges']:
+        notify_owners(L, '%s subscription notification' % (L['real_name'] or L['name']),
+                      '%s has been successfully subscribed to %s.\n' % (address, list_addr(L)))
+    return True
+
+
+def remove_member(c, L, address, how=''):
+    address = lc_addr(address)
+    cur = c.execute('DELETE FROM members WHERE list_id = ? AND address = ?', (L['id'], address))
+    if not cur.rowcount:
+        return False
+    log('%s: %s unsubscribed (%s)' % (L['id'], address, how))
+    if L['send_goodbye_msg']:
+        send_goodbye(L, address)
+    if L['admin_notify_mchanges']:
+        notify_owners(L, '%s unsubscribe notification' % (L['real_name'] or L['name']),
+                      '%s has been removed from %s.\n' % (address, list_addr(L)))
+    return True
+
+
+def send_welcome(L, address):
+    rn = L['real_name'] or L['name']
+    v = list_vars(L, address)
+    extra = interpolate(L['welcome_msg'], v).strip()
+    body = ('Welcome to the %s@%s mailing list!\n\n' % (L['name'], L['domain'])
+            + (extra + '\n\n' if extra else '')
+            + 'To post to this list, send your message to:\n\n  %s\n\n' % list_addr(L)
+            + 'You can unsubscribe at any time by sending a message with the subject\n'
+              '"unsubscribe" to:\n\n  %s\n\nor by visiting:\n\n  %s\n\n'
+              'To stop or restart your mail without leaving the list, visit:\n\n  %s\n'
+            % (list_addr(L, '-request'), unsub_url(L, address), list_vars(L, address)['user_optionsurl']))
+    notice(L, [address], 'Welcome to the "%s" mailing list' % rn, body, from_addr=list_addr(L, '-request'))
+
+
+def send_goodbye(L, address):
+    rn = L['real_name'] or L['name']
+    extra = interpolate(L['goodbye_msg'], list_vars(L, address)).strip()
+    notice(L, [address], 'You have been unsubscribed from the %s mailing list' % rn,
+           (extra + '\n' if extra else 'You have been unsubscribed from the %s mailing list.\n' % rn),
+           from_addr=list_addr(L, '-request'))
+
+
+def cmd_welcome(argv, goodbye=False):
+    """welcome|goodbye <list id> <address>... ('-' = one address a line on stdin)"""
+    if len(argv) < 2:
+        print('usage: welcome|goodbye <list id> <address>... (- = read them from stdin)')
+        return 2
+    c = db()
+    L = get_list(c, argv[0])
+    if L is None:
+        print('No such list.')
+        return 1
+    addrs = argv[1:]
+    if addrs == ['-']:
+        addrs = sys.stdin.read().split()
+    sent = 0
+    for a in addrs:
+        a = lc_addr(a)
+        if addr_ok(a):
+            (send_goodbye if goodbye else send_welcome)(L, a)
+            sent += 1
+    print('ok %d' % sent)
+    return 0
+
+
+def cmd_drop(argv):
+    """drop <list id>: the list's rows and its folder (held messages, archive)."""
+    if len(argv) != 1 or '/' in argv[0] or argv[0].startswith('.'):
+        print('usage: drop <list id>')
+        return 2
+    c = db()
+    lid = argv[0]
+    c.execute('BEGIN IMMEDIATE')
+    for t, col in (('members', 'list_id'), ('sender_rules', 'list_id'), ('held', 'list_id'),
+                   ('pending', 'list_id'), ('archive_msgs', 'list_id'), ('lists', 'id')):
+        c.execute('DELETE FROM %s WHERE %s = ?' % (t, col), (lid,))
+    c.execute('DELETE FROM state WHERE k = ?', ('key:' + lid,))
+    c.execute('COMMIT')
+    d = '%s/lists/%s' % (BASE, lid)
+    if os.path.isdir(d) and not os.path.islink(d):
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+    log('%s: list deleted' % lid)
+    print('ok')
+    return 0
+
+
+# ---------------------------------------------------------------- moving lists (backups, transfers)
+
+EXPORT_FORMAT = 1
+LIST_ID_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}_[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
+TAR_NAME_RE = re.compile(r'^([^/]+)/(list\.json|held/(\d{1,12})\.eml|archive/(\d{4}-\d{2})\.mbox)$')
+TABLE_KEYS = {'members': ('list_id', 'address'), 'sender_rules': ('list_id', 'kind', 'pattern')}
+
+
+def table_cols(c, table):
+    """column -> its type affinity: int, float or str"""
+    out = {}
+    for r in c.execute('PRAGMA table_info(%s)' % table):
+        t = (r['type'] or '').upper()
+        out[r['name']] = int if 'INT' in t else float if 'REAL' in t else str
+    return out
+
+
+def cast_row(cols, row, skip=()):
+    """The keys of $row this database has, as its columns' types."""
+    out = {}
+    for k, v in (row or {}).items():
+        if k not in cols or k in skip or v is None:
+            continue
+        try:
+            out[k] = cols[k](v) if cols[k] is not str else str(v)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def cmd_export(argv):
+    """export <list id>...: the lists as one tar on stdout - per list
+    <id>/list.json (settings, members, sender lists, held items, pending
+    confirmations, the key its links are signed with), <id>/held/<n>.eml and
+    <id>/archive/YYYY-MM.mbox. `import` takes it back here or elsewhere."""
+    import io
+    import tarfile
+    if not argv:
+        print('usage: export <list id>...', file=sys.stderr)
+        return 2
+    c = db()
+    lists = []
+    for lid in argv:
+        L = get_list(c, lid)
+        if L is None:
+            print('no such list: %s' % lid, file=sys.stderr)
+            return 1
+        lists.append(L)
+    out = tarfile.open(fileobj=sys.stdout.buffer, mode='w|', format=tarfile.PAX_FORMAT)
+
+    def add_bytes(name, data):
+        ti = tarfile.TarInfo(name)
+        ti.size, ti.mtime, ti.mode = len(data), now(), 0o600
+        out.addfile(ti, io.BytesIO(data))
+
+    def add_file(name, path, lock=False):
+        try:
+            f = open(path, 'rb')
+        except OSError:
+            return False
+        with f:
+            if lock:        # a post being archived writes under LOCK_EX
+                fcntl.flock(f, fcntl.LOCK_SH)
+            st = os.fstat(f.fileno())
+            ti = tarfile.TarInfo(name)
+            ti.size, ti.mtime, ti.mode = st.st_size, int(st.st_mtime), 0o600
+            out.addfile(ti, f)
+        return True
+
+    try:
+        export_lists(c, lists, add_bytes, add_file)
+    except BrokenPipeError:
+        print('export: the reader stopped before the end', file=sys.stderr)
+        return 1
+    try:
+        out.close()
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        print('export: the reader stopped before the end', file=sys.stderr)
+        return 1
+    log('exported %s' % ', '.join(L['id'] for L in lists))
+    return 0
+
+
+def export_lists(c, lists, add_bytes, add_file):
+    for L in lists:
+        lid = L['id']
+        rows = lambda q: [dict(r) for r in c.execute(q, (lid,))]
+        held = rows('SELECT * FROM held WHERE list_id = ? ORDER BY id')
+        meta = {'format': EXPORT_FORMAT, 'schema': SCHEMA_VERSION, 'exported': now(), 'list': dict(L),
+                'key': list_key(lid).hex(),
+                'members': rows('SELECT * FROM members WHERE list_id = ? ORDER BY address'),
+                'senders': rows('SELECT * FROM sender_rules WHERE list_id = ? ORDER BY kind, pattern'),
+                'held': held,
+                'pending': rows('SELECT * FROM pending WHERE list_id = ? ORDER BY created')}
+        add_bytes(lid + '/list.json', json.dumps(meta, ensure_ascii=False, indent=1).encode('utf-8'))
+        for h in held:
+            if h['kind'] == 'post':
+                add_file('%s/held/%d.eml' % (lid, h['id']), held_file(L, h['id']))
+        d = arch_dir(lid)
+        for fn in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            if ARCH_FILE_RE.match(fn):
+                add_file('%s/archive/%s' % (lid, fn), '%s/%s' % (d, fn), lock=True)
+
+
+def import_read(path):
+    """(tar, {list id: list.json}, errors) of an export file."""
+    import tarfile
+    tf = tarfile.open(path, 'r:*')
+    found, errors = {}, []
+    for m in tf.getmembers():
+        mm = TAR_NAME_RE.match(m.name)
+        if not mm or not m.isfile() or mm.group(2) != 'list.json':
+            continue
+        lid = mm.group(1)
+        if not LIST_ID_RE.match(lid) or m.size > 512 * 1024 * 1024:
+            errors.append('%s: not a list this server can take' % lid)
+            continue
+        try:
+            meta = json.loads(tf.extractfile(m).read().decode('utf-8'))
+            L = meta['list']
+            ok = (meta.get('format') == EXPORT_FORMAT and isinstance(L, dict) and NAME_RE.match(str(L.get('name', '')))
+                  and DOMAIN_RE.match(str(L.get('domain', ''))) and lid == '%s_%s' % (L['name'], L['domain']))
+        except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+            ok = False
+        if not ok:
+            errors.append('%s: its list.json cannot be read' % lid)
+            continue
+        found[lid] = meta
+    return tf, found, errors
+
+
+def cmd_import_scan(argv):
+    """import-scan <file>: what an export holds (JSON): per list its id,
+    address, members, held items, archive files and bytes, and whether a list
+    of that id is here already."""
+    import tarfile
+    if len(argv) != 1:
+        print('usage: import-scan <file>')
+        return 2
+    try:
+        tf, found, errors = import_read(argv[0])
+    except (OSError, tarfile.TarError) as e:
+        print(json.dumps({'error': 'The file cannot be read: %s' % e}))
+        return 1
+    files = {}
+    for m in tf.getmembers():
+        mm = TAR_NAME_RE.match(m.name)
+        if mm and mm.group(4) and m.isfile():
+            n = files.setdefault(mm.group(1), [0, 0])
+            n[0] += 1
+            n[1] += m.size
+    c = db()
+    out = []
+    for lid, meta in sorted(found.items()):
+        L = meta['list']
+        out.append({'id': lid, 'name': L['name'], 'domain': L['domain'], 'address': '%s@%s' % (L['name'], L['domain']),
+                    'members': len(meta.get('members') or []), 'held': len(meta.get('held') or []),
+                    'archive_files': files.get(lid, [0, 0])[0], 'archive_bytes': files.get(lid, [0, 0])[1],
+                    'here': get_list(c, lid) is not None})
+    print(json.dumps({'lists': out, 'errors': errors}))
+    return 0
+
+
+def import_one(c, tf, lid, meta, account):
+    """Make list $lid from an export: rows in one transaction, its files first
+    in a folder of their own that becomes lists/<id>/ only once the rows are
+    in. Returns (members, held, archived messages)."""
+    import shutil
+    final = '%s/lists/%s' % (BASE, lid)
+    stage = '%s/lists/.import-%s-%s' % (BASE, lid, secrets.token_hex(4))
+    os.makedirs(stage + '/held')
+    os.makedirs(stage + '/archive')
+    try:
+        posts = set()
+        for m in tf.getmembers():
+            mm = TAR_NAME_RE.match(m.name)
+            if not mm or mm.group(1) != lid or not m.isfile() or mm.group(2) == 'list.json':
+                continue
+            dst = '%s/held/%s.old' % (stage, mm.group(3)) if mm.group(3) else '%s/archive/%s.mbox' % (stage, mm.group(4))
+            with tf.extractfile(m) as src, open(dst, 'wb') as f:
+                shutil.copyfileobj(src, f, 1024 * 1024)
+            if mm.group(3):
+                posts.add(int(mm.group(3)))
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            if get_list(c, lid) is not None:
+                raise ValueError('a list %s is here already' % lid)
+            L = meta['list']
+            row = cast_row(table_cols(c, 'lists'), L, skip=('id', 'name', 'domain', 'account'))
+            row.update(id=lid, name=L['name'], domain=L['domain'], account=account)
+            c.execute('INSERT INTO lists (%s) VALUES (%s)' % (', '.join(row), ', '.join('?' * len(row))), list(row.values()))
+            mcols, n_members = table_cols(c, 'members'), 0
+            for m in meta.get('members') or []:
+                r = cast_row(mcols, m, skip=('list_id', 'address'))
+                a = lc_addr(str((m or {}).get('address', '')))
+                if not addr_ok(a):
+                    continue
+                r.update(list_id=lid, address=a)
+                c.execute('INSERT OR IGNORE INTO members (%s) VALUES (%s)' % (', '.join(r), ', '.join('?' * len(r))), list(r.values()))
+                n_members += 1
+            for sr in meta.get('senders') or []:
+                kind, pat = str((sr or {}).get('kind', '')), str((sr or {}).get('pattern', ''))
+                if kind in ('accept', 'hold', 'reject', 'discard', 'ban') and pat.strip() and len(pat) <= 500:
+                    c.execute('INSERT OR IGNORE INTO sender_rules (list_id, kind, pattern) VALUES (?, ?, ?)', (lid, kind, pat))
+            hcols, ids = table_cols(c, 'held'), {}
+            for h in meta.get('held') or []:
+                try:
+                    old = int((h or {}).get('id'))
+                except (TypeError, ValueError):
+                    continue
+                kind = str(h.get('kind', ''))
+                if kind not in ('post', 'subscribe', 'unsubscribe') or (kind == 'post' and old not in posts):
+                    continue
+                r = cast_row(hcols, h, skip=('id', 'list_id'))
+                r.update(list_id=lid, kind=kind)
+                r.setdefault('received', now())
+                cur = c.execute('INSERT INTO held (%s) VALUES (%s)' % (', '.join(r), ', '.join('?' * len(r))), list(r.values()))
+                ids[old] = cur.lastrowid
+                if kind == 'post':
+                    os.rename('%s/held/%d.old' % (stage, old), '%s/held/%d.eml' % (stage, cur.lastrowid))
+            pcols = table_cols(c, 'pending')
+            for p in meta.get('pending') or []:
+                r = cast_row(pcols, p, skip=('list_id',))
+                if not COOKIE_RE.match(str(r.get('cookie', ''))) or int(r.get('expires', 0)) < now():
+                    continue
+                if int(r.get('held_id', 0)):
+                    if int(r['held_id']) not in ids:
+                        continue
+                    r['held_id'] = ids[int(r['held_id'])]
+                r['list_id'] = lid
+                c.execute('INSERT OR IGNORE INTO pending (%s) VALUES (%s)' % (', '.join(r), ', '.join('?' * len(r))), list(r.values()))
+            key = str(meta.get('key', ''))
+            if re.match(r'^[0-9a-f]{64}$', key):
+                c.execute('INSERT OR REPLACE INTO state (k, v) VALUES (?, ?)', ('key:' + lid, key))
+            for f in os.listdir(stage + '/held'):
+                if f.endswith('.old'):          # a held file without its row
+                    os.unlink('%s/held/%s' % (stage, f))
+            if os.path.lexists(final):          # left by a list deleted while its files were busy
+                shutil.rmtree(final, ignore_errors=True)
+            os.rename(stage, final)
+            c.execute('COMMIT')
+        except Exception:
+            c.execute('ROLLBACK')
+            if not os.path.exists(stage) and os.path.isdir(final) and get_list(c, lid) is None:
+                shutil.rmtree(final, ignore_errors=True)
+            raise
+    finally:
+        if os.path.exists(stage):
+            shutil.rmtree(stage, ignore_errors=True)
+    _LIST_KEYS.pop(lid, None)
+    archived = arch_reindex(c, lid)
+    return n_members, len(ids), archived
+
+
+def cmd_import(argv):
+    """import <file> --account=<user> <list id>...: make those lists of an
+    export (the caller has checked that their domains are the account's and
+    their addresses free). A list already here is left as it is. JSON."""
+    import tarfile
+    account = ''
+    args = []
+    for a in argv:
+        if a.startswith('--account='):
+            account = a[10:]
+        else:
+            args.append(a)
+    if len(args) < 2 or not re.match(r'^[a-z][a-z0-9_-]{0,31}$', account):
+        print('usage: import <file> --account=<user> <list id>...')
+        return 2
+    try:
+        tf, found, errors = import_read(args[0])
+    except (OSError, tarfile.TarError) as e:
+        print(json.dumps({'error': 'The file cannot be read: %s' % e}))
+        return 1
+    c = db()
+    out = {'imported': [], 'skipped': [], 'errors': errors}
+    for lid in args[1:]:
+        if lid not in found:
+            out['skipped'].append({'id': lid, 'why': 'not in the file'})
+            continue
+        if get_list(c, lid) is not None:
+            out['skipped'].append({'id': lid, 'why': 'a list with this address is here already'})
+            continue
+        try:
+            n, h, a = import_one(c, tf, lid, found[lid], account)
+        except Exception as e:
+            log('%s: import failed: %r' % (lid, e))
+            out['skipped'].append({'id': lid, 'why': 'the import failed: %s' % e})
+            continue
+        log('%s: imported for %s (%d members, %d held, %d archived)' % (lid, account, n, h, a))
+        out['imported'].append({'id': lid, 'members': n, 'held': h, 'archive': a})
+    print(json.dumps(out))
+    return 0
+
+
+# ---------------------------------------------------------------- -request commands
+
+def body_lines(msg, limit=20):
+    part = first_text_part(msg)
+    if part is None:
+        return []
+    try:
+        text = (part.get_payload(decode=True) or b'').decode(part.get_content_charset() or 'utf-8', 'replace')
+    except LookupError:
+        text = (part.get_payload(decode=True) or b'').decode('utf-8', 'replace')
+    out = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith('>') or s.startswith('--'):
+            break
+        out.append(s)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def reply_addr(msg, env_sender):
+    for a in hdr_addrs(msg, 'Reply-To', 'From') + [env_sender]:
+        if addr_ok(a):
+            return a
+    return ''
+
+
+def request(c, L, msg, env_sender):
+    if not env_sender:
+        log('%s: -request mail with an empty sender (a bounce), dropped' % L['id'])
+        return EX_OK
+    if str(msg.get('X-Spam-Flag', '')).strip().upper() == 'YES':
+        log('%s: spam to -request dropped' % L['id'])
+        return EX_OK
+    who = reply_addr(msg, env_sender)
+    log('%s: -request mail from %s' % (L['id'], who))
+    lines = [hdr_text(msg.get('Subject')).strip()] + body_lines(msg)
+    results = []
+    for ln in lines:
+        w = ln.split()
+        if not w:
+            continue
+        cmd = w[0].lower().rstrip(':')
+        if cmd in ('re', 'aw', 'fwd', 'fw') and len(w) > 1:
+            cmd, w = w[1].lower(), w[1:]
+        args = dict(a.split('=', 1) for a in w[1:] if '=' in a)
+        if cmd in ('subscribe', 'join'):
+            results.append(do_subscribe_request(c, L, msg, env_sender, lc_addr(args.get('address', '')) or None, quiet=True))
+            break
+        if cmd in ('unsubscribe', 'leave', 'remove'):
+            results.append(do_unsubscribe_request(c, L, msg, env_sender, lc_addr(args.get('address', '')) or None, quiet=True))
+            break
+        if cmd == 'confirm' and len(w) > 1:
+            results.append(do_confirm(c, L, w[1].lower(), via='email'))
+            break
+        if cmd == 'help':
+            results.append(help_text(L))
+            break
+        if cmd == 'end':
+            break
+    if not results:
+        results.append('No command was found in your message.\n\n' + help_text(L))
+    notice(L, [who], 'The results of your email commands', '\n\n'.join(r for r in results if r),
+           from_addr=list_addr(L, '-request'))
+    return EX_OK
+
+
+def help_text(L):
+    return ('Help for the %s mailing list:\n\n'
+            '  subscribe            - join the list (a confirmation is mailed to you)\n'
+            '  unsubscribe          - leave the list\n'
+            '  confirm <code>       - confirm a request\n\n'
+            'Send a command in the subject or body of a message to %s.\n'
+            % (list_addr(L), list_addr(L, '-request')))
+
+
+def is_banned(c, L, address):
+    return rule_match(c, L['id'], 'ban', address)
+
+
+def new_pending(c, L, action, address, name='', held_id=0):
+    cookie = secrets.token_hex(20)
+    c.execute('INSERT INTO pending (cookie, list_id, action, address, name, held_id, created, expires) '
+              'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+              (cookie, L['id'], action, address, name, held_id, now(), now() + PENDING_DAYS * 86400))
+    return cookie
+
+
+def confirm_notice(L, address, cookie, what):
+    rn = L['real_name'] or L['name']
+    notice(L, [address], 'confirm %s' % cookie,
+           'Mailing list %s confirmation notice for the %s mailing list.\n\n'
+           'We have received a request to %s the address\n\n    %s\n\n'
+           'To confirm, simply reply to this message, keeping the Subject: header\n'
+           'intact, or visit this web page:\n\n    %sconfirm/%s/%s\n\n'
+           'If you do not wish to do this, just disregard this message.\n'
+           % (what, rn, what, address, web_url(L), L['id'], cookie),
+           from_addr=list_addr(L, '-confirm+' + cookie), reply_to=list_addr(L, '-confirm+' + cookie))
+
+
+def do_subscribe_request(c, L, msg, env_sender, address, quiet=False):
+    if not env_sender:
+        return EX_OK if not quiet else ''
+    address = address or reply_addr(msg, env_sender)
+    rn = L['real_name'] or L['name']
+    if not addr_ok(address):
+        r = 'The address is not valid.'
+    elif is_banned(c, L, address):
+        log('%s: subscribe request from banned %s refused' % (L['id'], address))
+        r = 'This address may not subscribe to %s.' % rn
+    elif c.execute('SELECT 1 FROM members WHERE list_id = ? AND address = ?', (L['id'], address)).fetchone():
+        r = '%s is already a member of %s.' % (address, rn)
+    elif L['subscribe_policy'] in (1, 3) or address != lc_addr(env_sender):
+        cookie = new_pending(c, L, 'subscribe', address)
+        confirm_notice(L, address, cookie, 'subscribe')
+        r = 'A confirmation request was sent to %s.' % address
+    elif L['subscribe_policy'] == 2:
+        hold_subscription(c, L, address, '')
+        r = 'Your subscription request was sent to the list owner for approval.'
+    else:
+        add_member(c, L, address, how='email')
+        r = '%s was subscribed to %s.' % (address, rn)
+    if quiet:
+        return 'subscribe: ' + r
+    notice(L, [reply_addr(msg, env_sender)], 'The results of your email commands', 'subscribe: ' + r,
+           from_addr=list_addr(L, '-request'))
+    return EX_OK
+
+
+def do_unsubscribe_request(c, L, msg, env_sender, address, quiet=False):
+    if not env_sender:
+        return EX_OK if not quiet else ''
+    address = address or reply_addr(msg, env_sender)
+    rn = L['real_name'] or L['name']
+    if not c.execute('SELECT 1 FROM members WHERE list_id = ? AND address = ?', (L['id'], address)).fetchone():
+        r = '%s is not a member of %s.' % (address, rn)
+    else:
+        cookie = new_pending(c, L, 'unsubscribe', address)
+        confirm_notice(L, address, cookie, 'unsubscribe')
+        r = 'A confirmation request was sent to %s.' % address
+    if quiet:
+        return 'unsubscribe: ' + r
+    notice(L, [reply_addr(msg, env_sender)], 'The results of your email commands', 'unsubscribe: ' + r,
+           from_addr=list_addr(L, '-request'))
+    return EX_OK
+
+
+def hold_subscription(c, L, address, name, kind='subscribe'):
+    cur = c.execute('INSERT INTO held (list_id, kind, address, name, reason, received) VALUES (?, ?, ?, ?, ?, ?)',
+                    (L['id'], kind, address, name, 'Needs the owner\'s approval', now()))
+    if L['admin_immed_notify']:
+        notify_owners(L, '%s %s request requires approval' % (L['real_name'] or L['name'], kind),
+                      'Your authorization is required for a mailing list %s request:\n\n'
+                      '    For:  %s\n    List: %s\n\n'
+                      'Approve or reject it in your hosting panel (Email > Mailing lists >\n'
+                      'Held messages). Request #%d.\n' % (kind, address, list_addr(L), cur.lastrowid))
+
+
+def do_confirm(c, L, cookie, via='email'):
+    if not COOKIE_RE.match(cookie or ''):
+        return 'confirm: invalid confirmation string.'
+    p = c.execute('SELECT * FROM pending WHERE cookie = ? AND list_id = ?', (cookie, L['id'])).fetchone()
+    if p is None or p['expires'] < now():
+        return 'confirm: invalid or expired confirmation string.'
+    c.execute('DELETE FROM pending WHERE cookie = ?', (cookie,))
+    a = p['address']
+    rn = L['real_name'] or L['name']
+    if p['action'] == 'subscribe':
+        if is_banned(c, L, a):
+            return 'confirm: this address may not subscribe.'
+        if L['subscribe_policy'] in (2, 3):
+            hold_subscription(c, L, a, p['name'])
+            return 'confirm: your request was sent to the list owner for approval.'
+        add_member(c, L, a, p['name'], how='confirmed by ' + via)
+        return 'confirm: %s was subscribed to %s.' % (a, rn)
+    if p['action'] == 'unsubscribe':
+        if L['unsubscribe_policy'] == 1:
+            hold_subscription(c, L, a, '', kind='unsubscribe')
+            return 'confirm: your request was sent to the list owner for approval.'
+        if remove_member(c, L, a, how='confirmed by ' + via):
+            return 'confirm: %s was removed from %s.' % (a, rn)
+        return 'confirm: %s is not a member of %s.' % (a, rn)
+    if p['action'] == 'cancel_held':
+        h = held_row(c, p['held_id'])
+        if h is not None:
+            held_forget(c, L, h)
+            log('%s: held #%d cancelled by its poster' % (L['id'], p['held_id']))
+        return 'confirm: your held message was cancelled.'
+    return 'confirm: nothing to do.'
+
+
+def confirm_mail(c, L, msg, env_sender, cookie):
+    if not env_sender:
+        return EX_OK
+    if not cookie:
+        m = re.search(r'confirm\s+([0-9a-f]{40})', hdr_text(msg.get('Subject')), re.IGNORECASE)
+        cookie = m.group(1).lower() if m else ''
+    r = do_confirm(c, L, cookie.lower(), via='email')
+    notice(L, [reply_addr(msg, env_sender)], 'The results of your email commands', r,
+           from_addr=list_addr(L, '-request'))
+    return EX_OK
+
+
+def cmd_confirm(argv):
+    """For the web pages: confirm <list id> <cookie> -> result text."""
+    if len(argv) < 2:
+        return 2
+    c = db()
+    L = get_list(c, argv[0])
+    if L is None:
+        print('No such list.')
+        return 1
+    print(do_confirm(c, L, argv[1].lower(), via='web'))
+    return 0
+
+
+def cmd_unsubscribe(argv):
+    """For the web pages (one-click): unsubscribe <list id> <address> <token>."""
+    if len(argv) < 3:
+        return 2
+    c = db()
+    L = get_list(c, argv[0])
+    a = lc_addr(argv[1])
+    if L is None or not hmac.compare_digest(unsub_token(L['id'], a), argv[2]):
+        print('invalid')
+        return 1
+    print(unsubscribe_member(c, L, a, 'one-click / web'))
+    return 0
+
+
+# ---------------------------------------------------------------- bounces
+
+def bounce(c, L, msg, raw, verp):
+    lid = L['id']
+    if not L['bounce_processing']:
+        return EX_OK
+    target = ''
+    if verp:
+        local, _, dom = verp.rpartition('=')
+        target = lc_addr(local + '@' + dom) if local and dom else ''
+    kind, recips = dsn_status(msg)
+    if kind == 'delayed':
+        log('%s: delay notice for %s ignored' % (lid, target or ','.join(recips)))
+        return EX_OK
+    if kind is None and is_autoreply(msg):
+        log('%s: auto-reply to the bounce address ignored' % lid)
+        return EX_OK
+    addrs = [target] if target else recips
+    if kind is None and not looks_like_bounce(msg):
+        log('%s: unrecognised message to -bounces%s' % (lid, (' for ' + target) if target else ''))
+        if L['bounce_unrecognized_goes_to_list_owner'] and str(msg.get('X-Spam-Flag', '')).strip().upper() != 'YES':
+            notify_owners(L, 'Uncaught bounce notification',
+                          'The attached message was received as a bounce, but either the bounce\n'
+                          'format was not recognized, or no member addresses could be extracted\n'
+                          'from it.\n', attach=original_part(raw))
+        return EX_OK
+    if not addrs:
+        log('%s: bounce without a member address' % lid)
+        return EX_OK
+    today = time.strftime('%Y-%m-%d')
+    for a in addrs:
+        m = c.execute('SELECT * FROM members WHERE list_id = ? AND address = ?', (lid, a)).fetchone()
+        if m is None or not m['delivery'] and m['disabled_reason'] == 'bounce':
+            continue
+        if m['bounce_date'] == today:
+            continue      # one bounce a day counts, like Mailman
+        score = m['bounce_score']
+        if m['bounce_date']:
+            try:
+                last = time.mktime(time.strptime(m['bounce_date'], '%Y-%m-%d'))
+                if now() - last > L['bounce_info_stale_after'] * 86400:
+                    score = 0
+            except ValueError:
+                score = 0
+        score += 1.0 if kind in (None, 'failed') else 0.5
+        c.execute('UPDATE members SET bounce_score = ?, bounce_date = ? WHERE list_id = ? AND address = ?',
+                  (score, today, lid, a))
+        log('%s: bounce for %s, score %.1f' % (lid, a, score))
+        if score >= L['bounce_score_threshold'] and m['delivery']:
+            c.execute("UPDATE members SET delivery = 0, disabled_reason = 'bounce', disabled_at = ?, "
+                      'bounce_warnings = 0, bounce_warned_at = 0 WHERE list_id = ? AND address = ?', (now(), lid, a))
+            log('%s: %s disabled by bounces' % (lid, a))
+            if L['bounce_notify_owner_on_disable']:
+                notify_owners(L, 'Bounce action notification',
+                              'This is a notice that your mailing list %s has disabled delivery to\n'
+                              '%s because of excessive bounces (score %.1f).\n' % (list_addr(L), a, score),
+                              attach=original_part(raw))
+    return EX_OK
+
+
+def dsn_status(msg):
+    """('failed'|'delayed'|None, [final recipients]) from a delivery report."""
+    kind, recips = None, []
+    for part in msg.walk():
+        if part.get_content_type() != 'message/delivery-status':
+            continue
+        blocks = part.get_payload()
+        if not isinstance(blocks, list):
+            continue
+        for b in blocks[1:]:
+            action = str(b.get('Action', '')).strip().lower()
+            fr = str(b.get('Final-Recipient', '') or b.get('Original-Recipient', ''))
+            addr = lc_addr(fr.split(';', 1)[-1])
+            if action == 'failed':
+                kind = 'failed'
+                if addr_ok(addr):
+                    recips.append(addr)
+            elif action == 'delayed' and kind is None:
+                kind = 'delayed'
+    return kind, recips
+
+
+def is_autoreply(msg):
+    if str(msg.get('Auto-Submitted', '')).strip().lower().startswith('auto-replied'):
+        return True
+    if msg.get('X-Autoreply') or msg.get('X-Autorespond'):
+        return True
+    if str(msg.get('Precedence', '')).strip().lower() == 'auto_reply':
+        return True
+    subj = hdr_text(msg.get('Subject')).lower()
+    return bool(re.search(r'out of (the )?office|auto(matic)?[ -]?reply|autoreply|vacation|absent', subj))
+
+
+def looks_like_bounce(msg):
+    frm = (hdr_addrs(msg, 'From') or [''])[0]
+    if frm.split('@')[0] in ('mailer-daemon', 'postmaster', 'mail-daemon'):
+        return True
+    subj = hdr_text(msg.get('Subject')).lower()
+    return bool(re.search(r'undeliver|delivery (status|failure|has failed)|returned mail|failure notice|mail delivery failed', subj))
+
+
+# ---------------------------------------------------------------- housekeeping
+
+def cmd_housekeeping(argv):
+    c = db()
+    t = now()
+    # expired confirmations
+    c.execute('DELETE FROM pending WHERE expires < ?', (t,))
+    c.execute('CREATE TABLE IF NOT EXISTS web_hits (k TEXT NOT NULL, t INTEGER NOT NULL)')
+    c.execute('DELETE FROM web_hits WHERE t < ?', (t - 2 * 86400,))
+    for L in c.execute('SELECT * FROM lists').fetchall():
+        # held posts past the list's max_days_to_hold
+        if L['max_days_to_hold'] > 0:
+            for h in c.execute("SELECT * FROM held WHERE list_id = ? AND received < ?",
+                               (L['id'], t - L['max_days_to_hold'] * 86400)).fetchall():
+                held_forget(c, L, h)
+                log('%s: held #%d expired after %d days' % (L['id'], h['id'], L['max_days_to_hold']))
+        # members disabled by bounces: warnings, then removal (Mailman's cron/disabled)
+        for m in c.execute("SELECT * FROM members WHERE list_id = ? AND delivery = 0 AND disabled_reason = 'bounce'",
+                           (L['id'],)).fetchall():
+            interval = L['bounce_you_are_disabled_warnings_interval'] * 86400
+            if m['bounce_warned_at'] and t - m['bounce_warned_at'] < interval:
+                continue
+            if m['bounce_warnings'] >= L['bounce_you_are_disabled_warnings']:
+                c.execute('DELETE FROM members WHERE list_id = ? AND address = ?', (L['id'], m['address']))
+                log('%s: %s removed after bounce warnings' % (L['id'], m['address']))
+                if L['bounce_notify_owner_on_removal']:
+                    notify_owners(L, '%s unsubscribe notification' % (L['real_name'] or L['name']),
+                                  '%s has been removed from %s because of excessive bounces.\n'
+                                  % (m['address'], list_addr(L)))
+                continue
+            rn = L['real_name'] or L['name']
+            notice(L, [m['address']], 'Your membership in the %s mailing list has been disabled' % rn,
+                   'Your membership in the mailing list %s has been disabled due to\n'
+                   'excessive bounces. You will not get any more messages from this list\n'
+                   'until you re-enable your membership. You will receive %d more\n'
+                   'reminders like this before your membership is deleted.\n\n'
+                   'To re-enable it, visit your membership options:\n\n    %s\n\n'
+                   'or write to the list owner: %s\n'
+                   % (list_addr(L), L['bounce_you_are_disabled_warnings'] - m['bounce_warnings'] - 1,
+                      opt_url(L, m['address'], days=max(OPT_DAYS, L['bounce_you_are_disabled_warnings_interval'] + 1)),
+                      list_addr(L, '-owner')),
+                   from_addr=list_addr(L, '-owner'))
+            c.execute('UPDATE members SET bounce_warnings = bounce_warnings + 1, bounce_warned_at = ? '
+                      'WHERE list_id = ? AND address = ?', (t, L['id'], m['address']))
+    # jobs set aside for a later try go back into the spool (.eml first)
+    if os.path.isdir(RETRY):
+        for f in sorted(os.listdir(RETRY)):
+            if f.endswith('.json') and os.path.exists('%s/%s.eml' % (RETRY, f[:-5])):
+                os.replace('%s/%s.eml' % (RETRY, f[:-5]), '%s/%s.eml' % (SPOOL, f[:-5]))
+                os.replace('%s/%s' % (RETRY, f), '%s/%s' % (SPOOL, f))
+    cmd_run([])
+    return 0
+
+
+# ---------------------------------------------------------------- web pages
+#
+# The list pages at /mailman/... and /pipermail/... on the sites, where
+# Mailman had them (old footers, confirmation and "cancel your held message"
+# links keep working). The web server passes those two paths to
+# reqad-mailing-list-web.socket (Accept=yes): one `web` process per request,
+# as reqadlist, the request on stdin. Nothing here trusts the request: every
+# change needs a secret from a mail (confirmation cookie, the signed
+# unsubscribe or options link), a GET never changes anything (link checkers
+# and mail scanners open links), and the pages that send mail are limited per
+# visitor and per address.
+#
+#   /mailman/listinfo[/<id>]                lists of this site / a list's page with the
+#                                           subscribe form and "email me my options link"
+#   /mailman/subscribe/<id>                 POST of that form: a confirmation is mailed
+#   /mailman/confirm/<id>[/<cookie>]        confirm a (un)subscription, cancel a held post
+#   /mailman/unsubscribe/<id>/<b64>.<token> one-click unsubscribe (RFC 8058 POST) + a page
+#   /mailman/options/<id>[/<address>]       ask for an options link (mailed, OPT_DAYS)
+#   /mailman/options/<id>/<b64>.<exp>.<tok> the member's options: mail on/off, leave...
+#   /mailman/private/<id>/, /pipermail/<id>/ the archive (private)
+#   /mailman/admin|admindb/<id>             "managed in the hosting panel"
+
+OPT_DAYS = 3                        # an options link mailed on request
+WEB_BODY_MAX = 16384
+WEB_LIMITS = ((3600, 10), (86400, 30))   # mails the pages send per visitor: per hour, per day
+WEB_ADDR_DAY = 3                    # mails to one address a day from the pages
+
+
+def opt_token(list_id, address, exp):
+    mac = hmac.new(list_key(list_id), ('options\0%s\0%s\0%d' % (list_id, address, exp)).encode(), hashlib.sha256)
+    return mac.hexdigest()[:32]
+
+
+def opt_url(L, address, days=OPT_DAYS):
+    exp = now() + days * 86400
+    return '%soptions/%s/%s.%d.%s' % (web_url(L), L['id'], b64addr(address), exp, opt_token(L['id'], address, exp))
+
+
+def unb64addr(s):
+    import base64
+    import binascii
+    if not re.match(r'^[A-Za-z0-9_-]{4,400}$', s or ''):
+        return ''
+    try:
+        a = base64.urlsafe_b64decode(s + '=' * (-len(s) % 4)).decode('utf-8')
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return ''
+    a = lc_addr(a)
+    return a if addr_ok(a) else ''
+
+
+def member_row(c, L, address):
+    return c.execute('SELECT * FROM members WHERE list_id = ? AND address = ?', (L['id'], address)).fetchone()
+
+
+def unsubscribe_member(c, L, address, how):
+    """removed | held (the owner approves) | not-member"""
+    if member_row(c, L, address) is None:
+        return 'not-member'
+    if L['unsubscribe_policy'] == 1:
+        if not c.execute("SELECT 1 FROM held WHERE list_id = ? AND kind = 'unsubscribe' AND address = ?",
+                         (L['id'], address)).fetchone():
+            hold_subscription(c, L, address, '', kind='unsubscribe')
+        return 'held'
+    return 'removed' if remove_member(c, L, address, how=how) else 'not-member'
+
+
+def web_hit_ok(c, keys):
+    """Room for one more mail from the pages? keys: [(key, window, limit)]."""
+    c.execute('CREATE TABLE IF NOT EXISTS web_hits (k TEXT NOT NULL, t INTEGER NOT NULL)')
+    t = now()
+    for k, window, limit in keys:
+        if c.execute('SELECT COUNT(*) FROM web_hits WHERE k = ? AND t > ?', (k, t - window)).fetchone()[0] >= limit:
+            return False
+    for k in sorted(set(k for k, _, _ in keys)):
+        c.execute('INSERT INTO web_hits (k, t) VALUES (?, ?)', (k, t))
+    return True
+
+
+def web_host_names(L):
+    names = {L['domain'], 'www.' + L['domain']}
+    try:
+        import urllib.parse
+        h = urllib.parse.urlsplit(web_url(L)).hostname
+        if h:
+            names.add(h.lower())
+    except ValueError:
+        pass
+    return names
+
+
+def esc(s):
+    import html
+    return html.escape(str(s if s is not None else ''), quote=True)
+
+
+def esc_text(s):
+    """Plain text (description, info) as HTML: escaped, line breaks kept."""
+    return '<br>\n'.join(esc(ln) for ln in str(s or '').strip().split('\n'))
+
+
+# ---- archive pages: helpers
+
+ARCH_LOGIN_DAYS = 3                 # the link mailed to a member
+ARCH_COOKIE_DAYS = 30               # the browser that opened it reads this long
+ARCH_ADMIN_HOURS = 8                # a browser that opened the panel's link (valid 1 hour)
+
+
+def arch_token(kind, list_id, who, exp):
+    """kind: archive-login (who = address), archive-admin (who = '*', made by the
+    panel: app/functions/mailing_lists.php computes the same), archive-session
+    (the cookie; who = b64 address or 'x')."""
+    mac = hmac.new(list_key(list_id), ('%s\0%s\0%s\0%d' % (kind, list_id, who, exp)).encode(), hashlib.sha256)
+    return mac.hexdigest()[:32]
+
+
+def arch_cookie_name(list_id):
+    return 'reqad_ml_' + hashlib.sha256(list_id.encode()).hexdigest()[:12]
+
+
+def obfuscate(s):
+    """Addresses as Mailman's archive shows them: "name at domain"."""
+    return re.sub(r'([A-Za-z0-9._%+=-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)', r'\1 at \2', s or '')
+
+
+def arch_author(name, addr):
+    return name or obfuscate(addr) or '(unknown)'
+
+
+def arch_date(t):
+    return time.strftime('%a %d %b %Y %H:%M:%S %Z', time.localtime(t))
+
+
+def human_size(n):
+    for unit in ('bytes', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return ('%d %s' % (n, unit)) if unit == 'bytes' else ('%.1f %s' % (n, unit))
+        n /= 1024.0
+
+
+URL_RE = re.compile(r'https?://[^\s<>"\'\x00-\x1f\x7f]+')
+
+
+def arch_text_html(text):
+    """A message's text for <pre>: escaped, web addresses as links (no
+    referrer), email addresses written "name at domain"."""
+    text = (text or '')[:1000000]
+    out, pos = [], 0
+    for m in URL_RE.finditer(text):
+        url, trail = m.group(0), ''
+        while url and url[-1] in '.,;:!?)]}\'':
+            trail, url = url[-1] + trail, url[:-1]
+        out.append(esc(obfuscate(text[pos:m.start()])))
+        if len(url) > 10:
+            out.append('<a href="%s" rel="nofollow noopener noreferrer">%s</a>' % (esc(url), esc(url)))
+        else:
+            out.append(esc(url))
+        out.append(esc(trail))
+        pos = m.end()
+    out.append(esc(obfuscate(text[pos:])))
+    return ''.join(out)
+
+
+def part_text(part):
+    try:
+        data = part.get_payload(decode=True) or b''
+    except Exception:
+        return ''
+    cs = part.get_content_charset() or 'utf-8'
+    try:
+        return data.decode(cs, 'replace')
+    except LookupError:
+        return data.decode('latin-1')
+
+
+def part_filename(part):
+    try:
+        return hdr_text(part.get_filename() or '').strip()
+    except Exception:
+        return ''
+
+
+def safe_filename(name):
+    n = re.sub(r'[^A-Za-z0-9._-]+', '_', name).strip('._')[:100]
+    return n or 'attachment.bin'
+
+
+def html_to_text(h):
+    import html.parser
+
+    class P(html.parser.HTMLParser):
+        def __init__(self):
+            html.parser.HTMLParser.__init__(self)
+            self.out, self.skip = [], 0
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ('script', 'style', 'head', 'title'):
+                self.skip += 1
+            elif tag in ('br', 'p', 'div', 'tr', 'li', 'h1', 'h2', 'h3', 'h4', 'blockquote', 'table'):
+                self.out.append('\n')
+
+        def handle_endtag(self, tag):
+            if tag in ('script', 'style', 'head', 'title'):
+                self.skip = max(0, self.skip - 1)
+            elif tag in ('p', 'div', 'h1', 'h2', 'h3', 'h4', 'table'):
+                self.out.append('\n')
+
+        def handle_data(self, d):
+            if not self.skip:
+                self.out.append(d)
+    p = P()
+    try:
+        p.feed(h)
+        p.close()
+    except Exception:
+        pass
+    t = re.sub(r'[ \t\xa0]+', ' ', ''.join(p.out))
+    return re.sub(r'\n\s*\n\s*\n+', '\n\n', t).strip()
+
+
+def arch_body(msg):
+    """(text, attachments): the first text part (or an HTML part turned to
+    text) and the other parts as (walk index, name, type, size)."""
+    text, html_, atts = None, None, []
+    for i, part in enumerate(msg.walk()):
+        if part.is_multipart():
+            continue
+        ctype = part.get_content_type()
+        disp = str(part.get('Content-Disposition', '') or '').split(';')[0].strip().lower()
+        fname = part_filename(part)
+        inline = disp != 'attachment' and not fname
+        if inline and ctype == 'text/plain' and text is None:
+            text = part_text(part)
+            continue
+        if inline and ctype == 'text/html':
+            if html_ is None:
+                html_ = part
+            continue
+        try:
+            size = len(part.get_payload(decode=True) or b'')
+        except Exception:
+            size = 0
+        atts.append((i, fname or 'attachment', ctype, size))
+    if text is None and html_ is not None:
+        text = html_to_text(part_text(html_))
+    return text or '', atts
+
+
+class WebRaw(Exception):
+    """A reply that is not a page (downloads)."""
+    def __init__(self, status, body, headers):
+        Exception.__init__(self, 'raw')
+        self.status, self.body, self.headers = status, body, headers
+
+WEB_CSS = """
+:root{color-scheme:light dark;--fg:#1d2733;--mute:#5b6878;--bg:#f4f6f9;--card:#fff;--line:#dbe1e8;--acc:#1f6fd1;--ok:#1d7a46;--bad:#b3261e}
+@media (prefers-color-scheme:dark){:root{--fg:#e3e8ef;--mute:#9aa7b6;--bg:#151a21;--card:#1e252e;--line:#323c48;--acc:#6aa8f7;--ok:#5cc28a;--bad:#f28b82}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+main{max-width:40rem;margin:2.5rem auto;padding:0 1rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:1.5rem 1.6rem;margin-bottom:1.2rem}
+h1{font-size:1.45rem;margin:0 0 .3rem}
+h2{font-size:1.1rem;margin:0 0 .6rem}
+p{margin:.5rem 0}
+.mute{color:var(--mute);font-size:.92rem}
+.ok{color:var(--ok);font-weight:600}
+.bad{color:var(--bad);font-weight:600}
+code,.addr{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.93em;word-break:break-all}
+label{display:block;margin:.7rem 0 .2rem;font-weight:600;font-size:.95rem}
+label.check{font-weight:400;display:flex;gap:.5rem;align-items:flex-start}
+label.check input{margin-top:.3rem}
+input[type=email],input[type=text]{width:100%;padding:.55rem .7rem;border:1px solid var(--line);border-radius:7px;background:transparent;color:inherit;font:inherit}
+button{margin-top:1rem;padding:.55rem 1.1rem;border:0;border-radius:7px;background:var(--acc);color:#fff;font:inherit;font-weight:600;cursor:pointer}
+button.plain{background:transparent;color:var(--acc);border:1px solid var(--line)}
+button.danger{background:var(--bad)}
+.hp{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}
+ul{padding-left:1.2rem}
+a{color:var(--acc)}
+main.wide{max-width:64rem}
+.crumbs{margin-top:0}
+table.arch{width:100%;border-collapse:collapse;margin-top:1rem}
+table.arch th,table.arch td{padding:.45rem .5rem;border-top:1px solid var(--line);text-align:left;vertical-align:top}
+table.arch th{font-size:.85rem;color:var(--mute);border-top:0}
+ul.thread,ul.flat{padding-left:0;list-style:none}
+ul.thread ul{list-style:none;padding-left:1.1rem;margin:.15rem 0 .15rem .35rem;border-left:1px solid var(--line)}
+ul.thread li,ul.flat li{margin:.2rem 0}
+pre.msg{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;margin:1rem 0;padding:1rem 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.nav{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap;margin:.6rem 0;font-size:.95rem}
+.sorts{font-size:.92rem}
+form.rm{margin-top:1.5rem;padding-top:1rem;border-top:1px solid var(--line)}
+"""
+
+
+class WebStop(Exception):
+    pass
+
+
+class WebReply(Exception):
+    def __init__(self, status, title, body, headers=None):
+        Exception.__init__(self, title)
+        self.status, self.title, self.body, self.headers = status, title, body, headers or {}
+
+
+def web_page(status, title, body, headers=None):
+    raise WebReply(status, title, body, headers)
+
+
+def web_no_list():
+    web_page(404, 'No such list', '<div class="card"><h1>No such list</h1>'
+             '<p>There is no mailing list by this name on this site.</p></div>')
+
+
+class Web(object):
+    def __init__(self, method, path, query, headers, body):
+        import urllib.parse
+        self.method = method
+        self.headers = headers
+        self.form = {}
+        if method == 'POST':
+            ctype = headers.get('content-type', '')
+            if ctype.startswith('application/x-www-form-urlencoded'):
+                for k, v in urllib.parse.parse_qsl(body.decode('utf-8', 'replace'), keep_blank_values=True)[:30]:
+                    self.form.setdefault(k, v[:2000])
+        self.query = dict(urllib.parse.parse_qsl(query or '')[:10])
+        host = (headers.get('host') or '').strip().lower()
+        if host.startswith('['):
+            host = host.split(']')[0] + ']'
+        else:
+            host = host.split(':')[0]
+        self.host = host.rstrip('.')
+        ip = (headers.get('x-real-ip') or '').strip()
+        if not ip:
+            xff = [x.strip() for x in (headers.get('x-forwarded-for') or '').split(',') if x.strip()]
+            ip = xff[-1] if xff else ''
+        self.ip = ip[:64] or 'local'
+        self.https = (headers.get('x-forwarded-proto') or '').strip().lower() == 'https'
+        self.cookies = {}
+        for kv in (headers.get('cookie') or '').split(';')[:50]:
+            k, _, v = kv.strip().partition('=')
+            if k:
+                self.cookies.setdefault(k, v.strip())
+        # segments as given, %-decoded one at a time (an address may hold %40)
+        self.parts = [urllib.parse.unquote(p) for p in path.split('/') if p]
+        self.c = None
+
+    # -- helpers
+    def db(self):
+        if self.c is None:
+            self.c = db()
+        return self.c
+
+    def get_list(self, lid):
+        """The list <lid> when it may be shown on this host."""
+        lid = (lid or '').strip().lower()
+        if not lid or len(lid) > 320 or '/' in lid:
+            web_no_list()
+        c = self.db()
+        L = get_list(c, lid)
+        if L is None and '_' not in lid:
+            # /mailman/listinfo/<name>: the list of that name on this site
+            dom = self.host[4:] if self.host.startswith('www.') else self.host
+            L = get_list(c, lid + '_' + dom)
+        if L is None:
+            web_no_list()
+        names = web_host_names(L)
+        try:
+            names.add(os.uname().nodename.lower())
+        except Exception:
+            pass
+        if self.host not in names:
+            web_no_list()
+        return L
+
+    def send_ok(self, to_addr):
+        keys = [('ip:' + self.ip, w, n) for w, n in WEB_LIMITS] + [('to:' + to_addr, 86400, WEB_ADDR_DAY)]
+        if web_hit_ok(self.db(), keys):
+            return True
+        log('web: mail to %s from %s refused (too many requests)' % (to_addr, self.ip))
+        return False
+
+    def need_post(self):
+        if self.method != 'POST':
+            web_page(405, 'Not allowed', '<div class="card"><p>This address takes a form only.</p></div>',
+                     {'Allow': 'POST'})
+
+    # -- routing
+    def run(self):
+        p = self.parts
+        if not p:
+            web_no_list()
+        if p[0] == 'pipermail':
+            return self.archive('/pipermail/', p[1] if len(p) > 1 else '', p[2:])
+        if p[0] != 'mailman':
+            web_no_list()
+        if len(p) == 1:
+            web_page(302, 'Moved', '', {'Location': '/mailman/listinfo'})
+        page = p[1]
+        if page.endswith('.cgi'):
+            page = page[:-4]
+        lid = p[2] if len(p) > 2 else ''
+        rest = p[3:]
+        if page == 'listinfo':
+            return self.listinfo(lid) if lid else self.overview()
+        if page == 'subscribe':
+            return self.subscribe(lid)
+        if page == 'confirm':
+            return self.confirm(lid, rest[0] if rest else self.form.get('cookie', '').strip())
+        if page == 'unsubscribe':
+            return self.unsubscribe(lid, rest[0] if rest else '')
+        if page == 'options':
+            return self.options(lid, '/'.join(rest))
+        if page == 'private':
+            return self.archive('/mailman/private/', lid, rest)
+        if page in ('admin', 'admindb', 'edithtml', 'roster', 'members'):
+            return self.managed(lid, page)
+        web_no_list()
+
+    # -- pages
+    def overview(self):
+        c = self.db()
+        rows = [L for L in c.execute('SELECT * FROM lists WHERE advertised = 1 ORDER BY name').fetchall()
+                if self.host in (L['domain'], 'www.' + L['domain'])]
+        if not rows:
+            body = ('<div class="card"><h1>Mailing lists</h1><p>There are no public mailing lists on %s.</p>'
+                    '<p class="mute">For a list that is not listed here, use the address of its own page.</p></div>'
+                    % esc(self.host))
+        else:
+            body = '<div class="card"><h1>Mailing lists on %s</h1><ul>' % esc(self.host)
+            for L in rows:
+                body += '<li><a href="/mailman/listinfo/%s">%s</a>%s</li>' % (
+                    esc(L['id']), esc(L['real_name'] or L['name']),
+                    (' &ndash; ' + esc(L['description'])) if L['description'] else '')
+            body += '</ul></div>'
+        web_page(200, 'Mailing lists', body)
+
+    def listinfo(self, lid, notice_html=''):
+        L = self.get_list(lid)
+        rn = L['real_name'] or L['name']
+        pol = L['subscribe_policy']
+        body = notice_html
+        body += '<div class="card"><h1>%s</h1>' % esc(rn)
+        if L['description']:
+            body += '<p>%s</p>' % esc(L['description'])
+        if L['info'].strip():
+            body += '<p>%s</p>' % esc_text(L['info'])
+        body += ('<p class="mute">To post a message to all the list members, send it to '
+                 '<span class="addr">%s</span>.</p>' % esc(list_addr(L)))
+        if L['archive'] and L['archive_private']:
+            body += ('<p class="mute">The <a href="/mailman/private/%s/">archive of the list</a> '
+                     'is open to its members only.</p>' % esc(L['id']))
+        elif L['archive']:
+            body += ('<p class="mute">Read the <a href="/pipermail/%s/">archive of the list</a>.</p>'
+                     % esc(L['id']))
+        body += '</div>'
+        body += ('<div class="card"><h2>Subscribe to %s</h2>'
+                 '<form method="post" action="/mailman/subscribe/%s">'
+                 '<label for="email">Your email address</label>'
+                 '<input type="email" id="email" name="email" required maxlength="254" autocomplete="email">'
+                 '<label for="fullname">Your name (optional)</label>'
+                 '<input type="text" id="fullname" name="fullname" maxlength="100" autocomplete="name">'
+                 '<div class="hp" aria-hidden="true"><label for="website">Leave this empty</label>'
+                 '<input type="text" id="website" name="website" tabindex="-1" autocomplete="off"></div>'
+                 '<p class="mute">%s</p>'
+                 '<button type="submit">Subscribe</button></form></div>'
+                 % (esc(rn), esc(L['id']),
+                    'We will email you a link to confirm the subscription.'
+                    + (' The list owner then approves it.' if pol in (2, 3) else '')))
+        body += ('<div class="card"><h2>Already a member?</h2>'
+                 '<p class="mute">To stop or restart your mail, or to leave the list, enter your address and '
+                 'we will email you a link to your membership options.</p>'
+                 '<form method="post" action="/mailman/options/%s">'
+                 '<label for="oemail">Your email address</label>'
+                 '<input type="email" id="oemail" name="email" required maxlength="254" autocomplete="email">'
+                 '<button type="submit" class="plain">Email me the link</button></form></div>' % esc(L['id']))
+        web_page(200, rn, body, {'X-Robots-Tag': 'noarchive'})
+
+    def subscribe(self, lid):
+        L = self.get_list(lid)
+        if self.method != 'POST':
+            web_page(303, 'See', '', {'Location': '/mailman/listinfo/%s' % L['id']})
+        rn = L['real_name'] or L['name']
+        addr = lc_addr(self.form.get('email', ''))
+        name = re.sub(r'[\x00-\x1f\x7f<>"]', '', self.form.get('fullname', '')).strip()[:100]
+        if not addr_ok(addr):
+            return self.listinfo(L['id'], '<div class="card"><p class="bad">That email address is not valid.</p></div>')
+        done = ('<div class="card"><h1>%s</h1><p class="ok">Your subscription request was received.</p>'
+                '<p>If <span class="addr">%s</span> can join this list, a confirmation request is on its way '
+                'there. Follow the link in it to finish subscribing%s.</p>'
+                '<p class="mute">The link works for %d days. No message? Look in the spam folder.</p></div>'
+                % (esc(rn), esc(addr), ' (the list owner then approves it)' if L['subscribe_policy'] in (2, 3) else '',
+                   PENDING_DAYS))
+        c = self.db()
+        if self.form.get('website'):
+            log('web: %s: subscribe form with the trap field filled (%s), ignored' % (L['id'], self.ip))
+            web_page(200, rn, done)
+        if is_banned(c, L, addr) or member_row(c, L, addr) is not None:
+            log('web: %s: subscribe request for %s (banned or a member), no mail' % (L['id'], addr))
+            web_page(200, rn, done)
+        if c.execute("SELECT 1 FROM pending WHERE list_id = ? AND action = 'subscribe' AND address = ? AND created > ?",
+                     (L['id'], addr, now() - 3600)).fetchone():
+            web_page(200, rn, done)
+        if not self.send_ok(addr):
+            web_page(429, 'Too many requests', '<div class="card"><h1>Too many requests</h1>'
+                     '<p>Please try again later.</p></div>')
+        cookie = new_pending(c, L, 'subscribe', addr, name)
+        confirm_notice(L, addr, cookie, 'subscribe')
+        log('web: %s: subscribe request for %s from %s, confirmation sent' % (L['id'], addr, self.ip))
+        web_page(200, rn, done)
+
+    def confirm(self, lid, cookie):
+        L = self.get_list(lid)
+        rn = L['real_name'] or L['name']
+        c = self.db()
+        cookie = (cookie or '').strip().lower()
+        if not cookie:
+            web_page(200, rn, '<div class="card"><h1>%s</h1><h2>Confirm a request</h2>'
+                     '<form method="post" action="/mailman/confirm/%s">'
+                     '<label for="cookie">Confirmation code from the email</label>'
+                     '<input type="text" id="cookie" name="cookie" required maxlength="60" autocomplete="off">'
+                     '<button type="submit">Continue</button></form></div>' % (esc(rn), esc(L['id'])))
+        if self.method == 'POST' and len(self.parts) == 3:
+            # the code typed in the form above: show its page
+            if not COOKIE_RE.match(cookie):
+                cookie = 'x'
+            web_page(303, 'See', '', {'Location': '/mailman/confirm/%s/%s' % (L['id'], cookie)})
+        bad = ('<div class="card"><h1>%s</h1><p class="bad">This confirmation link is not valid or has expired.</p>'
+               '<p>It may have been used already. Start again from the <a href="/mailman/listinfo/%s">list page</a> '
+               'if needed.</p></div>' % (esc(rn), esc(L['id'])))
+        if not COOKIE_RE.match(cookie):
+            web_page(404, rn, bad)
+        p = c.execute('SELECT * FROM pending WHERE cookie = ? AND list_id = ?', (cookie, L['id'])).fetchone()
+        if p is None or p['expires'] < now():
+            web_page(404, rn, bad)
+        if self.method == 'POST':
+            if p['action'] == 'cancel_held' and self.form.get('do') != 'cancel':
+                web_page(200, rn, '<div class="card"><h1>%s</h1><p>Your message keeps waiting for the '
+                         'moderator.</p></div>' % esc(rn))
+            r = do_confirm(c, L, cookie, via='web')
+            log('web: %s: confirm %s for %s from %s: %s' % (L['id'], p['action'], p['address'], self.ip, r))
+            r = r[len('confirm: '):] if r.startswith('confirm: ') else r
+            if not re.match(r'^\S+@', r):
+                r = r[:1].upper() + r[1:]
+            web_page(200, rn, '<div class="card"><h1>%s</h1><p class="ok">%s</p></div>' % (esc(rn), esc(r)))
+        a = esc(p['address'])
+        if p['action'] == 'subscribe':
+            what = ('<p>Confirm that <span class="addr">%s</span> joins the mailing list <b>%s</b>%s.</p>'
+                    % (a, esc(rn), ' (the list owner then approves it)' if L['subscribe_policy'] in (2, 3) else ''))
+            buttons = '<button type="submit">Subscribe</button>'
+        elif p['action'] == 'unsubscribe':
+            what = '<p>Confirm that <span class="addr">%s</span> leaves the mailing list <b>%s</b>.</p>' % (a, esc(rn))
+            buttons = '<button type="submit" class="danger">Unsubscribe</button>'
+        elif p['action'] == 'cancel_held':
+            h = held_row(c, p['held_id'])
+            if h is None:
+                web_page(404, rn, bad)
+            what = ('<p>Your message to <b>%s</b> waits for the moderator:</p>'
+                    '<p><b>Subject:</b> %s<br><b>Reason:</b> %s</p>'
+                    '<p>Cancel it, so that it is never posted?</p>'
+                    % (esc(rn), esc(h['subject'] or '(no subject)'), esc(h['reason'])))
+            buttons = ('<button type="submit" name="do" value="cancel" class="danger">Cancel my message</button> '
+                       '<button type="submit" name="do" value="keep" class="plain">Keep waiting</button>')
+        else:
+            web_page(404, rn, bad)
+        web_page(200, rn, '<div class="card"><h1>%s</h1>%s<form method="post" action="/mailman/confirm/%s/%s">%s'
+                 '</form></div>' % (esc(rn), what, esc(L['id']), esc(cookie), buttons))
+
+    def unsubscribe(self, lid, tok):
+        L = self.get_list(lid)
+        rn = L['real_name'] or L['name']
+        b64, _, token = tok.partition('.')
+        addr = unb64addr(b64)
+        if not addr or not re.match(r'^[0-9a-f]{32}$', token) \
+                or not hmac.compare_digest(unsub_token(L['id'], addr), token):
+            web_page(404, rn, '<div class="card"><h1>%s</h1><p class="bad">This unsubscribe link is not valid.</p>'
+                     '<p>Use the link of a recent message from the list, or the '
+                     '<a href="/mailman/listinfo/%s">list page</a>.</p></div>' % (esc(rn), esc(L['id'])))
+        c = self.db()
+        if self.method == 'POST':
+            # RFC 8058 one-click (body "List-Unsubscribe=One-Click") and the button below
+            r = unsubscribe_member(c, L, addr, 'one-click / web')
+            log('web: %s: unsubscribe %s from %s: %s' % (L['id'], addr, self.ip, r))
+            msg = {'removed': '<span class="addr">%s</span> was unsubscribed from %s.' % (esc(addr), esc(rn)),
+                   'held': 'Your request to leave %s was sent to the list owner for approval.' % esc(rn),
+                   'not-member': '<span class="addr">%s</span> is not a member of %s.' % (esc(addr), esc(rn))}[r]
+            web_page(200, rn, '<div class="card"><h1>%s</h1><p class="ok">%s</p></div>' % (esc(rn), msg))
+        if member_row(c, L, addr) is None:
+            web_page(200, rn, '<div class="card"><h1>%s</h1><p><span class="addr">%s</span> is not a member of '
+                     'this list (any more).</p></div>' % (esc(rn), esc(addr)))
+        web_page(200, rn, '<div class="card"><h1>%s</h1><p>Unsubscribe <span class="addr">%s</span> from the '
+                 'mailing list <b>%s</b>?</p><form method="post" action="/mailman/unsubscribe/%s/%s">'
+                 '<button type="submit" class="danger">Unsubscribe</button></form></div>'
+                 % (esc(rn), esc(addr), esc(rn), esc(L['id']), esc(tok)))
+
+    def options(self, lid, arg):
+        L = self.get_list(lid)
+        rn = L['real_name'] or L['name']
+        c = self.db()
+        m = re.match(r'^([A-Za-z0-9_-]{4,400})\.(\d{9,11})\.([0-9a-f]{32})$', arg)
+        if m:
+            return self.member_options(L, unb64addr(m.group(1)), int(m.group(2)), m.group(3))
+        if self.method == 'POST' and not arg:
+            addr = lc_addr(self.form.get('email', ''))
+            if not addr_ok(addr):
+                web_page(200, rn, '<div class="card"><p class="bad">That email address is not valid.</p></div>'
+                         + self.options_form(L, ''))
+            done = ('<div class="card"><h1>%s</h1><p class="ok">If <span class="addr">%s</span> is a member of '
+                    'this list, a link to its options is on its way there.</p><p class="mute">The link works for '
+                    '%d days.</p></div>' % (esc(rn), esc(addr), OPT_DAYS))
+            if member_row(c, L, addr) is None:
+                log('web: %s: options link asked for %s (not a member) from %s' % (L['id'], addr, self.ip))
+                web_page(200, rn, done)
+            if not self.send_ok(addr):
+                web_page(429, 'Too many requests', '<div class="card"><h1>Too many requests</h1>'
+                         '<p>Please try again later.</p></div>')
+            notice(L, [addr], 'Your %s mailing list options' % rn,
+                   'Someone (hopefully you) asked for a link to the options of your\n'
+                   'membership in the %s mailing list (%s):\n\n    %s\n\n'
+                   'There you can stop or restart your mail or leave the list. The link\n'
+                   'works for %d days. If you did not ask for it, ignore this message.\n'
+                   % (rn, list_addr(L), opt_url(L, addr), OPT_DAYS),
+                   from_addr=list_addr(L, '-request'))
+            log('web: %s: options link sent to %s (asked from %s)' % (L['id'], addr, self.ip))
+            web_page(200, rn, done)
+        # /mailman/options/<id>/<address> (Mailman's footer link; "--at--" for "@")
+        guess = lc_addr(arg.replace('--at--', '@'))
+        web_page(200, rn, self.options_form(L, guess if addr_ok(guess) else ''))
+
+    def options_form(self, L, addr):
+        rn = L['real_name'] or L['name']
+        return ('<div class="card"><h1>%s</h1><h2>Your membership options</h2>'
+                '<p class="mute">Enter your address and we will email you a link to your options, where you can '
+                'stop or restart your mail or leave the list.</p>'
+                '<form method="post" action="/mailman/options/%s">'
+                '<label for="email">Your email address</label>'
+                '<input type="email" id="email" name="email" required maxlength="254" value="%s" autocomplete="email">'
+                '<button type="submit">Email me the link</button></form></div>' % (esc(rn), esc(L['id']), esc(addr)))
+
+    def member_options(self, L, addr, exp, token):
+        rn = L['real_name'] or L['name']
+        c = self.db()
+        if not addr or exp < now() or not hmac.compare_digest(opt_token(L['id'], addr, exp), token):
+            web_page(404, rn, '<div class="card"><h1>%s</h1><p class="bad">This link is not valid or has '
+                     'expired.</p></div>' % esc(rn) + self.options_form(L, addr))
+        here = '/mailman/options/%s/%s.%d.%s' % (L['id'], b64addr(addr), exp, token)
+        note = ''
+        if self.method == 'POST':
+            if self.form.get('do') == 'unsubscribe':
+                r = unsubscribe_member(c, L, addr, 'options page')
+                log('web: %s: unsubscribe %s on the options page from %s: %s' % (L['id'], addr, self.ip, r))
+                msg = {'removed': '<span class="addr">%s</span> was unsubscribed from %s.' % (esc(addr), esc(rn)),
+                       'held': 'Your request to leave %s was sent to the list owner for approval.' % esc(rn),
+                       'not-member': '<span class="addr">%s</span> is not a member of %s.' % (esc(addr), esc(rn))}[r]
+                web_page(200, rn, '<div class="card"><h1>%s</h1><p class="ok">%s</p></div>' % (esc(rn), msg))
+            m = member_row(c, L, addr)
+            if m is not None and self.form.get('do') == 'save':
+                f = self.form
+                name = re.sub(r'[\x00-\x1f\x7f<>"]', '', f.get('name', '')).strip()[:100]
+                sets = {'name': name, 'not_metoo': 0 if f.get('own') else 1, 'ack': 1 if f.get('ack') else 0,
+                        'nodupes': 1 if f.get('nodupes') else 0}
+                want = 1 if f.get('mail') else 0
+                if m['disabled_reason'] != 'admin' and want != m['delivery']:
+                    if want:
+                        sets.update(delivery=1, disabled_reason='', disabled_at=0, bounce_score=0, bounce_date='',
+                                    bounce_warnings=0, bounce_warned_at=0)
+                    else:
+                        sets.update(delivery=0, disabled_reason='user', disabled_at=now())
+                cols = sorted(sets)
+                c.execute('UPDATE members SET %s WHERE list_id = ? AND address = ?' % ', '.join(k + ' = ?' for k in cols),
+                          [sets[k] for k in cols] + [L['id'], addr])
+                log('web: %s: %s changed its options (mail %s) from %s'
+                    % (L['id'], addr, 'on' if sets.get('delivery', m['delivery']) else 'off', self.ip))
+                note = '<p class="ok">Your options were saved.</p>'
+        m = member_row(c, L, addr)
+        if m is None:
+            web_page(200, rn, '<div class="card"><h1>%s</h1><p><span class="addr">%s</span> is not a member of '
+                     'this list (any more).</p></div>' % (esc(rn), esc(addr)))
+        state = ''
+        if not m['delivery']:
+            state = {'bounce': 'Your mail was stopped because messages to your address bounced. '
+                               'Tick "Get the list\'s mail" to start it again.',
+                     'admin': 'The list owner stopped your mail; only the owner can start it again.',
+                     'user': 'You stopped your mail.'}.get(m['disabled_reason'], 'Your mail is stopped.')
+            state = '<p class="bad">%s</p>' % esc(state)
+        chk = lambda v: ' checked' if v else ''
+        mail_box = ('<label class="check"><input type="checkbox" name="mail" value="1"%s%s> '
+                    'Get the list\'s mail</label>' % (chk(m['delivery']),
+                                                     ' disabled' if m['disabled_reason'] == 'admin' else ''))
+        if m['disabled_reason'] == 'admin':
+            mail_box += '<input type="hidden" name="mail" value="%s">' % ('1' if m['delivery'] else '')
+        body = ('<div class="card"><h1>%s</h1><p>Membership options of <span class="addr">%s</span></p>%s%s'
+                '<form method="post" action="%s"><input type="hidden" name="do" value="save">'
+                '<label for="name">Your name</label>'
+                '<input type="text" id="name" name="name" maxlength="100" value="%s">'
+                '%s'
+                '<label class="check"><input type="checkbox" name="own" value="1"%s> Get a copy of my own posts</label>'
+                '<label class="check"><input type="checkbox" name="ack" value="1"%s> Get a short note when my post '
+                'is accepted</label>'
+                '<label class="check"><input type="checkbox" name="nodupes" value="1"%s> No second copy when I am '
+                'also named in To or Cc of a post</label>'
+                '<button type="submit">Save</button></form></div>'
+                '<div class="card"><h2>Leave the list</h2><form method="post" action="%s">'
+                '<input type="hidden" name="do" value="unsubscribe">'
+                '<p class="mute">You will get no more mail from %s.</p>'
+                '<button type="submit" class="danger">Unsubscribe</button></form></div>'
+                % (esc(rn), esc(addr), note, state, esc(here), esc(m['name']), mail_box,
+                   chk(not m['not_metoo']), chk(m['ack']), chk(m['nodupes']), esc(here), esc(rn)))
+        web_page(200, rn, body)
+
+    # -- the archive: /pipermail/<id>/... and /mailman/private/<id>/... (same pages)
+    #
+    #   <base>                          the months (Mailman's index)
+    #   <base>YYYY-Month/thread|date|subject|author.html, <base>YYYY-Month/ = thread
+    #   <base>YYYY-Month/000123.html    a message
+    #   <base>YYYY-Month.txt[.gz]       the month as an mbox
+    #   <base>attachments/<num>/<part> a message's attachment (always a download)
+    #   <base>login/<b64>.<exp>.<tok>   the link mailed to a member (private archive)
+    #   <base>admin/<exp>.<tok>         the hosting panel's link (owners: Remove)
+    #   <base>logout, <base>remove/<num> (POST, panel link only)
+    #
+    # A private archive asks for a member's address and mails a link; opening
+    # it lets that browser read for ARCH_COOKIE_DAYS while the address is still
+    # a member (or owner / moderator). Nothing an archive page shows is HTML
+    # from a message: text only, addresses written "name at domain".
+
+    def archive(self, prefix, lid, rest):
+        if not lid:
+            return self.arch_overview()
+        L = self.get_list(lid)
+        rn = L['real_name'] or L['name']
+        c = self.db()
+        base = prefix + L['id'] + '/'
+        has = c.execute('SELECT 1 FROM archive_msgs WHERE list_id = ? LIMIT 1', (L['id'],)).fetchone()
+        if not L['archive'] and not has:
+            web_page(404, rn, '<div class="card"><h1>%s</h1><p>This list keeps no archive.</p></div>' % esc(rn))
+        who = self.arch_session(L)
+        r0 = rest[0] if rest else ''
+        if r0 == 'login' and len(rest) == 2:
+            return self.arch_login(L, base, rest[1])
+        if r0 == 'admin' and len(rest) == 2:
+            return self.arch_admin(L, base, rest[1])
+        if r0 == 'logout' and len(rest) == 1:
+            web_page(303, 'Signed out', '', {'Location': '/mailman/listinfo/' + L['id'],
+                                             'Set-Cookie': self.arch_cookies(L, '', 0)})
+        if L['archive_private'] and not who:
+            return self.arch_ask(L, base)
+        if r0 == 'remove' and len(rest) == 2:
+            return self.arch_remove_page(L, base, who, rest[1])
+        if r0 == 'attachments' and len(rest) == 3:
+            return self.arch_attachment(L, rest[1], rest[2])
+        if not rest:
+            return self.arch_index(L, base, who)
+        m = re.match(r'^(\d{4}-[A-Z][a-z]{2,8})\.txt(\.gz)?$', r0)
+        if m and len(rest) == 1 and arch_month_parse(m.group(1)):
+            return self.arch_text(L, base, arch_month_parse(m.group(1)), bool(m.group(2)))
+        month = arch_month_parse(r0)
+        if month and len(rest) == 1:
+            web_page(302, 'Moved', '', {'Location': base + r0 + '/thread.html'})
+        if month and len(rest) == 2:
+            pg = rest[1]
+            if pg in ('thread.html', 'date.html', 'subject.html', 'author.html', 'index.html'):
+                return self.arch_month(L, base, month, pg[:-5].replace('index', 'thread'), who)
+            m = re.match(r'^(\d{1,9})\.html$', pg)
+            if m:
+                return self.arch_message(L, base, month, int(m.group(1)), who)
+        self.arch_404(L, base, 'There is no such page in the archive.')
+
+    def arch_404(self, L, base, text):
+        rn = L['real_name'] or L['name']
+        web_page(404, rn, '<div class="card"><h1>%s</h1><p>%s</p><p><a href="%s">The archive</a></p></div>'
+                 % (esc(rn), esc(text), esc(base)))
+
+    def arch_overview(self):
+        c = self.db()
+        rows = [L for L in c.execute('SELECT * FROM lists WHERE advertised = 1 AND archive = 1 AND archive_private = 0 '
+                                     'ORDER BY name').fetchall()
+                if self.host in (L['domain'], 'www.' + L['domain'])]
+        if not rows:
+            web_page(200, 'Archives', '<div class="card"><h1>Archives</h1><p>The archives of the mailing lists '
+                     'on this site are not public. A list\'s own page links to its archive.</p></div>')
+        body = '<div class="card"><h1>Archives on %s</h1><ul>' % esc(self.host)
+        for L in rows:
+            body += '<li><a href="/pipermail/%s/">%s</a>%s</li>' % (
+                esc(L['id']), esc(L['real_name'] or L['name']),
+                (' &ndash; ' + esc(L['description'])) if L['description'] else '')
+        web_page(200, 'Archives', body + '</ul></div>')
+
+    def arch_session(self, L):
+        """'' (nobody), '*' (opened from the hosting panel) or the member's address."""
+        v = self.cookies.get(arch_cookie_name(L['id']), '')
+        m = re.match(r'^(x|[A-Za-z0-9_-]{4,400})\.(\d{9,11})\.([0-9a-f]{32})$', v)
+        if not m or int(m.group(2)) < now():
+            return ''
+        if not hmac.compare_digest(arch_token('archive-session', L['id'], m.group(1), int(m.group(2))), m.group(3)):
+            return ''
+        if m.group(1) == 'x':
+            return '*'
+        a = unb64addr(m.group(1))
+        return a if a and self.arch_may_read(L, a) else ''
+
+    def arch_may_read(self, L, addr):
+        return member_row(self.db(), L, addr) is not None or addr in owners_of(L)
+
+    def arch_cookies(self, L, who, secs):
+        """Set-Cookie values for both archive paths ('' + 0 = sign out)."""
+        exp = now() + secs
+        v = '%s.%d.%s' % (who, exp, arch_token('archive-session', L['id'], who, exp)) if who else ''
+        out = []
+        for path in ('/pipermail/%s/' % L['id'], '/mailman/private/%s/' % L['id']):
+            out.append('%s=%s; Path=%s; Max-Age=%d; HttpOnly; SameSite=Lax%s'
+                       % (arch_cookie_name(L['id']), v, path, secs, '; Secure' if self.https else ''))
+        return out
+
+    def arch_ask_form(self, L, base, addr='', note=''):
+        rn = L['real_name'] or L['name']
+        return ('<div class="card"><h1>%s</h1><h2>Archive</h2>%s'
+                '<p>The archive of this list is open to its members. Enter your address and we will email you '
+                'a link that opens it in this browser for %d days.</p>'
+                '<form method="post" action="%s"><label for="email">Your email address</label>'
+                '<input type="email" id="email" name="email" required maxlength="254" value="%s" autocomplete="email">'
+                '<button type="submit">Email me the link</button></form>'
+                '<p class="mute"><a href="/mailman/listinfo/%s">About the list</a></p></div>'
+                % (esc(rn), note, ARCH_COOKIE_DAYS, esc(base), esc(addr), esc(L['id'])))
+
+    def arch_ask(self, L, base):
+        rn = L['real_name'] or L['name']
+        if self.method != 'POST':
+            web_page(200, rn, self.arch_ask_form(L, base))
+        addr = lc_addr(self.form.get('email', ''))
+        if not addr_ok(addr):
+            web_page(200, rn, self.arch_ask_form(L, base, '', '<p class="bad">That email address is not valid.</p>'))
+        done = ('<div class="card"><h1>%s</h1><p class="ok">If <span class="addr">%s</span> is a member of this '
+                'list, a link to its archive is on its way there.</p><p class="mute">The link works for %d days.'
+                '</p></div>' % (esc(rn), esc(addr), ARCH_LOGIN_DAYS))
+        if not self.arch_may_read(L, addr):
+            log('web: %s: archive link asked for %s (not a member) from %s' % (L['id'], addr, self.ip))
+            web_page(200, rn, done)
+        if not self.send_ok(addr):
+            web_page(429, 'Too many requests', '<div class="card"><h1>Too many requests</h1>'
+                     '<p>Please try again later.</p></div>')
+        exp = now() + ARCH_LOGIN_DAYS * 86400
+        link = '%s://%s%slogin/%s.%d.%s' % ('http' if self.proto_http() else 'https', self.host, base, b64addr(addr),
+                                             exp, arch_token('archive-login', L['id'], addr, exp))
+        notice(L, [addr], 'The archive of the %s mailing list' % rn,
+               'Someone (hopefully you) asked for a link to the archive of the\n'
+               '%s mailing list (%s):\n\n    %s\n\n'
+               'Opening it lets that browser read the archive for %d days, while you\n'
+               'are a member. The link works for %d days. If you did not ask for it,\n'
+               'ignore this message.\n' % (rn, list_addr(L), link, ARCH_COOKIE_DAYS, ARCH_LOGIN_DAYS),
+               from_addr=list_addr(L, '-request'))
+        log('web: %s: archive link sent to %s (asked from %s)' % (L['id'], addr, self.ip))
+        web_page(200, rn, done)
+
+    def proto_http(self):
+        return (self.headers.get('x-forwarded-proto') or '').strip().lower() == 'http'
+
+    def arch_login(self, L, base, arg):
+        rn = L['real_name'] or L['name']
+        m = re.match(r'^([A-Za-z0-9_-]{4,400})\.(\d{9,11})\.([0-9a-f]{32})$', arg)
+        addr = unb64addr(m.group(1)) if m else ''
+        if not addr or int(m.group(2)) < now() or not hmac.compare_digest(
+                arch_token('archive-login', L['id'], addr, int(m.group(2))), m.group(3)):
+            web_page(404, rn, self.arch_ask_form(L, base, addr, '<p class="bad">This link is not valid or has '
+                                                 'expired. Ask for a new one below.</p>'))
+        if not self.arch_may_read(L, addr):
+            web_page(403, rn, '<div class="card"><h1>%s</h1><p><span class="addr">%s</span> is not a member of '
+                     'this list (any more).</p></div>' % (esc(rn), esc(addr)))
+        log('web: %s: %s opened the archive from %s' % (L['id'], addr, self.ip))
+        web_page(303, rn, '', {'Location': base,
+                               'Set-Cookie': self.arch_cookies(L, b64addr(addr), ARCH_COOKIE_DAYS * 86400)})
+
+    def arch_admin(self, L, base, arg):
+        rn = L['real_name'] or L['name']
+        m = re.match(r'^(\d{9,11})\.([0-9a-f]{32})$', arg)
+        if not m or int(m.group(1)) < now() or not hmac.compare_digest(
+                arch_token('archive-admin', L['id'], '*', int(m.group(1))), m.group(2)):
+            web_page(404, rn, '<div class="card"><h1>%s</h1><p class="bad">This link is not valid or has expired. '
+                     'Open the archive again from the hosting panel.</p></div>' % esc(rn))
+        web_page(303, rn, '', {'Location': base, 'Set-Cookie': self.arch_cookies(L, 'x', ARCH_ADMIN_HOURS * 3600)})
+
+    def arch_top(self, L, base, who, here=''):
+        """The line over every archive page: list, sign-in state."""
+        rn = L['real_name'] or L['name']
+        out = '<p class="mute crumbs"><a href="%s">%s archive</a>%s' % (esc(base), esc(rn), here)
+        if who == '*':
+            out += ' &middot; opened from the hosting panel &middot; <a href="%slogout">Close</a>' % esc(base)
+        elif who:
+            out += ' &middot; <span class="addr">%s</span> &middot; <a href="%slogout">Sign out</a>' % (
+                esc(who), esc(base))
+        return out + '</p>'
+
+    def arch_sorts(self, base, mname, cur):
+        out = '<p class="sorts">Messages sorted by: '
+        for k in ('thread', 'subject', 'author', 'date'):
+            out += ('<b>[ %s ]</b> ' % k) if k == cur else '[ <a href="%s%s/%s.html">%s</a> ] ' % (
+                esc(base), mname, k, k)
+        return out + '</p>'
+
+    def arch_index(self, L, base, who):
+        rn = L['real_name'] or L['name']
+        c = self.db()
+        rows = c.execute('SELECT month, COUNT(*) AS n FROM archive_msgs WHERE list_id = ? AND hidden = 0 '
+                         'GROUP BY month ORDER BY month DESC', (L['id'],)).fetchall()
+        body = '<div class="card">' + self.arch_top(L, base, who)
+        body += '<h1>The %s archive</h1>' % esc(rn)
+        body += ('<p class="mute">To post to the list, send your message to <span class="addr">%s</span>. '
+                 '<a href="/mailman/listinfo/%s">More about the list</a></p>' % (esc(list_addr(L)), esc(L['id'])))
+        if not rows:
+            body += '<p>The archive has no messages yet.</p></div>'
+            web_page(200, rn, body, {'X-Wide': '1'})
+        body += '<table class="arch"><thead><tr><th>Month</th><th>Messages</th><th></th><th>Download</th></tr></thead><tbody>'
+        for r in rows:
+            mn = arch_month_name(r['month'])
+            try:
+                size = os.path.getsize('%s/%s.mbox' % (arch_dir(L['id']), r['month']))
+            except OSError:
+                size = 0
+            body += ('<tr><td>%s</td><td>%d</td><td>[ <a href="%s%s/thread.html">Thread</a> ] '
+                     '[ <a href="%s%s/subject.html">Subject</a> ] [ <a href="%s%s/author.html">Author</a> ] '
+                     '[ <a href="%s%s/date.html">Date</a> ]</td><td><a href="%s%s.txt.gz">Gzip\'d text</a> '
+                     '<span class="mute">%s</span></td></tr>'
+                     % (arch_month_title(r['month']), r['n'], esc(base), mn, esc(base), mn, esc(base), mn,
+                        esc(base), mn, esc(base), mn, human_size(size)))
+        body += '</tbody></table></div>'
+        web_page(200, rn, body, {'X-Wide': '1'})
+
+    def arch_month(self, L, base, month, order, who):
+        rn = L['real_name'] or L['name']
+        c = self.db()
+        rows = c.execute('SELECT num, date, author, address, subject, subj_key, parent FROM archive_msgs '
+                         'WHERE list_id = ? AND month = ? AND hidden = 0 ORDER BY num', (L['id'], month)).fetchall()
+        if not rows:
+            self.arch_404(L, base, 'The archive has no messages from %s.' % arch_month_title(month))
+        mn = arch_month_name(month)
+
+        def item(r):
+            return ('<a href="%s%s/%06d.html">%s</a> <span class="mute">%s</span>'
+                    % (esc(base), mn, r['num'], esc(r['subject'] or '(no subject)'),
+                       esc(arch_author(r['author'], r['address']))))
+
+        body = '<div class="card">' + self.arch_top(L, base, who, ' &rsaquo; ' + arch_month_title(month))
+        body += '<h1>%s archives by %s</h1>' % (arch_month_title(month), order)
+        body += self.arch_sorts(base, mn, order)
+        body += ('<p class="mute">Starting: %s &middot; Ending: %s &middot; Messages: %d</p>'
+                 % (esc(arch_date(min(r['date'] for r in rows))), esc(arch_date(max(r['date'] for r in rows))),
+                    len(rows)))
+        if order == 'thread':
+            nums = set(r['num'] for r in rows)
+            kids = {}
+            roots = []
+            for r in rows:
+                if r['parent'] >= 0 and r['parent'] in nums and r['parent'] < r['num']:
+                    kids.setdefault(r['parent'], []).append(r)
+                else:
+                    roots.append(r)
+            out = []
+
+            def walk(r, depth):
+                out.append('<li>' + item(r))
+                ch = kids.get(r['num'], [])
+                if ch and depth < 12:
+                    out.append('<ul>')
+                    for k in ch:
+                        walk(k, depth + 1)
+                    out.append('</ul>')
+                out.append('</li>')
+                if ch and depth >= 12:
+                    for k in ch:
+                        walk(k, depth)
+            for r in roots:
+                walk(r, 0)
+            body += '<ul class="thread">%s</ul>' % ''.join(out)
+        else:
+            key = {'date': lambda r: (r['date'], r['num']),
+                   'subject': lambda r: (r['subj_key'], r['date'], r['num']),
+                   'author': lambda r: (arch_author(r['author'], r['address']).lower(), r['date'], r['num'])}[order]
+            body += '<ul class="flat">%s</ul>' % ''.join('<li>%s</li>' % item(r) for r in sorted(rows, key=key))
+        web_page(200, rn, body + '</div>', {'X-Wide': '1'})
+
+    def arch_row(self, L, num):
+        return self.db().execute('SELECT * FROM archive_msgs WHERE list_id = ? AND num = ?', (L['id'], num)).fetchone()
+
+    def arch_message(self, L, base, month, num, who):
+        rn = L['real_name'] or L['name']
+        c = self.db()
+        row = self.arch_row(L, num)
+        if row is None:
+            self.arch_404(L, base, 'There is no such message in the archive.')
+        if row['month'] != month:
+            # an old link whose month the message is not filed under here
+            web_page(301, rn, '', {'Location': '%s%s/%06d.html' % (base, arch_month_name(row['month']), num)})
+        mn = arch_month_name(month)
+        top = self.arch_top(L, base, who, ' &rsaquo; <a href="%s%s/thread.html">%s</a>'
+                            % (esc(base), mn, arch_month_title(month)))
+        if row['hidden']:
+            web_page(410, rn, '<div class="card">%s<p>This message was removed from the archive.</p></div>' % top,
+                     {'X-Wide': '1'})
+        data = arch_read(L['id'], row)
+        msg = email.message_from_bytes(data, policy=email.policy.compat32)
+        text, atts = arch_body(msg)
+
+        def link(r, label):
+            if r is None:
+                return '<span></span>'
+            return '<a href="%s%s/%06d.html">%s %s</a>' % (esc(base), arch_month_name(r['month']), r['num'], label,
+                                                           esc(r['subject'] or '(no subject)'))
+        prev = c.execute('SELECT num, month, subject FROM archive_msgs WHERE list_id = ? AND num < ? AND hidden = 0 '
+                         'ORDER BY num DESC LIMIT 1', (L['id'], num)).fetchone()
+        nxt = c.execute('SELECT num, month, subject FROM archive_msgs WHERE list_id = ? AND num > ? AND hidden = 0 '
+                        'ORDER BY num LIMIT 1', (L['id'], num)).fetchone()
+        nav = '<div class="nav">%s%s</div>' % (link(prev, '&lsaquo; Previous:'), link(nxt, 'Next: &rsaquo;'))
+        body = '<div class="card">' + top
+        body += '<h1>%s</h1>' % esc(row['subject'] or '(no subject)')
+        body += '<p><b>%s</b>' % esc(row['author'] or obfuscate(row['address']))
+        if row['author'] and row['address']:
+            body += ' <span class="addr mute">%s</span>' % esc(obfuscate(row['address']))
+        body += '<br><span class="mute">%s</span></p>' % esc(arch_date(row['date']))
+        body += nav + self.arch_sorts(base, mn, '')
+        body += '<pre class="msg">%s</pre>' % arch_text_html(text)
+        if atts:
+            body += '<h2>Attachments</h2><ul>'
+            for i, name, ctype, size in atts:
+                body += ('<li><a href="%sattachments/%d/%d">%s</a> <span class="mute">%s, %s</span></li>'
+                         % (esc(base), num, i, esc(name), esc(ctype), human_size(size)))
+            body += '</ul>'
+        body += nav
+        if who == '*':
+            body += ('<form class="rm" method="post" action="%sremove/%d"><p class="mute">You opened the archive '
+                     'from the hosting panel, so you can take this message out of it. Its text is deleted from '
+                     'the archive for good.</p><label class="check"><input type="checkbox" name="confirm" value="1" '
+                     'required> Remove this message from the archive</label>'
+                     '<button type="submit" class="danger">Remove</button></form>' % (esc(base), num))
+        web_page(200, rn, body + '</div>', {'X-Wide': '1'})
+
+    def arch_attachment(self, L, num, idx):
+        if not (num.isdigit() and idx.isdigit() and len(num) < 10 and len(idx) < 5):
+            web_no_list()
+        row = self.arch_row(L, int(num))
+        if row is None or row['hidden']:
+            web_no_list()
+        msg = email.message_from_bytes(arch_read(L['id'], row), policy=email.policy.compat32)
+        parts = list(msg.walk())
+        i = int(idx)
+        if i >= len(parts) or parts[i].is_multipart():
+            web_no_list()
+        try:
+            data = parts[i].get_payload(decode=True) or b''
+        except Exception:
+            data = b''
+        raise WebRaw(200, data, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Disposition': 'attachment; filename="%s"' % safe_filename(part_filename(parts[i]) or 'attachment.bin'),
+            'Content-Security-Policy': "default-src 'none'; sandbox",
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, no-store',
+        })
+
+    def arch_text(self, L, base, month, gz):
+        try:
+            with open('%s/%s.mbox' % (arch_dir(L['id']), month), 'rb') as f:
+                data = f.read()
+        except OSError:
+            self.arch_404(L, base, 'The archive has no messages from %s.' % arch_month_title(month))
+        name = arch_month_name(month) + '.txt'
+        h = {'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox",
+             'Cache-Control': 'private, no-store'}
+        if gz:
+            import gzip
+            h.update({'Content-Type': 'application/gzip',
+                      'Content-Disposition': 'attachment; filename="%s.gz"' % name})
+            raise WebRaw(200, gzip.compress(data, 6), h)
+        h['Content-Type'] = 'text/plain; charset=utf-8'
+        raise WebRaw(200, data, h)
+
+    def arch_remove_page(self, L, base, who, num):
+        rn = L['real_name'] or L['name']
+        if who != '*':
+            web_page(403, rn, '<div class="card"><h1>%s</h1><p>Only the list owners can remove messages, from the '
+                     'hosting panel.</p></div>' % esc(rn))
+        self.need_post()
+        import urllib.parse
+        origin = (self.headers.get('origin') or '').strip()
+        if origin and origin != 'null' and (urllib.parse.urlsplit(origin).hostname or '') != self.host:
+            web_page(403, rn, '<div class="card"><p>This form must be sent from the archive page.</p></div>')
+        row = self.arch_row(L, int(num)) if num.isdigit() and len(num) < 10 else None
+        if row is None:
+            self.arch_404(L, base, 'There is no such message in the archive.')
+        if self.form.get('confirm') != '1':
+            web_page(303, rn, '', {'Location': '%s%s/%06d.html' % (base, arch_month_name(row['month']), row['num'])})
+        e = arch_remove(self.db(), L['id'], row['num'])
+        if e:
+            web_page(500, rn, '<div class="card"><p class="bad">%s</p></div>' % esc(e))
+        log('web: %s: archive message %d removed from the panel link (%s)' % (L['id'], row['num'], self.ip))
+        web_page(200, rn, '<div class="card">%s<p class="ok">Message %d was removed from the archive.</p>'
+                 '<p><a href="%s%s/thread.html">Back to %s</a></p></div>'
+                 % (self.arch_top(L, base, who), row['num'], esc(base), arch_month_name(row['month']),
+                    arch_month_title(row['month'])), {'X-Wide': '1'})
+
+    def managed(self, lid, page):
+        L = self.get_list(lid)
+        rn = L['real_name'] or L['name']
+        web_page(200, rn, '<div class="card"><h1>%s</h1><p>The settings, members and held messages of this list '
+                 'are managed by its owners in the hosting control panel.</p><p>To reach the owners, write to '
+                 '<span class="addr">%s</span>.</p><p><a href="/mailman/listinfo/%s">About the list</a></p></div>'
+                 % (esc(rn), esc(list_addr(L, '-owner')), esc(L['id'])))
+
+
+def web_render(r):
+    noindex = r.title not in ('Mailing lists',) and 'X-Robots-Tag' not in r.headers
+    html_ = ('<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
+             '<meta name="viewport" content="width=device-width, initial-scale=1">'
+             '<title>%s</title><style>%s</style></head><body><main%s>%s</main></body></html>\n'
+             % (esc(r.title), WEB_CSS, ' class="wide"' if r.headers.pop('X-Wide', '') else '', r.body))
+    headers = {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                                   "frame-ancestors 'none'; base-uri 'none'",
+    }
+    if noindex:
+        headers['X-Robots-Tag'] = 'noindex, nofollow'
+    headers.update(r.headers)
+    return html_.encode('utf-8'), headers
+
+
+def cmd_web(argv):
+    """One HTTP request on stdin/stdout (reqad-mailing-list-web.socket, Accept=yes)."""
+    import socket
+    import http.server
+    reasons = http.server.BaseHTTPRequestHandler.responses
+
+    sock = socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(20)
+    SEND_MODE['defer'] = []
+    rfile = sock.makefile('rb')
+    status, body, headers, method, target = 400, b'', {}, '', ''
+    try:
+        line = rfile.readline(4097).decode('latin-1')
+        parts = line.split()
+        if len(parts) != 3 or not parts[2].startswith('HTTP/'):
+            raise ValueError('bad request line')
+        method, target = parts[0], parts[1]
+        hdrs, n = {}, 0
+        while True:
+            h = rfile.readline(8193).decode('latin-1')
+            if h in ('\r\n', '\n', ''):
+                break
+            n += 1
+            if n > 100 or ':' not in h:
+                raise ValueError('bad headers')
+            k, _, v = h.partition(':')
+            hdrs.setdefault(k.strip().lower(), v.strip())
+        req_body = b''
+        if method == 'POST':
+            try:
+                ln = int(hdrs.get('content-length', '0'))
+            except ValueError:
+                ln = -1
+            if ln < 0 or ln > WEB_BODY_MAX:
+                status, body, headers = 413, b'Too large\n', {'Content-Type': 'text/plain'}
+                raise WebStop()
+            req_body = rfile.read(ln) if ln else b''
+        if method not in ('GET', 'HEAD', 'POST'):
+            status, body, headers = 405, b'Not allowed\n', {'Content-Type': 'text/plain', 'Allow': 'GET, HEAD, POST'}
+            raise WebStop()
+        path, _, query = target.partition('?')
+        w = Web(method, path, query, hdrs, req_body)
+        try:
+            w.run()
+            web_no_list()
+        except WebRaw as r:
+            status, body, headers = r.status, r.body, r.headers
+        except WebReply as r:
+            status = r.status
+            body, headers = web_render(r)
+            if status in (301, 302, 303):
+                body = b''
+                headers = {'Location': r.headers['Location'], 'Cache-Control': 'no-store'}
+                if 'Set-Cookie' in r.headers:
+                    headers['Set-Cookie'] = r.headers['Set-Cookie']
+    except WebStop:
+        pass
+    except ValueError:
+        status, body, headers = 400, b'Bad request\n', {'Content-Type': 'text/plain'}
+    except Exception as e:
+        log('web: %s %r crashed: %r' % (method, target[:200], e))
+        status, body, headers = 500, b'Something went wrong. Please try again later.\n', {'Content-Type': 'text/plain'}
+    out = 'HTTP/1.0 %d %s\r\n' % (status, reasons.get(status, ('',))[0])
+    headers = dict(headers)
+    headers['Content-Length'] = str(len(body))
+    headers['Connection'] = 'close'
+    for k, v in headers.items():
+        for one in (v if isinstance(v, list) else [v]):
+            out += '%s: %s\r\n' % (k, one)
+    out += '\r\n'
+    try:
+        sock.sendall(out.encode('latin-1') + (b'' if method == 'HEAD' else body))
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    sock.close()
+    # the visitor has the page; now the mails it asked for, delivered in the
+    # foreground (see SEND_MODE)
+    mails, SEND_MODE['defer'] = SEND_MODE['defer'], None
+    for env, rcpts, data in mails:
+        sendmail(env, rcpts, data, interactive=True)
+    return 0
+
+
+# ---------------------------------------------------------------- setup / misc
+
+def cmd_init(argv):
+    os.umask(0o007)
+    for d in (BASE, BASE + '/spool', SPOOL, BAD, RETRY, TMP, BASE + '/lists', BASE + '/log'):
+        os.makedirs(d, exist_ok=True)
+    if not os.path.exists(SECRET):
+        fd = os.open(SECRET, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+        os.write(fd, secrets.token_hex(32).encode() + b'\n')
+        os.close(fd)
+    c = db()
+    # sqlite makes the file 0644 & ~umask = 0640; the panel (group reqad) writes too
+    os.chmod(DB, 0o660)
+    v = c.execute('PRAGMA user_version').fetchone()[0]
+    if v < SCHEMA_VERSION:
+        c.executescript(SCHEMA)
+        c.execute('PRAGMA user_version = %d' % SCHEMA_VERSION)
+        log('schema %d -> %d' % (v, SCHEMA_VERSION))
+    # archives with files but no index (written before it existed, restored)
+    for r in c.execute('SELECT id FROM lists ORDER BY id').fetchall():
+        d = arch_dir(r['id'])
+        if os.path.isdir(d) and any(ARCH_FILE_RE.match(f) for f in os.listdir(d)) and not c.execute(
+                'SELECT 1 FROM archive_msgs WHERE list_id = ? LIMIT 1', (r['id'],)).fetchone():
+            try:
+                log('%s: archive indexed (%d messages)' % (r['id'], arch_reindex(c, r['id'])))
+            except Exception as e:
+                log('%s: archive index failed: %r' % (r['id'], e))
+    print('ok schema %d' % SCHEMA_VERSION)
+    return 0
+
+
+def cmd_exim_map(argv):
+    c = db()
+    for r in c.execute('SELECT name, domain FROM lists ORDER BY domain, name'):
+        if NAME_RE.match(r['name']) and DOMAIN_RE.match(r['domain']):
+            print(r['domain'], r['name'])
+    return 0
+
+
+def cmd_token(argv):
+    if len(argv) < 2:
+        return 2
+    print(unsub_token(argv[0], lc_addr(argv[1])))
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 2
+    os.umask(0o007)
+    cmd, argv = sys.argv[1], sys.argv[2:]
+    if cmd in ('run', 'housekeeping'):
+        SEND_MODE['interactive'] = True
+    if cmd == 'deliver':
+        try:
+            return cmd_deliver(argv)
+        except Exception as e:
+            log('deliver crashed: %r' % e)
+            return EX_TEMPFAIL
+    table = {
+        'run': cmd_run, 'housekeeping': cmd_housekeeping, 'init': cmd_init, 'exim-map': cmd_exim_map,
+        'held-approve': lambda a: cmd_held(a, 'approve'),
+        'held-discard': lambda a: cmd_held(a, 'discard'),
+        'held-reject': lambda a: cmd_held(a, 'reject'),
+        'welcome': cmd_welcome, 'goodbye': lambda a: cmd_welcome(a, goodbye=True),
+        'confirm': cmd_confirm, 'unsubscribe': cmd_unsubscribe, 'token': cmd_token,
+        'drop': cmd_drop, 'web': cmd_web, 'archive-import': cmd_archive_import,
+        'archive-reindex': cmd_archive_reindex, 'archive-remove': cmd_archive_remove,
+        'export': cmd_export, 'import-scan': cmd_import_scan, 'import': cmd_import,
+    }
+    if cmd not in table:
+        print('unknown command: %s' % cmd)
+        return 2
+    return table[cmd](argv)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

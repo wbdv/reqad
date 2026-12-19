@@ -62,7 +62,7 @@ function server_status() {
 		'accounts'       => count(account_list($db)),
 		'features'       => array(),
 	);
-	foreach (array('email', 'backup', 'wptoolkit', 'deployments') as $f)
+	foreach (array('email', 'backup', 'wptoolkit', 'app_installer', 'deployments') as $f)
 		$out['features'][$f] = feature_enabled($ini, $f);
 	if (feature_enabled($ini, 'email'))
 		$out['mail_queue'] = mq_count();

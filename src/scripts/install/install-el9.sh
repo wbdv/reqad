@@ -229,6 +229,7 @@ rm -rf csf*
 echo "exe:/usr/sbin/nginx
 exe:/usr/sbin/httpd
 exe:/usr/sbin/mysqld
+exe:/usr/sbin/mariadbd
 exe:/usr/libexec/mysqld
 exe:/usr/bin/redis-server
 exe:/usr/sbin/exim

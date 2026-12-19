@@ -2,8 +2,12 @@
 	/* Accounts & Domains > Resource Usage: every account's CPU, memory and
 	   processes over 24 hours / 7 days / 30 days, busiest first, and the whole
 	   server with what is not any account's (resources_usage(),
-	   app/functions/resources.php). Read-only: an account's own page (with
-	   Stop) is Metrics > Resource usage in its account panel. */
+	   app/functions/resources.php). An account's name opens its own page,
+	   /resources/<user>/ (templates/resources-account.php). */
+	if (isset($reqs[2]) && $reqs[2] !== '') {
+		include('templates/resources-account.php');
+		return;
+	}
 	$ru_range = isset($_GET['range']) && in_array($_GET['range'], array('day', 'week', 'month'), true) ? $_GET['range'] : 'day';
 	$ru = resources_usage($ru_range)['data'];
 	$ru_panel = function_exists('ap_ticket') && function_exists('ap_account_map');
@@ -71,7 +75,8 @@
 	#ru-page tr.ru-kind td { background: rgba(98,105,118,.03); font-size: .85rem; }
 	#ru-page tr.ru-kind td:first-child { padding-left: 2.6rem; color: #656d77; }
 	#ru-page tr.ru-acct { cursor: pointer; }
-	#ru-page tr.ru-acct .ru-chev { display: inline-block; width: 1rem; color: #9aa0ac; transition: transform .15s; }
+	#ru-page tr.ru-acct .ru-chev { display: inline-block; position: relative; width: 1rem; height: 1rem; vertical-align: -.15em; transition: transform .15s; }
+	#ru-page tr.ru-acct .ru-chev.has::before { content: ""; position: absolute; left: 50%; top: 50%; width: .4rem; height: .4rem; border-right: 1.5px solid #9aa0ac; border-bottom: 1.5px solid #9aa0ac; transform: translate(-65%, -50%) rotate(-45deg); }
 	#ru-page tr.ru-acct.open .ru-chev { transform: rotate(90deg); }
 	#ru-page tr[hidden] { display: none; }
 	#ru-page .ru-ev { display: inline-block; margin: 1px 4px 1px 0; }
@@ -156,7 +161,7 @@
 				<tbody class="ru-grp" data-user="<?=h($a['user'])?>" data-plan="<?=h(strtolower($a['package']))?>" data-cpu="<?=h($a['cpu'])?>" data-cpumax="<?=h($a['cpu_max'])?>"
 				       data-mem="<?=h($a['mem'])?>" data-memmax="<?=h($a['mem_max'])?>" data-pr="<?=(int)$a['pr_max']?>" data-wk="<?=$wtop !== '' ? (int)$wk[$wtop] : 0?>">
 					<tr class="ru-acct" data-k="<?=h($keys)?>" data-u="<?=h($a['user'])?>" tabindex="0" aria-expanded="false">
-						<td><span class="ru-chev" aria-hidden="true"><?=$kinds ? '&rsaquo;' : ''?></span><a href="/account/<?=h($a['user'])?>"><b><?=h($a['user'])?></b></a> <span class="text-muted ms-1"><?=h($a['domain'])?></span></td>
+						<td><span class="ru-chev<?=$kinds ? ' has' : ''?>" aria-hidden="true"></span><a href="/resources/<?=h($a['user'])?>/" title="Its usage over 24 or 48 hours: how much of the server it takes, whether it needs more"><b><?=h($a['user'])?></b></a> <span class="text-muted ms-1"><?=h($a['domain'])?></span></td>
 <?php if ($ru_plans): ?>
 						<td><?=$a['package'] !== '' ? '<span class="badge bg-azure-lt border">'.h($a['package']).'</span>' : '<span class="text-muted">-</span>'?></td>
 <?php endif; ?>

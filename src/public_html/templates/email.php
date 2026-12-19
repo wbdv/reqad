@@ -113,9 +113,9 @@
                     <h3 class="card-title m-0"><?=h($svc['label']);?></h3>
                     <span class="ms-auto">
                       <?php if ($svc['active']) { ?>
-                        <span class="badge bg-success sm">running</span>
+                        <span class="badge border bg-green-lt">running</span>
                       <?php } else { ?>
-                        <span class="badge bg-error sm">stopped</span><?=doc_hint('email#stopped', 'How to start it again');?>
+                        <span class="badge border bg-red-lt">stopped</span><?=doc_hint('email#stopped', 'How to start it again');?>
                       <?php } ?>
                     </span>
                   </div>
@@ -140,14 +140,14 @@
                           else                                 { $dl = 'unknown';         $db_ = 'bg-red-lt'; }
                     ?>
                     <dt>Local delivery</dt>
-                    <dd><span class="badge <?=h($db_);?>" title="<?=h($tr !== '' ? 'virtual_user transport = '.$tr : 'virtual_user router has no transport');?>"><?=h($dl);?></span><?php
+                    <dd><span class="badge border <?=h($db_);?>" title="<?=h($tr !== '' ? 'virtual_user transport = '.$tr : 'virtual_user router has no transport');?>"><?=h($dl);?></span><?php
                       if ($tr === 'virtual_users_trans') echo doc_hint('email#lmtp', 'How to switch to Dovecot LMTP');
                       else if ($tr !== 'dovecot_lmtp')   echo doc_hint('email#delivery', 'How to fix local delivery');
                     ?></dd>
                     <?php } ?>
                     <?php if ($svc['which'] == 'dovecot') { ?>
                     <dt>Full-text search</dt>
-                    <dd><span class="badge <?=h($fts['badge']);?>"><?=h($fts['label']);?></span><?php if ($fts['state'] !== 'enabled') echo doc_hint('email-search#enable', 'How to turn on full-text search');?></dd>
+                    <dd><span class="badge border <?=h($fts['badge']);?>"><?=h($fts['label']);?></span><?php if ($fts['state'] !== 'enabled') echo doc_hint('email-search#enable', 'How to turn on full-text search');?></dd>
                     <?php } ?>
                   </dl>
                 </div>
@@ -172,11 +172,11 @@
                     <h3 class="card-title m-0">SpamAssassin</h3>
                     <span class="ms-auto">
                       <?php if (!$sa['installed']) { ?>
-                        <span class="badge bg-red-lt">not installed</span><?=doc_hint('email#spamassassin', 'How to install SpamAssassin');?>
+                        <span class="badge border bg-red-lt">not installed</span><?=doc_hint('email#spamassassin', 'How to install SpamAssassin');?>
                       <?php } elseif ($spamd['active']) { ?>
-                        <span class="badge bg-success sm" title="Port: <?=h($spamd['ports']);?>">running</span>
+                        <span class="badge border bg-green-lt" title="Port: <?=h($spamd['ports']);?>">running</span>
                       <?php } else { ?>
-                        <span class="badge bg-error sm">stopped</span><?=doc_hint('email#stopped', 'How to start it again');?>
+                        <span class="badge border bg-red-lt">stopped</span><?=doc_hint('email#stopped', 'How to start it again');?>
                       <?php } ?>
                     </span>
                   </div>
@@ -196,7 +196,7 @@
                         echo doc_hint('email#sa-rules', 'How to update the rules');
                     ?></dd>
                     <dt>Bayes</dt>
-                    <dd><span class="badge <?=($sa['use_bayes'] ? 'bg-green-lt' : 'bg-yellow-lt');?>"><?=($sa['use_bayes'] ? 'Enabled' : 'Disabled');?></span></dd>
+                    <dd><span class="badge border <?=($sa['use_bayes'] ? 'bg-green-lt' : 'bg-yellow-lt');?>"><?=($sa['use_bayes'] ? 'Enabled' : 'Disabled');?></span></dd>
                   </dl>
                   <?php } else { ?>
                     <p class="text-muted mb-0">SpamAssassin is not installed — inbound mail is accepted without being scored.</p>
@@ -225,11 +225,11 @@
                     <h3 class="card-title m-0">ClamAV</h3>
                     <span class="ms-auto">
                       <?php if (!$clam['installed']) { ?>
-                        <span class="badge bg-red-lt">not installed</span><?=doc_hint('email#clamav', 'How to install ClamAV');?>
+                        <span class="badge border bg-red-lt">not installed</span><?=doc_hint('email#clamav', 'How to install ClamAV');?>
                       <?php } elseif ($clamd['active']) { ?>
-                        <span class="badge bg-success sm">running</span>
+                        <span class="badge border bg-green-lt">running</span>
                       <?php } else { ?>
-                        <span class="badge bg-error sm">stopped</span><?=doc_hint('email#stopped', 'How to start it again');?>
+                        <span class="badge border bg-red-lt">stopped</span><?=doc_hint('email#stopped', 'How to start it again');?>
                       <?php } ?>
                     </span>
                   </div>
@@ -251,9 +251,9 @@
                       if      ($clam['exim_mode'] === 'deny') { $vbadge = 'bg-green-lt';  $vlabel = 'rejecting infected'; }
                       else if ($clam['exim_mode'] === 'tag')  { $vbadge = 'bg-blue-lt';   $vlabel = 'tagging only'; }
                       else                                    { $vbadge = 'bg-yellow-lt'; $vlabel = 'not wired into exim'; }
-                    ?><span class="badge <?=$vbadge;?>"><?=$vlabel;?></span><?php if ($clam['exim_mode'] === 'disabled') echo doc_hint('email#clamav-scanning', 'What the scanning modes do');?></dd>
+                    ?><span class="badge border <?=$vbadge;?>"><?=$vlabel;?></span><?php if ($clam['exim_mode'] === 'disabled') echo doc_hint('email#clamav-scanning', 'What the scanning modes do');?></dd>
                     <dt>Extra databases</dt>
-                    <dd><?php if ($clam['third_party'] === 0) { ?><span class="badge bg-yellow-lt ms-1">official only</span><?php } else { ?><span class="badge bg-green-lt ms-1" title="<?php foreach ($clam['feeds'] as $f) echo h($f['name']).' ';?>">Yes</span><?php } ?></dd>
+                    <dd><?php if ($clam['third_party'] === 0) { ?><span class="badge border bg-yellow-lt ms-1">official only</span><?php } else { ?><span class="badge border bg-green-lt ms-1" title="<?php foreach ($clam['feeds'] as $f) echo h($f['name']).' ';?>">Yes</span><?php } ?></dd>
                   </dl>
                   <?php } else { ?>
                     <p class="text-muted mb-0">ClamAV is not installed &mdash; mail is delivered without being scanned for malware.</p>
@@ -288,9 +288,9 @@
                     <h3 class="card-title m-0">Roundcube</h3>
                     <span class="ms-auto">
                       <?php if ($rcube['installed']) { ?>
-                        <span class="badge bg-green-lt">installed</span>
+                        <span class="badge border bg-green-lt">installed</span>
                       <?php } else { ?>
-                        <span class="badge bg-red-lt">not installed</span>
+                        <span class="badge border bg-red-lt">not installed</span>
                       <?php } ?>
                     </span>
                   </div>
@@ -305,7 +305,7 @@
                         <?php /* a plugin listed in config.inc.php whose directory is gone
                                  stops Roundcube from starting, so flag it rather than
                                  listing it as though it were fine */ ?>
-                        <span class="badge <?=($p['present'] ? 'bg-blue-lt' : 'bg-red-lt');?> me-1 mb-1"><?=h($p['name']);?><?=($p['present'] ? '' : ' — missing');?></span><?php if (!$p['present']) echo doc_hint('email#roundcube-plugin', 'How to fix a missing plugin');?>
+                        <span class="badge border <?=($p['present'] ? 'bg-blue-lt' : 'bg-red-lt');?> me-1 mb-1"><?=h($p['name']);?><?=($p['present'] ? '' : ' — missing');?></span><?php if (!$p['present']) echo doc_hint('email#roundcube-plugin', 'How to fix a missing plugin');?>
                       <?php } ?>
                     </div>
                     <?php } ?>
@@ -589,7 +589,7 @@ jQuery(function ($) {
 					'<td class="mq-rcpt" title="' + esc(rcpt) + '">' + esc(rcpt) + '</td>' +
 					'<td class="mq-subject d-none d-xl-table-cell" title="' + esc(r.subject || '') + '">' +
 						(r.subject ? esc(trunc(r.subject, SUBJECT_MAX)) : '<span class="text-muted">(none)</span>') + '</td>' +
-					'<td>' + (r.frozen ? '<span class="badge bg-blue-lt">Frozen</span>' : '<span class="badge bg-yellow-lt">Queued</span>') + '</td>' +
+					'<td>' + (r.frozen ? '<span class="badge border bg-blue-lt">Frozen</span>' : '<span class="badge border bg-yellow-lt">Queued</span>') + '</td>' +
 					'<td class="mq-row-actions text-end text-nowrap">' + actions + '</td>'
 				)
 				.appendTo(tb);

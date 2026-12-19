@@ -51,9 +51,14 @@ if [ ! -f "$CONF" ]; then
 fi
 
 # ── 1. the config ───────────────────────────────────────────────────────────
+# The walk of every home below ran on every update; once it has run with the
+# right separator in place there is nothing left for it to find.
+MARK=/var/lib/reqad/update-done/imap-separator-subscriptions
+changed=0
 if ! grep -qE '^[[:space:]]*separator[[:space:]]*=[[:space:]]*/' "$CONF"; then
     echo "Separator already correct in $CONF."
 else
+    changed=1
     cp -a "$CONF" "$CONF.bak-$STAMP"
     sed -i 's|^\([[:space:]]*\)separator[[:space:]]*=[[:space:]]*/[[:space:]]*$|\1separator = .|' "$CONF"
 
@@ -82,6 +87,10 @@ if [ -n "$eff" ] && [ "$eff" != "." ]; then
 fi
 
 # ── 2. subscriptions written while '/' was the separator ────────────────────
+if [ "$changed" = 0 ] && [ -f "$MARK" ]; then
+    echo "Subscriptions were already repaired."
+    exit 0
+fi
 # Line 1 is the "V<TAB>2" version header and blank lines are structural; only
 # name lines are rewritten.
 # Dovecot writes this file in two formats, and they must be treated
@@ -117,6 +126,7 @@ while IFS= read -r f; do
 done < <(find /home -maxdepth 5 -name subscriptions -type f 2>/dev/null)
 
 echo "Repaired $fixed subscriptions file(s)."
+mkdir -p -m 0700 "${MARK%/*}" && touch "$MARK"
 echo
 echo "Mail clients cache the separator, so each one needs a resync before the"
 echo "folder list is right again: in most clients toggling the account off and"

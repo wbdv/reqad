@@ -15,8 +15,14 @@
 #      update_hostname_cert.sh and rename_hostname.sh, which edit the whole
 #      file. It serves only /webmail/ (the login rate limit of
 #      setup_webmail_guard.sh included when its zone exists); / goes to
-#      /webmail/, anything else is 404. No `location / {` on purpose: the
+#      /webmail/, anything else is 404. With the account panel add-on's
+#      Webmail Home (reqad-account writes /etc/reqad/webmail-home.conf and
+#      runs this script again) that file is included instead of those two:
+#      / and the rest are then the mailbox owners' own pages in front of
+#      Roundcube (sign-in, tools), served by the account panel's FPM. No `location / {` on purpose: the
 #      scripts that edit the panel's own `location /` must not find it.
+#      /cpsess<token>/... (bookmarks of session paths of the webmail moved
+#      mailboxes used before) goes to / (the sign-in) instead of a 404.
 #      Other servers of the file lose their listen on 2096 (one left with
 #      none is removed): nginx would answer with the first of them, and the
 #      2087 redirect below would then loop.
@@ -32,6 +38,11 @@
 #
 # The panel finds out whether webmail has its port from the marker in the
 # vhost (webmail_port_ready() in app/functions/emails.php).
+#
+# A server without email (email=1 missing from server-software.ini, the same
+# rule as the panel's feature_enabled()) has no webmail at all: the 2096
+# server is taken out, 2087's /webmail/ (and 2083's) answer 404, and 2096 is
+# closed in csf. The next run after email is turned on puts it all back.
 #
 # Runs on every update (post-install, after setup_webmail_guard.sh).
 # Idempotent; backs up changed files to /var/lib/reqad/vhost-backups/ and
@@ -60,12 +71,22 @@ RC=$R/roundcubemail/public_html
 CONF_DIR=/etc/reqad/conf.d
 NGINX_CONF=/etc/reqad/nginx.conf
 GUARD_ZONE=$CONF_DIR/00-reqad-webmail.conf
+# Webmail Home (reqad-account): its locations for this port, outside conf.d
+# (it is included in the 2096 server only, never on its own)
+WM_HOME_CONF=/etc/reqad/webmail-home.conf
 ACCT_CONF=$CONF_DIR/reqad-account.conf
 ACCT_SETUP=/usr/local/reqad-account/setup
 BACKUP_DIR=/var/lib/reqad/vhost-backups/webmail-port-$(date +%Y%m%d%H%M%S)
+INI=$R/etc/server-software.ini
 say() { echo "webmail port: $*"; }
 
 [ -d "$CONF_DIR" ] || { say "no $CONF_DIR, nothing to do"; exit 0; }
+# no email on this server: no webmail either (the panel hides email unless
+# email=1, so a missing line means off too)
+if [ "$MODE" = install ] && [ -f "$INI" ] \
+   && [ "$(grep -oP '^email[[:space:]]*=[[:space:]]*\K[^[:space:]]*' "$INI" | tail -1)" != 1 ]; then
+    MODE=off
+fi
 if [ "$MODE" = install ] && [ ! -f "$RC/index.php" ]; then
     say "Roundcube is not installed ($RC), nothing to do"
     exit 0
@@ -85,22 +106,26 @@ grep -qs '# reqad-webmail-port BEGIN' $VHOSTS && was_ready=1
 
 LIMIT=0
 grep -qs 'zone=reqad_webmail_login' "$GUARD_ZONE" && LIMIT=1
+WM_HOME=''
+[ -f "$WM_HOME_CONF" ] && [ -f /usr/local/reqad-account/public/index.php ] && WM_HOME=$WM_HOME_CONF
 
 # the account panel's /webmail/: only when its version has the redirect
+# (turning it off needs no template: the 404 location is written here)
 ACCT=''
-if [ -f "$ACCT_CONF" ] && [ -f "$ACCT_SETUP/nginx-webmail-redirect.conf.in" ] && [ -f "$ACCT_SETUP/nginx-webmail.conf.in" ] \
-   && grep -q 'location /webmail/' "$ACCT_CONF"; then
-    ACCT=$ACCT_CONF
+if [ -f "$ACCT_CONF" ] && grep -q 'location /webmail/' "$ACCT_CONF"; then
+    if [ "$MODE" = off ] || { [ -f "$ACCT_SETUP/nginx-webmail-redirect.conf.in" ] && [ -f "$ACCT_SETUP/nginx-webmail.conf.in" ]; }; then
+        ACCT=$ACCT_CONF
+    fi
 fi
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-python3 - "$TMP" "$MODE" "$PORT" "$LIMIT" "$R" "$ACCT_SETUP" "$ACCT" $VHOSTS <<'PY'
+python3 - "$TMP" "$MODE" "$PORT" "$LIMIT" "$R" "$ACCT_SETUP" "$ACCT" "$WM_HOME" $VHOSTS <<'PY'
 import os, re, sys
 
-tmp, mode, port, limit, R, acct_setup, acct = sys.argv[1:8]
-vhosts = sys.argv[8:]
+tmp, mode, port, limit, R, acct_setup, acct, wm_home = sys.argv[1:9]
+vhosts = sys.argv[9:]
 RC = R + '/roundcubemail/public_html'
 BEGIN = '# reqad-webmail-port BEGIN'
 END = '# reqad-webmail-port END'
@@ -195,6 +220,13 @@ def full_location(ind):
     ]
     return [(ind + r) if r else '' for r in rows]
 
+def off_location(ind):
+    return [ind + MARK + ' webmail is off: this server has no email (email=1 not in server-software.ini);',
+            ind + MARK + ' scripts/update/setup_webmail_port.sh serves it again once email is on.',
+            ind + 'location /webmail/ {',
+            ind + '    return 404;',
+            ind + '}']
+
 def redirect_location(ind):
     return [ind + MARK + ' webmail is served on port %s (scripts/update/setup_webmail_port.sh);' % port,
             ind + MARK + ' 307 keeps a POST (the auto-login ticket) on the way there.',
@@ -225,17 +257,29 @@ def webmail_server(lines, s, e):
             '    # relative redirects, so they keep the port (port_in_redirect is off)',
             '    absolute_redirect off;',
             '',
-            '    location = / {',
-            '        return 302 /webmail/;',
-            '    }',
             '    location = /webmail {',
             '        return 301 /webmail/;',
-            '    }']
-    out += full_location('    ')
-    out += ['    location ^~ / {',
-            '        return 404;',
             '    }',
-            '}',
+            '    # bookmarks of session paths (/cpsess<token>/...) left from a webmail',
+            '    # this server\'s mailboxes used before they moved here: the sign-in page',
+            '    # instead of a 404 (^~ and longer than any "/" location, so it wins)',
+            '    location ^~ /cpsess {',
+            '        return 302 /;',
+            '    }']
+    if wm_home:
+        out += ['    # Webmail Home (reqad-account): sign-in and the mailbox tools in front',
+                '    # of Roundcube; /webmail/ below stays Roundcube',
+                '    include %s;' % wm_home]
+    else:
+        out += ['    location = / {',
+                '        return 302 /webmail/;',
+                '    }']
+    out += full_location('    ')
+    if not wm_home:
+        out += ['    location ^~ / {',
+                '        return 404;',
+                '    }']
+    out += ['}',
             END]
     return out
 
@@ -294,7 +338,7 @@ def panel(path):
     if loc:
         m = re.match(r'^(\s*)', lines[loc[0]])
         ind = m.group(1) or ind
-    new_loc = redirect_location(ind) if mode == 'install' else full_location(ind)
+    new_loc = {'install': redirect_location, 'off': off_location}.get(mode, full_location)(ind)
     if loc:
         lines[loc[0]:loc[1] + 1] = new_loc
     else:
@@ -313,19 +357,27 @@ def account(path):
     Roundcube location (remove), from reqad-account's templates."""
     old = open(path).read()
     lines = old.split('\n')
-    name = 'nginx-webmail-redirect.conf.in' if mode == 'install' else 'nginx-webmail.conf.in'
-    tpl = open(os.path.join(acct_setup, name)).read().replace('@REQAD@', R).split('\n')
-    k = next((i for i, l in enumerate(tpl) if re.match(r'^\s*location\s+/webmail/', l)), None)
-    if k is None:
-        return old, None
-    j = block_end(tpl, k)
-    want = tpl[k:j + 1]
+    if mode == 'off':
+        want = None
+    else:
+        name = 'nginx-webmail-redirect.conf.in' if mode == 'install' else 'nginx-webmail.conf.in'
+        tpl = open(os.path.join(acct_setup, name)).read().replace('@REQAD@', R).split('\n')
+        k = next((i for i, l in enumerate(tpl) if re.match(r'^\s*location\s+/webmail/', l)), None)
+        if k is None:
+            return old, None
+        j = block_end(tpl, k)
+        want = tpl[k:j + 1]
     for i, l in enumerate(lines):
         if re.match(r'^\s*location\s+/webmail/?\s*\{', l):
             e = block_end(lines, i)
             if e is None:
                 return old, None
-            lines[i:e + 1] = want
+            a = i
+            while a > 0 and lines[a - 1].strip().startswith(MARK):
+                a -= 1
+            if want is None:
+                want = off_location(re.match(r'^(\s*)', l).group(1))
+            lines[a:e + 1] = want
             return old, '\n'.join(lines)
     return old, None
 
@@ -371,7 +423,11 @@ csf_port() {    # csf_port add|del
 
 CHANGED=$(ls -A "$TMP")
 if [ -z "$CHANGED" ]; then
-    if [ "$MODE" = install ]; then say "webmail is on port $PORT already"; else say "webmail is not on a port of its own, nothing to do"; fi
+    case "$MODE" in
+        install) say "webmail is on port $PORT already" ;;
+        off)     say "email is off on this server, webmail is off already" ;;
+        *)       say "webmail is not on a port of its own, nothing to do" ;;
+    esac
 elif [ $DRY = 1 ]; then
     for n in $CHANGED; do
         f="$CONF_DIR/$n"
@@ -386,8 +442,11 @@ else
     done
     if nginx -t -c "$NGINX_CONF" >/dev/null 2>&1; then
         systemctl reload reqad
-        if [ "$MODE" = install ]; then say "webmail is on https://$(hostname):$PORT/webmail/ now (backup in $BACKUP_DIR)"
-        else say "webmail is back on the panel's port (backup in $BACKUP_DIR)"; fi
+        case "$MODE" in
+            install) say "webmail is on https://$(hostname):$PORT/webmail/ now (backup in $BACKUP_DIR)" ;;
+            off)     say "email is off on this server: webmail turned off, /webmail/ answers 404 (backup in $BACKUP_DIR)" ;;
+            *)       say "webmail is back on the panel's port (backup in $BACKUP_DIR)" ;;
+        esac
     else
         say "nginx -t failed - putting the previous config back"
         nginx -t -c "$NGINX_CONF" 2>&1 | tail -5

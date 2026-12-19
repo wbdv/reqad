@@ -20,7 +20,7 @@ if (!valid_backup_date($date))                       $errmsg = 'Invalid backup d
 elseif (!valid_username($user))                      $errmsg = 'Invalid account.';
 elseif (!in_array($mode, array('account','public_html','database'), true))
                                                      $errmsg = 'Choose what to restore.';
-elseif ($mode === 'database' && !valid_mysql_identifier($dbn))
+elseif ($mode === 'database' && !valid_mysql_db_name($dbn))
                                                      $errmsg = 'Invalid database name.';
 elseif ($mode === 'database' && !in_array(database_owner($dbn), array('', $user), true))
                                                      $errmsg = 'That database belongs to '.database_owner($dbn).', not '.$user.'.';
@@ -44,6 +44,8 @@ if ($errmsg === '') {
 	     . ($mode === 'database' ? ' --db '.escapeshellarg($dbn) : '')
 	     . ($mode === 'public_html' && isset($_POST['replace']) ? ' --replace' : '')
 	     . ($mode === 'database'    && isset($_POST['drop'])    ? ' --drop'    : '')
+	     /* fetched into the local backup folder the admin chose (a disk of its own), not the panel's */
+	     . (backup_local_dir() !== BACKUP_LOCAL_DIR && backup_local_dir_error() === '' ? ' --work-dir '.escapeshellarg(backup_local_dir()) : '')
 	     . ' --token ' . $token
 	     . ' >> /usr/local/reqad/log/restore_remote.log 2>&1 &';
 	shell_exec('nohup '.$cmd);

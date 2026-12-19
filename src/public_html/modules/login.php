@@ -161,7 +161,7 @@ if (preg_match('#^/login/passkey/?$#', $path)) {
     if ($_SERVER['REQUEST_METHOD'] !== 'POST' || $posted_nonce === '' || !hash_equals($login_nonce, $posted_nonce))
         $jfail('The login form expired. Please reload the page.');
     if (!auth_ready() || auth_rp_id() === '')
-        $jfail('Passkeys need the panel to be opened by its hostname.');
+        $jfail(!auth_ready() ? auth_not_ready_message() : 'Passkeys need the panel to be opened by its hostname.');
     if (!auth_passkeys_on())
         $jfail('Passkey login is turned off.');
     if (($left = auth_ip_locked($ip)) > 0)
@@ -192,7 +192,7 @@ if (preg_match('#^/login/passkey/?$#', $path)) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $posted_nonce = isset($_POST['lc']) && is_string($_POST['lc']) ? $_POST['lc'] : '';
     if (!auth_ready()) {
-        $login_error = 'The login tables are missing - run the Reqad update (database 1037).';
+        $login_error = auth_not_ready_message();
     } elseif ($posted_nonce === '' || !hash_equals($login_nonce, $posted_nonce)) {
         $login_error = 'The login form expired. Please try again.';
     } elseif (($left = auth_ip_locked($ip)) > 0) {
@@ -261,8 +261,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (is_array($r)) {
                 auth_session_activate($s, false, true);      // password just typed: sudo as usual
                 // the code arrived, so the address works: same as "Send a test code"
-                if ($p['email'] !== '' && auth_setting('auth-email-verified', '') !== $p['email']) {
-                    auth_setting_put('auth-email-verified', $p['email']);
+                if ($p['email'] !== '' && !auth_email_is_confirmed($p)) {
+                    auth_email_confirm($p['id'], $p['email']);
                     auth_log_event('email_verified', $p['email'].' (login code)', (int)$p['id'], $p['username']);
                 }
                 login_finish($p, 'password + email code', false, false);

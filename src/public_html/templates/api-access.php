@@ -134,7 +134,7 @@
 				<tr<?=$t['state'] !== 'active' ? ' class="text-muted"' : ''?>>
 					<td><?=h($t['name'])?><?php if ($t['created_by'] !== ''): ?><span class="set-hint mt-0">by <?=h($t['created_by'])?>, <?=h($api_time($t['created']))?></span><?php endif; ?></td>
 					<td><code><?=h($t['prefix'])?>&hellip;</code></td>
-					<td><?=$t['account'] !== '' ? '<span class="badge border bg-blue-lt">'.h($t['account']).'</span>' : 'Whole server'?></td>
+					<td><?=api_token_reseller($t) !== '' ? '<span class="badge border bg-purple-lt">reseller '.h(api_token_reseller($t)).'</span>' : ($t['account'] !== '' ? '<span class="badge border bg-blue-lt">'.h($t['account']).'</span>' : 'Whole server')?></td>
 					<td><?php foreach (api_token_scopes($t) as $s): ?><span class="badge border <?=$api_perm_badge[$s]?> me-1"><?=h($s)?></span><?php endforeach; ?></td>
 					<td><?=$t['allow_ips'] !== '' ? h(str_replace(',', ', ', $t['allow_ips'])) : '<span class="text-muted">anywhere</span>'?></td>
 					<td><?php if ($t['state'] === 'expired'): ?><span class="badge border bg-red-lt">expired</span><?php else: ?><?=(int)$t['expires'] ? h(date('Y-m-d', (int)$t['expires'])) : 'never'?><?php endif; ?></td>
@@ -221,17 +221,32 @@
 							<label class="form-label" for="api-account">For</label>
 							<select class="form-select" id="api-account" name="account">
 								<option value="">The whole server</option>
+<?php $api_resellers = function_exists('reseller_enabled') && reseller_enabled()
+	? array_filter(reseller_list(), function ($r) { return !empty($r['api']); }) : array(); ?>
+<?php if ($api_resellers): ?>
+								<optgroup label="Resellers">
+<?php foreach ($api_resellers as $ru => $rr): ?>
+									<option value="reseller:<?=h($ru)?>">Reseller <?=h($ru)?> (<?=h($rr['domain'])?>)</option>
+<?php endforeach; ?>
+								</optgroup>
+								<optgroup label="Accounts">
+<?php endif; ?>
 <?php foreach (account_list($db) as $a): ?>
 								<option value="<?=h($a['user'])?>">Account <?=h($a['user'])?> (<?=h($a['domain'])?>)</option>
 <?php endforeach; ?>
+<?php if ($api_resellers): ?>
+								</optgroup>
+<?php endif; ?>
 							</select>
-							<small class="form-hint">A token for one account sees and changes only what that account owns, and cannot create or delete accounts.</small>
+							<small class="form-hint">A token for one account sees and changes only what that account owns, and cannot create or delete accounts.<?php if ($api_resellers): ?>
+								A reseller's token manages the accounts it owns as its reseller panel does, and acts inside one of them with the header <code>X-Reqad-Account: &lt;user&gt;</code>.
+								It is answered only at <code><?=h(api_reseller_url())?></code> and only from the addresses below. Resellers listed: those with API access in their privileges (they can also make their own tokens in their panel).<?php endif; ?></small>
 						</div>
 						<div class="mb-3">
 							<label class="form-label">Permissions</label>
-							<label class="form-check"><input class="form-check-input" type="checkbox" checked disabled><span class="form-check-label">Read <span class="text-muted perm-hint" data-server="status, accounts, databases, mailboxes, mail queue, logs, health, WordPress" data-account="its databases, mailboxes and WordPress sites, web and PHP logs, health">- status, accounts, databases, mailboxes, mail queue, logs, health, WordPress</span></span></label>
-							<label class="form-check"><input class="form-check-input" type="checkbox" name="perm_write" value="1"><span class="form-check-label">Create and change <span class="text-muted perm-hint" data-server="accounts, databases, mailboxes, WordPress updates, service restarts, deploys" data-account="its password and PHP version, databases, mailboxes, WordPress updates, deploys">- accounts, databases, mailboxes, WordPress updates, service restarts, deploys</span></span></label>
-							<label class="form-check mb-0"><input class="form-check-input" type="checkbox" name="perm_delete" value="1"><span class="form-check-label">Delete <span class="text-muted perm-hint" data-server="accounts, databases, mailboxes, queued mail" data-account="databases, mailboxes">- accounts, databases, mailboxes, queued mail</span></span></label>
+							<label class="form-check"><input class="form-check-input" type="checkbox" checked disabled><span class="form-check-label">Read <span class="text-muted perm-hint" data-server="status, accounts, databases, mailboxes, mail queue, logs, health, WordPress" data-account="its databases, mailboxes and WordPress sites, web and PHP logs, health" data-reseller="its accounts and packages; inside one of them what that account's own token reads">- status, accounts, databases, mailboxes, mail queue, logs, health, WordPress</span></span></label>
+							<label class="form-check"><input class="form-check-input" type="checkbox" name="perm_write" value="1"><span class="form-check-label">Create and change <span class="text-muted perm-hint" data-server="accounts, databases, mailboxes, WordPress updates, service restarts, deploys" data-account="its password and PHP version, databases, mailboxes, WordPress updates, deploys" data-reseller="its accounts: create, password, PHP, package, suspend; inside one of them what that account's own token changes">- accounts, databases, mailboxes, WordPress updates, service restarts, deploys</span></span></label>
+							<label class="form-check mb-0"><input class="form-check-input" type="checkbox" name="perm_delete" value="1"><span class="form-check-label">Delete <span class="text-muted perm-hint" data-server="accounts, databases, mailboxes, queued mail" data-account="databases, mailboxes" data-reseller="its accounts; inside one of them databases, mailboxes, DNS records">- accounts, databases, mailboxes, queued mail</span></span></label>
 						</div>
 						<div class="row">
 							<div class="col-sm-5 mb-3">
@@ -245,7 +260,7 @@
 							<div class="col-sm-7 mb-3">
 								<label class="form-label" for="api-ips">Allowed from</label>
 								<input type="text" class="form-control" id="api-ips" name="allow_ips" maxlength="500" placeholder="any address">
-								<small class="form-hint">Optional: addresses or networks, comma separated - e.g. 203.0.113.7, 198.51.100.0/24.</small>
+								<small class="form-hint" id="api-ips-hint" data-server="Optional: addresses or networks, comma separated - e.g. 203.0.113.7, 198.51.100.0/24." data-reseller="Required for a reseller: the single address(es) its scripts call from, comma separated.">Optional: addresses or networks, comma separated - e.g. 203.0.113.7, 198.51.100.0/24.</small>
 							</div>
 						</div>
 					</div>
@@ -292,10 +307,14 @@
 	/* New token: the permission lines say what they cover for the chosen "For" */
 	var forSel = document.getElementById('api-account');
 	var permHints = function () {
-		var acct = forSel && forSel.value !== '';
+		var v = forSel ? forSel.value : '';
+		var which = v === '' ? 'data-server' : (v.indexOf('reseller:') === 0 ? 'data-reseller' : 'data-account');
 		document.querySelectorAll('#modal-api-token .perm-hint').forEach(function (h) {
-			h.textContent = '- ' + h.getAttribute(acct ? 'data-account' : 'data-server');
+			h.textContent = '- ' + h.getAttribute(which);
 		});
+		var rs = which === 'data-reseller', ipIn = document.getElementById('api-ips'), ipHint = document.getElementById('api-ips-hint');
+		if (ipIn) { ipIn.required = rs; ipIn.placeholder = rs ? 'e.g. 203.0.113.7' : 'any address'; }
+		if (ipHint) ipHint.textContent = ipHint.getAttribute(rs ? 'data-reseller' : 'data-server');
 	};
 	if (forSel) forSel.addEventListener('change', permHints);
 	document.getElementById('modal-api-token').addEventListener('show.bs.modal', permHints);

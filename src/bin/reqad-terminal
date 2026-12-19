@@ -1,0 +1,523 @@
+#!/usr/libexec/platform-python -I
+"""
+The server panel's terminal (2087 Terminal page): one browser terminal, as
+root or as a hosting account. Replaces wetty (a Node.js app that ran all the
+time and took the shell user from one shared file).
+
+Two commands, both as root:
+
+  reqad-terminal ticket --user U [--cols N --rows N --session ID --idle S --by NAME]
+      The panel (sudo, ajax-terminal-open) asks for a single-use ticket for
+      one connection. Checks the user (root only while root_access is on; else
+      an account in the accounts table with a shell), leaves the ticket in
+      /run/reqad-term/tickets/<sha256 of it> (root 0600, 60 s) and prints it.
+      --session = the admin's panel session (web login), which the terminal
+      then follows: logging out, being signed out or going idle ends it.
+      With basic auth there is no session; nginx checked the password on the
+      WebSocket request itself.
+
+  reqad-terminal serve
+      systemd starts one per connection (reqad-panel-term.socket, Accept=yes,
+      the connection on stdin). nginx passes it the panel's
+      wss://<host>:2087/terminal/ws?t=<ticket>, from inside `location /`, so
+      the panel's login (auth_request or basic auth) covers it. It checks
+      Origin against Host, takes the ticket (deleted at once), checks the
+      session, starts the shell with su on a new pseudo-terminal (a PAM
+      session: an account lands in its own user slice and limits) and copies
+      bytes both ways until the shell ends, the browser goes or the session
+      ends (checked every 30 seconds).
+
+Which shell (as the old wetty entrypoint did): root gets bash; an account gets
+bash (accounts often have /sbin/nologin), its sandbox when its login shell is
+reqad-jailshell or root_access is off on this server, and no terminal when it
+is SFTP-only.
+
+Messages from the browser: text frames "0<input>" and "1{"cols":..,"rows":..}".
+To the browser: binary frames with the output. Close codes: 1000 the shell
+ended, 4001 panel session over, 4002 too many terminals, 4003 refused,
+4004 no shell access.
+
+The same design as the account panel's terminal (reqad-account
+libexec/terminal), kept separate: that one is a premium add-on and never
+opens root. Python 3.6 (EL8's platform-python): standard library only.
+"""
+
+import base64
+import errno
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import pty
+import pwd
+import re
+import select
+import signal
+import socket
+import sqlite3
+import struct
+import sys
+import termios
+import time
+
+RUN = '/run/reqad-term'
+TICKETS = RUN + '/tickets'
+LIVE = RUN + '/live'
+SOCK = RUN + '/term.sock'
+DB = '/usr/local/reqad/db/reqad.db'
+INI = '/usr/local/reqad/etc/server-software.ini'
+MAX_PER_USER = 5
+CHECK_EVERY = 30
+TICKET_TTL = 60
+BASH = '/bin/bash'
+JAIL = '/usr/local/bin/reqad-jailshell'
+SFTP_ONLY = '/usr/local/bin/reqad-sftponly'
+USER_RE = r'^[a-z_][a-z0-9_-]{0,31}$'
+GUID = b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+
+def log(msg):
+    sys.stderr.write(msg + '\n')
+    sys.stderr.flush()
+
+
+# ---- who may get which shell ------------------------------------------------
+
+def root_access():
+    """root_access in server-software.ini; absent = on. The last line wins (as PHP reads it)."""
+    val = None
+    try:
+        with open(INI) as f:
+            for line in f:
+                m = re.match(r'^\s*root_access\s*=\s*(\S*)', line)
+                if m:
+                    val = m.group(1)
+    except OSError:
+        pass
+    return val is None or val == '' or val == '1'
+
+
+def is_account(user):
+    try:
+        c = sqlite3.connect('file:%s?mode=ro' % DB, uri=True, timeout=5)
+        try:
+            return c.execute('SELECT 1 FROM accounts WHERE user = ?', (user,)).fetchone() is not None
+        finally:
+            c.close()
+    except sqlite3.Error as e:
+        log('database: %s' % e)
+        return False
+
+
+def shell_for(user):
+    """(shell, '') or (None, why)."""
+    if user == 'root':
+        return (BASH, '') if root_access() else (None, 'Root access is turned off on this server.')
+    if not re.match(USER_RE, user) or not is_account(user):
+        return None, 'There is no such account.'
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return None, 'The account has no system user.'
+    if pw.pw_uid < 1000:
+        return None, 'There is no such account.'
+    if pw.pw_shell == SFTP_ONLY:
+        return None, '%s has no shell access (SFTP only). Change it in Accounts > Manage > Shell access.' % user
+    if pw.pw_shell == JAIL or not root_access():
+        return JAIL, ''
+    return BASH, ''
+
+
+def session_ok(sid, idle):
+    """Is the admin's panel session still there and in use? '' = basic auth: nothing to follow."""
+    if sid == '':
+        return True
+    try:
+        c = sqlite3.connect('file:%s?mode=ro' % DB, uri=True, timeout=5)
+        try:
+            r = c.execute("SELECT s.state, s.expires_at, s.last_seen, p.type, p.status "
+                          "FROM auth_sessions s JOIN auth_principals p ON p.id = s.principal_id WHERE s.id = ?",
+                          (sid,)).fetchone()
+        finally:
+            c.close()
+    except sqlite3.Error as e:
+        log('database: %s' % e)
+        return True                         # a busy database is not a reason to cut a shell off
+    if not r:
+        return False
+    now = time.time()
+    state, expires, seen, typ, status = r
+    return (state == 'active' and typ == 'admin' and status == 'active'
+            and now < int(expires) and (idle <= 0 or now - int(seen) <= idle))
+
+
+# ---- tickets ------------------------------------------------------------------
+
+def make_dir(path, mode):
+    os.makedirs(path, mode, exist_ok=True)
+    st = os.lstat(path)
+    if not os.path.isdir(path) or os.path.islink(path) or st.st_uid != 0:
+        raise OSError('%s is not a folder of root' % path)
+    os.chmod(path, mode)
+
+
+def cmd_ticket(argv):
+    a = {'user': '', 'cols': '80', 'rows': '24', 'session': '', 'idle': '0', 'by': ''}
+    i = 0
+    while i < len(argv):
+        k = argv[i][2:] if argv[i].startswith('--') else ''
+        if k not in a or i + 1 >= len(argv):
+            print('Error: usage: reqad-terminal ticket --user U [--cols N --rows N --session ID --idle S --by NAME]')
+            return 2
+        a[k] = argv[i + 1]
+        i += 2
+    user = a['user']
+    if not re.match(USER_RE, user):
+        print('Error: Invalid user.')
+        return 1
+    if not re.match(r'^([0-9a-f]{64})?$', a['session']) or not re.match(r'^[A-Za-z0-9_.@-]{0,64}$', a['by']):
+        print('Error: Invalid request.')
+        return 1
+    try:
+        cols = max(20, min(500, int(a['cols'])))
+        rows = max(5, min(200, int(a['rows'])))
+        idle = max(0, int(a['idle']))
+    except ValueError:
+        print('Error: Invalid request.')
+        return 1
+    if not os.path.exists(SOCK):
+        print('Error: The terminal service is not running. Run as root: systemctl enable --now reqad-panel-term.socket')
+        return 1
+    shell, why = shell_for(user)
+    if not shell:
+        print('Error: ' + why)
+        return 1
+    if a['session'] and not session_ok(a['session'], idle):
+        print('Error: Your panel session has ended. Log in again.')
+        return 1
+    try:
+        make_dir(TICKETS, 0o700)
+        for f in glob.glob(TICKETS + '/*'):
+            try:
+                if os.lstat(f).st_mtime < time.time() - 2 * TICKET_TTL:
+                    os.unlink(f)
+            except OSError:
+                pass
+        ticket = os.urandom(32).hex()
+        path = os.path.join(TICKETS, hashlib.sha256(ticket.encode()).hexdigest())
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump({'user': user, 'session': a['session'], 'exp': int(time.time()) + TICKET_TTL,
+                       'cols': cols, 'rows': rows, 'idle': idle, 'by': a['by']}, f)
+    except OSError as e:
+        log('ticket: %s' % e)
+        print('Error: The terminal could not start.')
+        return 1
+    print(ticket)
+    return 0
+
+
+def take_ticket(ticket):
+    if not re.match(r'^[0-9a-f]{64}$', ticket or ''):
+        return None
+    path = os.path.join(TICKETS, hashlib.sha256(ticket.encode()).hexdigest())
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        raw = os.read(fd, 8192)
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if st.st_uid != 0 or st.st_mode & 0o077:
+        return None
+    try:
+        t = json.loads(raw.decode())
+    except ValueError:
+        return None
+    if not isinstance(t, dict) or int(t.get('exp', 0)) < time.time():
+        return None
+    return t
+
+
+# ---- the WebSocket ------------------------------------------------------------
+
+class Gone(Exception):
+    pass
+
+
+class Conn(object):
+    """A WebSocket on the connected socket systemd gave us."""
+
+    def __init__(self, sock):
+        self.s = sock
+        self.buf = b''
+        self.frag = b''
+
+    def read_more(self):
+        d = self.s.recv(65536)
+        if not d:
+            raise Gone()
+        self.buf += d
+
+    def handshake(self):
+        self.s.settimeout(10)
+        while b'\r\n\r\n' not in self.buf:
+            if len(self.buf) > 16384:
+                raise Gone()
+            self.read_more()
+        head, self.buf = self.buf.split(b'\r\n\r\n', 1)
+        lines = head.decode('latin-1').split('\r\n')
+        parts = lines[0].split(' ')
+        if len(parts) != 3 or parts[0] != 'GET':
+            raise Gone()
+        hdr = {}
+        for l in lines[1:]:
+            if ':' in l:
+                k, v = l.split(':', 1)
+                hdr[k.strip().lower()] = v.strip()
+        return parts[1], hdr
+
+    def http_error(self, code, text):
+        try:
+            self.s.sendall(('HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' % (code, text)).encode())
+        except OSError:
+            pass
+
+    def accept(self, key):
+        acc = base64.b64encode(hashlib.sha1(key.encode('latin-1') + GUID).digest()).decode()
+        self.s.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                        'Sec-WebSocket-Accept: %s\r\n\r\n' % acc).encode())
+        self.s.settimeout(120)      # a send that cannot go out in 2 minutes: the browser is gone
+
+    def send(self, op, data):
+        n = len(data)
+        if n < 126:
+            h = struct.pack('!BB', 0x80 | op, n)
+        elif n < 65536:
+            h = struct.pack('!BBH', 0x80 | op, 126, n)
+        else:
+            h = struct.pack('!BBQ', 0x80 | op, 127, n)
+        self.s.sendall(h + data)
+
+    def close(self, code, reason=''):
+        try:
+            self.send(0x8, struct.pack('!H', code) + reason.encode()[:120])
+        except OSError:
+            pass
+
+    def frames(self):
+        """The complete messages in what has arrived: (opcode, payload)."""
+        out = []
+        while True:
+            b = self.buf
+            if len(b) < 2:
+                break
+            fin, op = b[0] & 0x80, b[0] & 0x0f
+            masked, n = b[1] & 0x80, b[1] & 0x7f
+            i = 2
+            if n == 126:
+                if len(b) < 4:
+                    break
+                n = struct.unpack('!H', b[2:4])[0]
+                i = 4
+            elif n == 127:
+                if len(b) < 10:
+                    break
+                n = struct.unpack('!Q', b[2:10])[0]
+                i = 10
+            if not masked or n > 1048576:
+                raise Gone()
+            if len(b) < i + 4 + n:
+                break
+            mask = b[i:i + 4]
+            raw = b[i + 4:i + 4 + n]
+            self.buf = b[i + 4 + n:]
+            data = bytes(c ^ mask[j % 4] for j, c in enumerate(raw))
+            if op >= 0x8:                   # control frames are never fragmented
+                out.append((op, data))
+                continue
+            self.frag += data
+            if len(self.frag) > 1048576:
+                raise Gone()
+            if fin:
+                out.append((op if op else 1, self.frag))
+                self.frag = b''
+        return out
+
+
+def live_count(user):
+    """Terminals of this user that are still open (pid files of live processes)."""
+    n = 0
+    for f in glob.glob(os.path.join(LIVE, user) + '/*'):
+        try:
+            os.kill(int(os.path.basename(f)), 0)
+            n += 1
+        except (ValueError, OSError):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+    return n
+
+
+def set_size(fd, cols, rows):
+    cols = max(20, min(500, int(cols)))
+    rows = max(5, min(200, int(rows)))
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+
+
+def cmd_serve():
+    sock = socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM)
+    os.dup2(os.open('/dev/null', os.O_RDWR), 1)     # nothing may write into the socket but us
+    ws = Conn(sock)
+    try:
+        path, hdr = ws.handshake()
+    except (Gone, OSError, socket.timeout):
+        return
+    m = re.match(r'^/terminal/ws\?t=([0-9a-f]{64})$', path)
+    host = hdr.get('host', '')
+    if (not m or hdr.get('upgrade', '').lower() != 'websocket' or hdr.get('sec-websocket-version') != '13'
+            or not hdr.get('sec-websocket-key') or not host or hdr.get('origin', '') != 'https://' + host):
+        ws.http_error(400, 'Bad Request')
+        return
+    t = take_ticket(m.group(1))
+    ws.accept(hdr['sec-websocket-key'])
+    if not t:
+        ws.close(4003, 'ticket')
+        return
+    user = str(t.get('user', ''))
+    sid = str(t.get('session', ''))
+    idle = int(t.get('idle', 0))
+    by = str(t.get('by', ''))
+    if not re.match(USER_RE, user) or not session_ok(sid, idle):
+        ws.close(4001, 'session')
+        return
+    shell, why = shell_for(user)
+    if not shell:
+        ws.close(4004, why[:100])
+        return
+    if live_count(user) >= MAX_PER_USER:
+        ws.close(4002, 'too many')
+        return
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.environ.clear()
+            os.environ.update({'TERM': 'xterm-256color', 'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'})
+            os.chdir('/')
+            os.execv('/bin/su', ['su', '-s', shell, '-', user])
+        finally:
+            os._exit(127)
+
+    try:
+        set_size(fd, t.get('cols', 80), t.get('rows', 24))
+    except (OSError, ValueError, TypeError):
+        pass
+    mine = os.path.join(LIVE, user)
+    try:
+        make_dir(LIVE, 0o700)
+        make_dir(mine, 0o700)
+        mark = os.path.join(mine, str(os.getpid()))
+        open(mark, 'w').close()
+    except OSError:
+        mark = ''
+    log('terminal as %s (%s) opened%s' % (user, 'jailed' if shell == JAIL else 'bash', ' by ' + by if by else ''))
+
+    why, code = 'shell ended', 1000
+    last_check = time.time()
+    try:
+        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+        while True:
+            r, _, _ = select.select([sock, fd], [], [], CHECK_EVERY)
+            if fd in r:
+                try:
+                    out = os.read(fd, 65536)
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EINTR):
+                        out = None
+                    else:
+                        break               # EIO: the shell has ended
+                if out == b'':
+                    break
+                if out:
+                    ws.send(0x2, out)
+            if sock in r:
+                ws.read_more()
+                for op, data in ws.frames():
+                    if op == 0x8:
+                        raise Gone()
+                    if op == 0x9:
+                        ws.send(0xA, data)
+                    elif op in (0x1, 0x2) and data:
+                        kind, body = data[:1], data[1:]
+                        if kind == b'0':
+                            while body:
+                                try:
+                                    body = body[os.write(fd, body):]
+                                except OSError as e:
+                                    if e.errno != errno.EAGAIN:
+                                        raise Gone()
+                                    select.select([], [fd], [], 5)
+                        elif kind == b'1':
+                            try:
+                                sz = json.loads(body.decode())
+                                set_size(fd, sz.get('cols', 80), sz.get('rows', 24))
+                            except (ValueError, OSError, TypeError, AttributeError):
+                                pass
+            if time.time() - last_check >= CHECK_EVERY:
+                last_check = time.time()
+                if not session_ok(sid, idle):
+                    why, code = 'panel session ended', 4001
+                    break
+                ws.send(0x9, b'')           # keeps nginx and the browser's connection alive
+    except (Gone, OSError, socket.timeout):
+        why, code = 'browser went', 0
+    finally:
+        if code:
+            ws.close(code, 'session' if code == 4001 else '')
+        try:
+            os.close(fd)                    # hangs up the terminal: the shell gets SIGHUP
+        except OSError:
+            pass
+        for _ in range(50):
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    break
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+        if mark:
+            try:
+                os.unlink(mark)
+            except OSError:
+                pass
+        log('terminal as %s closed: %s' % (user, why))
+
+
+if __name__ == '__main__':
+    os.umask(0o022)
+    if os.geteuid() != 0:
+        print('Error: run as root')
+        sys.exit(1)
+    if len(sys.argv) >= 2 and sys.argv[1] == 'ticket':
+        sys.exit(cmd_ticket(sys.argv[2:]))
+    if len(sys.argv) == 2 and sys.argv[1] == 'serve':
+        cmd_serve()
+        sys.exit(0)
+    print('usage: reqad-terminal ticket --user U [...] | serve')
+    sys.exit(2)

@@ -68,7 +68,7 @@ function backup_exclude_add($user, $kind, $pattern, $scope = 'both', $note = '')
 		if ($user === '*')
 			return result_error('Databases can only be excluded per account.');
 		$stored = trim((string)$pattern);
-		if (!valid_mysql_identifier($stored) || database_owner($stored) !== $user)
+		if (!valid_mysql_db_name($stored) || database_owner($stored) !== $user)
 			return result_error("Database '$stored' does not belong to $user.");
 	} else {
 		return result_error('Unknown rule type.');

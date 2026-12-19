@@ -79,7 +79,7 @@ usage_die() { echo "$(basename "$0"): $1" >&2; exit 2; }
 # quote, backslash, $ or backtick — are what makes that safe.
 valid_user() { [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
 valid_date() { [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && date -d "$1" +%F >/dev/null 2>&1; }
-valid_db()   { [[ "$1" =~ ^[A-Za-z0-9_]{1,64}$ ]]; }
+valid_db()   { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$ ]]; }
 
 while [ $# -gt 0 ]; do
 	case "$1" in

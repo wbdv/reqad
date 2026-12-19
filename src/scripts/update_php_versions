@@ -6,14 +6,37 @@ $ini = parse_ini_file(_PATH.'/etc/server-software.ini');
 
 #print_r($ini); exit;
 
-$php_version_default = trim(`php -v | head -n 1 | awk {'print $2'} | awk -F. {'print $1"."$2'}`);
+$php_version_default = trim((string)`php -v 2>/dev/null | head -n 1 | awk {'print $2'} | awk -F. {'print $1"."$2'}`);
+// no system php yet (a fresh install before the web server step): keep what is set
+if (!preg_match('/^\d+\.\d+$/', $php_version_default))
+	$php_version_default = trim($ini['php'] ?? '');
+
+$listed = array_map('trim', explode(',', $ini['php_versions'] ?? ''));
+
+// The panel's own PHP (the version /opt/reqad/php-current points to, and the
+// remi packages the reqad rpm requires for it) is installed on every server.
+// That alone does not make it a version for sites: it is listed only when it
+// already is (installed for sites from the installer or PHP Settings, which
+// add it to php_versions themselves) or when it is the default.
+$panel = array();
+if (preg_match('#/php(\d)(\d+)/#', (string)@readlink('/opt/reqad/php-current').'/', $m))
+	$panel[] = $m[1].'.'.$m[2];
+foreach (explode("\n", (string)`rpm -q --requires reqad 2>/dev/null`) as $req)
+	if (preg_match('/^php(\d)(\d+)-php-fpm\b/', trim($req), $m))
+		$panel[] = $m[1].'.'.$m[2];
 
 $php_versions = array();
-$output = `rpm -qa | grep '\-php-fpm' | awk -F- {'print \$4'} | awk -F. {'print $1"."$2'}`;
-$php_versions = array_map('trim', explode("\n", trim($output)));
-$php_versions[] = $php_version_default;
-sort($php_versions);
-$php_versions = array_unique($php_versions);
+$output = (string)`rpm -qa --qf '%{NAME}\n' 'php*-php-fpm'`;
+foreach (explode("\n", $output) as $name)
+	if (preg_match('/^php(\d)(\d+)-php-fpm$/', trim($name), $m)) {
+		$v = $m[1].'.'.$m[2];
+		if (!in_array($v, $panel, true) || in_array($v, $listed, true) || $v === $php_version_default)
+			$php_versions[] = $v;
+	}
+if ($php_version_default !== '')
+	$php_versions[] = $php_version_default;
+$php_versions = array_values(array_unique($php_versions));
+usort($php_versions, 'version_compare');
 
 $services = array_map('trim', explode(',', $ini['services']));
 sort($services);
@@ -49,7 +72,7 @@ if(!isset($ini['php_versions']) || $ini['php_versions'] != $php_versions) {
 	shell_exec("sed -i '/\[web\]/a\php_versions=".$php_versions."' "._PATH."/etc/server-software.ini");
 }
 
-if(!isset($ini['php']) || $ini['php'] != $php_version_default) {
+if($php_version_default !== '' && (!isset($ini['php']) || $ini['php'] != $php_version_default)) {
 	echo date('Y-m-d H:i')." - Updating default php version\n";
 	shell_exec("sed -i '/^php=/d' "._PATH."/etc/server-software.ini");
 	shell_exec("sed -i '/^php =/d' "._PATH."/etc/server-software.ini");

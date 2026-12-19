@@ -126,7 +126,12 @@ echo -n "Installing php                      "
     yum-config-manager --enable remi
     dnf -y module reset php
     dnf -y module enable php:remi-${PHP_VERSION}
-    dnf install -y php-fpm php-xml php-pdo php-mysqlnd php-mysql php-mbstring php-pear php-gd php-mcrypt php-intl php-process \
+    # php-mysql is the old mysql_* extension (php-pecl-mysql): nothing provides it
+    # from 8.6 on, and one missing name fails the whole dnf install (php-mysqlnd
+    # stays). Same rule as php_install_modules() in app/functions/php.php.
+    PHP_MYSQL=php-mysql
+    [ "$(printf '%s\n' 8.6 "${PHP_VERSION}" | sort -V | head -1)" == "8.6" ] && PHP_MYSQL=
+    dnf install -y php-fpm php-xml php-pdo php-mysqlnd ${PHP_MYSQL} php-mbstring php-pear php-gd php-mcrypt php-intl php-process \
     php-soap php-pecl-redis php-pecl-igbinary php-common php-json php-cli php-bcmath  php-pecl-zip php-opcache php-sodium php-pecl-apcu
 
     sed -i 's/;date.timezone =/date.timezone = Europe\/Bucharest/' /etc/php.ini

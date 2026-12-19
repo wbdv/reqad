@@ -46,26 +46,106 @@ function health_item($check, $account, $subject, $severity, $title, $detail = ''
 	);
 }
 
+/* Texts of items the account panel translates: id => English ICU
+   MessageFormat. The panel's tools/i18n.php extracts them (core_sources()),
+   so a text changed here falls back to English there until its .po has it.
+   Never glue two of them together: a translation needs whole sentences. */
+function health_texts() {
+	$mx_moved = ' If the mail moved for good, choose that provider as the Mail provider of the domain, so this server sends there too; if not, point the MX back to this server.';
+	return array(
+		'mail_mx_null'          => '{domain} takes no mail from outside',
+		'mail_mx_null_detail'   => 'Its MX record is "0 .", which tells other servers that the domain receives no mail. If it should receive mail, point the MX to this server; if not, its email here can be turned off.',
+		'mail_mx_null_boxes'    => 'Its MX record is "0 .", which tells other servers that the domain receives no mail, so {n, plural, one {its mailbox here gets} other {its # mailboxes here get}} none from outside. If it should receive mail, point the MX to this server; if not, its email here can be turned off.',
+		'mail_mx_provider'      => 'Mail for {domain} goes to {provider} ({host})',
+		'mail_mx_other'         => 'Mail for {domain} goes to another server ({host})',
+		'mail_mx_boxes'         => 'Its MX record points there, not to this server, so new mail from outside does not reach {n, plural, one {its mailbox here (the mail already in it stays), while mail sent from this server to @{domain} still goes to it} other {its # mailboxes here (the mail already in them stays), while mail sent from this server to @{domain} still goes to them}}. If the mail moved for good, choose that provider as the Mail provider of the domain, so this server sends there too; if not, point the MX back to this server.',
+		'mail_mx_no_boxes'      => 'Its MX record points there, not to this server, but this server still takes @{domain} as its own: mail sent from here to @{domain} (a site\'s contact form) never reaches {host}. If the mail moved for good, choose that provider as the Mail provider of the domain, so this server sends there too; if not, point the MX back to this server.',
+		'site_dns'              => '{domain} points to another server',
+		'site_dns_main'         => 'Its address in DNS is {ips}, not this server\'s, so visitors get the site from there and the files here are not used. If the site moved for good, it can be removed here once its email and files are no longer needed; if it did not, change its A record back to {expect}.',
+		'site_dns_main_any'     => 'Its address in DNS is {ips}, not this server\'s, so visitors get the site from there and the files here are not used. If the site moved for good, it can be removed here once its email and files are no longer needed; if it did not, point it back to this server.',
+		'site_dns_addon'        => 'Its address in DNS is {ips}, not this server\'s, so visitors get the site from there and the files here are not used. If the site moved for good, it can be removed here; if it did not, change its A record back to {expect}.',
+		'site_dns_addon_any'    => 'Its address in DNS is {ips}, not this server\'s, so visitors get the site from there and the files here are not used. If the site moved for good, it can be removed here; if it did not, point it back to this server.',
+	);
+}
+
+/* An item whose title / detail are health_texts() entries: the English goes
+   in title / detail as always, and 'text' keeps the texts + their values
+   (JSON) for the account panel to show them in the account's language. */
+function health_item_text(array $it, $title, $detail = '', array $args = array()) {
+	$texts = health_texts();
+	$t = $texts[$title];
+	$d = $detail !== '' ? $texts[$detail] : '';
+	$it['title']  = health_text_format($t, $args);
+	$it['detail'] = $d !== '' ? health_text_format($d, $args) : '';
+	$it['text']   = json_encode(array('title' => $t, 'detail' => $d, 'args' => $args), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+	return $it;
+}
+
+/* English ICU MessageFormat ({name}, {n, plural, one {...} other {# ...}}). */
+function health_text_format($msg, array $args) {
+	if (class_exists('MessageFormatter')) {
+		$out = MessageFormatter::formatMessage('en', $msg, $args);
+		if ($out !== false)
+			return $out;
+	}
+	/* without intl: plurals by hand (one = 1), then the names */
+	$out = '';
+	$len = strlen($msg);
+	for ($i = 0; $i < $len; $i++) {
+		if ($msg[$i] === '{' && preg_match('/\G\{(\w+), plural,/A', $msg, $m, 0, $i)) {
+			$n = (int)($args[$m[1]] ?? 0);
+			$j = $i + strlen($m[0]);
+			$pick = null;
+			while ($j < $len && preg_match('/\G\s*(=?\w+)\s*\{/A', $msg, $b, 0, $j)) {
+				$j += strlen($b[0]);
+				for ($depth = 1, $k = $j; $k < $len && $depth; $k++)
+					$depth += $msg[$k] === '{' ? 1 : ($msg[$k] === '}' ? -1 : 0);
+				$body = substr($msg, $j, $k - 1 - $j);
+				if ($pick === null && ($b[1] === '='.$n || ($b[1] === 'one' && $n === 1) || $b[1] === 'other'))
+					$pick = str_replace('#', (string)$n, $body);
+				$j = $k;
+			}
+			$out .= (string)$pick;
+			$i = strpos($msg, '}', $j);
+			continue;
+		}
+		$out .= $msg[$i];
+	}
+	foreach ($args as $k => $v)
+		$out = str_replace('{'.$k.'}', (string)$v, $out);
+	return $out;
+}
+
 function health_checks() {
 	$checks = array(
 		'ssl'        => array('label' => 'SSL certificates',               'scope' => 'account', 'run' => 'health_check_ssl'),
 		'mail_dns'   => array('label' => 'Mail DNS records (MX, SPF, DKIM, DMARC)', 'scope' => 'account', 'run' => 'health_check_mail_dns'),
+		'mail_hold'  => array('label' => 'Mailboxes held for sending spam (stolen password)', 'scope' => 'account', 'run' => 'health_check_mail_hold'),
+		'mail_mx'    => array('label' => 'Mail domains whose MX points to another server', 'scope' => 'account', 'run' => 'health_check_mail_mx'),
 		'site_mail'  => array('label' => 'Sites that should have email but have none', 'scope' => 'account', 'run' => 'health_check_site_mail'),
+		'site_dns'   => array('label' => 'Sites whose domain points to another server', 'scope' => 'account', 'run' => 'health_check_site_dns'),
 		'php_eol'    => array('label' => 'Sites on older PHP versions',     'scope' => 'account', 'run' => 'health_check_php_eol'),
 		'disk_quota' => array('label' => 'Account disk quotas',            'scope' => 'account', 'run' => 'health_check_disk_quota'),
 		'mysql_remote' => array('label' => 'Remote database access',     'scope' => 'account', 'run' => 'health_check_mysql_remote'),
 		'wordpress'  => array('label' => 'WordPress updates',              'scope' => 'account', 'run' => 'health_check_wordpress'),
+		'installer'  => array('label' => 'Updates of apps from the app installer', 'scope' => 'account', 'run' => 'health_check_installer'),
 		'deploy'     => array('label' => 'Git deployments',                'scope' => 'account', 'run' => 'health_check_deploy'),
 		'app'        => array('label' => 'Node.js / Python apps',          'scope' => 'account', 'run' => 'health_check_apps_running'),
 		'cron'       => array('label' => 'Cron jobs that keep failing',    'scope' => 'account', 'run' => 'health_check_cron'),
 		'resources'  => array('label' => 'Sites out of PHP workers, processes stopped by the memory limit', 'scope' => 'account', 'run' => 'health_check_resources'),
+		'protected_dirs' => array('label' => 'Password protected directories still ask for their password', 'scope' => 'account', 'run' => 'health_check_protected_dirs'),
+		'site_maintenance' => array('label' => 'Sites in maintenance mode show the maintenance page', 'scope' => 'account', 'run' => 'health_check_site_maintenance'),
+		'mailing_lists' => array('label' => 'Mailing list messages waiting for an owner', 'scope' => 'account', 'run' => 'health_check_mailing_lists'),
 		'disk_space' => array('label' => 'Server disk space',              'scope' => 'server',  'run' => 'health_check_disk_space'),
 		'services'   => array('label' => 'Services',                       'scope' => 'server',  'run' => 'health_check_services'),
 		'backup'     => array('label' => 'Nightly backup',                 'scope' => 'server',  'run' => 'health_check_backup'),
+		'backup_local' => array('label' => 'Local backup folder is there and its disk mounted', 'scope' => 'server', 'run' => 'health_check_backup_local'),
 		'rbl'        => array('label' => 'Server IP on mail blocklists',   'scope' => 'server',  'run' => 'health_check_rbl'),
 		'spamhaus'   => array('label' => 'Spamhaus checks on incoming mail get answers', 'scope' => 'server', 'run' => 'health_check_spamhaus'),
 		'mail_queue' => array('label' => 'Mail queue',                     'scope' => 'server',  'run' => 'health_check_mail_queue'),
+		'mailing_lists_run' => array('label' => 'Mailing lists: delivery, list pages and the mail server\'s part', 'scope' => 'server', 'run' => 'health_check_mailing_lists_run'),
 		'webmail'    => array('label' => 'Webmail on its own port (2096)', 'scope' => 'server',  'run' => 'health_check_webmail'),
+		'http3'      => array('label' => 'HTTP/3: every site has it, UDP port 443 answers', 'scope' => 'server', 'run' => 'health_check_http3'),
 		'root_mail'  => array('label' => 'Mail for root',                  'scope' => 'server',  'run' => 'health_check_root_mail'),
 		'reboot'     => array('label' => 'Reboot after a kernel update',   'scope' => 'server',  'run' => 'health_check_reboot'),
 		'stats'      => array('label' => 'Visitor stats counting',         'scope' => 'server',  'run' => 'health_check_stats'),
@@ -133,10 +213,25 @@ function health_run($db, $only = null) {
 }
 
 function health_store($db, array $it, $now) {
-	$stmt = $db->prepare('INSERT INTO health_items (id, check_id, account, subject, severity, title, detail, fix_url, fix_label, dashboard, first_seen, last_seen)
-	                      VALUES (:id, :c, :a, :s, :sev, :t, :d, :fu, :fl, :db, :now, :now)
+	/* the column 'text' comes with db 1063 (the files of an update are in
+	   place a moment before its migration) */
+	static $has_text = null;
+	if ($has_text === null) {
+		$has_text = false;
+		$res = $db->query('PRAGMA table_info(health_items)');
+		while ($res && ($r = $res->fetchArray(SQLITE3_ASSOC)))
+			if ($r['name'] === 'text')
+				$has_text = true;
+	}
+	$tc = $has_text ? ', text' : '';
+	$tv = $has_text ? ', :tx' : '';
+	$tu = $has_text ? ', text = :tx' : '';
+	$stmt = $db->prepare('INSERT INTO health_items (id, check_id, account, subject, severity, title, detail, fix_url, fix_label, dashboard, first_seen, last_seen'.$tc.')
+	                      VALUES (:id, :c, :a, :s, :sev, :t, :d, :fu, :fl, :db, :now, :now'.$tv.')
 	                      ON CONFLICT(id) DO UPDATE SET severity = :sev, title = :t, detail = :d, fix_url = :fu,
-	                          fix_label = :fl, dashboard = :db, last_seen = :now');
+	                          fix_label = :fl, dashboard = :db, last_seen = :now'.$tu);
+	if ($has_text)
+		$stmt->bindValue(':tx', (string)($it['text'] ?? ''), SQLITE3_TEXT);
 	$stmt->bindValue(':id',  $it['id'], SQLITE3_TEXT);
 	$stmt->bindValue(':c',   $it['check'], SQLITE3_TEXT);
 	$stmt->bindValue(':a',   $it['account'], SQLITE3_TEXT);
@@ -328,8 +423,10 @@ function health_check_ssl() {
 		}
 		$days = (int)floor(((int)$c['validTo_time_t'] - time()) / 86400);
 		if ((int)$c['validTo_time_t'] < time()) {
+			$cb = ssl_certbot_state()[ssl_certbot_name_of_file($c['_file'] ?? '')] ?? array();
 			$items[] = health_item('ssl', $user, $domain, 'critical', "Certificate of $what expired",
-			                       'It expired on '.date('j M Y', (int)$c['validTo_time_t']).'; browsers refuse the site.',
+			                       'It expired on '.date('j M Y', (int)$c['validTo_time_t']).'; browsers refuse the site.'
+			                       .(($cb['result'] ?? '') === 'failed' ? ' Its last renewal ('.date('j M', (int)$cb['t']).') failed: '.$cb['why'] : ''),
 			                       '/ssl/', 'SSL');
 		} elseif (ssl_is_self_signed($c)) {
 			/* no free certificates in its package: self-signed is allowed there */
@@ -346,10 +443,15 @@ function health_check_ssl() {
 				$kind = 'manual';
 			$title = "Certificate of $what expires in $days day".($days == 1 ? '' : 's');
 			$sev = $days < 3 ? 'critical' : 'warning';
-			if ($kind === 'certbot' && $days < 14)
+			if ($kind === 'certbot' && $days < 14) {
+				/* why, when certbot-renew's last run said so (reqad ssl certbot-record) */
+				$cb = ssl_certbot_state()[ssl_certbot_name_of_file($c['_file'])] ?? array();
 				$items[] = health_item('ssl', $user, $domain, $sev, $title,
-				                       "Let's Encrypt renews 30 days ahead, so the renewal is probably failing (certbot renew --dry-run shows why).",
+				                       ($cb['result'] ?? '') === 'failed'
+				                       ? "Let's Encrypt renews 30 days ahead, but the last try (".date('j M', (int)$cb['t']).') failed: '.$cb['why'].' The SSL page renews it again once that is fixed.'
+				                       : "Let's Encrypt renews 30 days ahead, so the renewal is probably failing (Details on the SSL page shows why; certbot renew --dry-run too).",
 				                       '/ssl/', 'SSL');
+			}
 			elseif ($kind === 'auto' && $days < ssl_renew_days()) {
 				/* reqad ssl renew (daily) replaces it; say so only when that did not work */
 				$st = ssl_renew_state()[$domain] ?? null;
@@ -366,7 +468,11 @@ function health_check_ssl() {
 				                       '/ssl/', 'SSL');
 		}
 	}
-	return $items;
+	/* a site served from elsewhere: its certificate here does not matter
+	   (site_dns says so); asked only when there is something to say */
+	return array_values(array_filter($items, function ($it) {
+		return $it['account'] === '' || !health_site_elsewhere($it['subject']);
+	}));
 }
 
 /* The mail domains of accounts with mail on (main and addon sites): MX
@@ -375,11 +481,25 @@ function health_check_ssl() {
    exim signs with) and DMARC. Asked at the domain's own name server, like the Check email page
    (mail_dns_check_many() in app/functions/email_tools.php). */
 function health_check_mail_dns() {
+	list($accts, $checks) = health_mail_dns_results();
+	$items = array();
+	foreach ($checks as $d => $c)
+		if ($it = health_mail_dns_item($accts[$d]['user'], $d, $c))
+			$items[] = $it;
+	return $items;
+}
+
+/* The mail domains of accounts with mail on (main and addon sites with
+   their own /etc/exim/userdomains line) and their mail_dns_check_many()
+   results: array(domain => account row, domain => check). Asked once per
+   run: the mail_dns and mail_mx checks both read it. */
+function health_mail_dns_results() {
 	global $db, $ini;
+	static $done = null;
+	if ($done !== null)
+		return $done;
 	if (!feature_enabled($ini, 'email'))
-		return array();
-	/* every mail domain of an account with mail: its main domain and the
-	   addon sites with mail (their own /etc/exim/userdomains lines) */
+		return $done = array(array(), array());
 	$accts = $byuser = array();
 	foreach (health_accounts($db) as $a)
 		if (health_has_email($a)) {
@@ -389,11 +509,11 @@ function health_check_mail_dns() {
 	foreach (email_userdomains() as $d => $u)
 		if (isset($byuser[$u]) && !isset($accts[$d]) && valid_domain($d))
 			$accts[$d] = $byuser[$u];
-	$items = array();
+	$checks = array();
 	foreach (mail_dns_check_many(array_keys($accts)) as $d => $c)
-		if ($it = health_mail_dns_item($accts[$d]['user'], $d, $c))
-			$items[] = $it;
-	return $items;
+		if (isset($accts[$d]))
+			$checks[$d] = $c;
+	return $done = array($accts, $checks);
 }
 
 /* The mail_dns item of one domain from its mail_dns_check() result, null =
@@ -401,6 +521,11 @@ function health_check_mail_dns() {
    check or fix (mail_dns_health_refresh()). */
 function health_mail_dns_item($user, $d, array $c) {
 	$url = '/check-email-settings/?domain='.rawurlencode($d);
+	/* no name server answered: nothing is known about its records, so no
+	   "No MX" (a fix would add records the domain may not want) */
+	if (($c['lookup'] ?? 'ok') === 'failed')
+		return health_item('mail_dns', $user, $d, 'warning', "Could not check the mail DNS of $d",
+		                   $c['checks']['mx']['text'] ?? 'Its name servers did not answer.', $url, 'Check again');
 	if (!$c['mx'] && !in_array('mx', $c['pending'] ?? array(), true))
 		return health_item('mail_dns', $user, $d, 'critical', "No MX record for $d",
 		                   "Mail to @$d cannot be delivered. Check and fix adds the record at the DNS provider.",
@@ -410,6 +535,125 @@ function health_mail_dns_item($user, $d, array $c) {
 		                   'Mail from @'.$d.' may land in spam or be rejected: Gmail and Yahoo require SPF, DKIM and DMARC.',
 		                   $url, 'Check & fix');
 	return null;
+}
+
+/* Mail domains whose mail this server still takes as its own (a
+   userdomains line, not handed to another provider in
+   /etc/exim/remotedomains) while their MX points to another server: mail
+   from outside goes there, mail written on this server (a site's contact
+   form, a mailbox here) still goes to the mailboxes here. Usually the
+   domain's mail moved (Google Workspace...) and nobody chose the provider
+   (mail_provider_set()), or the MX was changed by mistake. */
+function health_check_mail_mx() {
+	list($accts, $checks) = health_mail_dns_results();
+	if (!$checks)
+		return array();
+	$remote = array_flip(mail_remote_list());
+	$ud = email_userdomains();
+	$boxes = null;
+	$items = array();
+	foreach ($checks as $d => $c) {
+		$user = $accts[$d]['user'];
+		if (($c['lookup'] ?? 'ok') === 'failed' || !$c['mx'] || $c['mx_local'] || isset($remote[$d]) || ($ud[$d] ?? '') !== $user)
+			continue;
+		if ($boxes === null) {
+			$boxes = array();
+			foreach (mailbox_list() as $m) {
+				$md = strtolower(substr(strrchr($m, '@'), 1));
+				$boxes[$md] = ($boxes[$md] ?? 0) + 1;
+			}
+		}
+		$n = (int)($boxes[$d] ?? 0);
+		$host = $c['mx'][0]['host'];
+		$zone = mail_provider_zone($user, $d);
+		$fix = $zone !== '' ? array('/dns/'.rawurlencode($zone).'/', 'DNS zone') : array('/check-email-settings/?domain='.rawurlencode($d), 'Check email');
+		/* "0 ." (RFC 7505): the domain says it takes no mail at all */
+		if ($host === '' || $host === '.') {
+			$items[] = health_item_text(health_item('mail_mx', $user, $d, 'warning', '', '', $fix[0], $fix[1]),
+			                            'mail_mx_null', $n ? 'mail_mx_null_boxes' : 'mail_mx_null_detail', array('domain' => $d, 'n' => $n));
+			continue;
+		}
+		$prov = mail_provider_detect($c['mx'], false);
+		$known = in_array($prov, array('google', 'microsoft', 'zoho'), true);
+		$args = array('domain' => $d, 'host' => $host, 'n' => $n) + ($known ? array('provider' => mail_providers()[$prov]['name']) : array());
+		$items[] = health_item_text(health_item('mail_mx', $user, $d, 'warning', '', '', $fix[0], $zone !== '' ? 'Mail provider' : $fix[1]),
+		                            $known ? 'mail_mx_provider' : 'mail_mx_other', $n ? 'mail_mx_boxes' : 'mail_mx_no_boxes', $args);
+	}
+	return $items;
+}
+
+/* Where the sites of the active accounts point, asked once per run (the ssl
+   check skips sites that point elsewhere): domain => array(user, kind
+   main|addon, ips, here, expect). "Here" = one of the server's addresses,
+   the account's own ones (Hosting Pro) or the hostname's (a server behind
+   NAT). Addresses of Cloudflare's proxy tell nothing (the site behind it
+   may well be here): such a site counts as here. No answer = here too
+   (a lookup that failed must not report a moved site). */
+function health_site_points() {
+	global $db, $ini;
+	static $done = null;
+	if ($done !== null)
+		return $done;
+	$sites = array();
+	$accts = array();
+	foreach (health_accounts($db) as $a) {
+		$accts[$a['user']] = $a['domain'];
+		$sites[strtolower($a['domain'])] = array('user' => $a['user'], 'kind' => 'main');
+	}
+	foreach (addon_domain_list($ini) as $d => $ad)
+		if (isset($accts[$ad['user']]) && !isset($sites[strtolower($d)]))
+			$sites[strtolower($d)] = array('user' => $ad['user'], 'kind' => 'addon');
+	$base = domain_server_ips('');
+	$host = strtolower(trim((string)shell_exec('hostname')));
+	if (valid_domain($host))
+		foreach (domain_points(array($host)) as $p)
+			$base = array_merge($base, $p['ips']);
+	$expect = account_site_ips($accts);
+	$own = array();
+	$points = array();
+	foreach (array_chunk(array_keys($sites), 40) as $chunk)
+		$points += domain_points($chunk);
+	$done = array();
+	foreach ($sites as $d => $s) {
+		$u = $s['user'];
+		$ips = $points[$d]['ips'] ?? array();
+		if (!isset($own[$u]))
+			$own[$u] = array_values(array_unique(array_merge($base, domain_server_ips($u))));
+		$here = !$ips || (bool)array_intersect($ips, $own[$u]);
+		if (!$here && function_exists('transfer_is_cloudflare'))
+			foreach ($ips as $ip)
+				if (transfer_is_cloudflare($ip))
+					$here = true;
+		$done[$d] = $s + array('ips' => $ips, 'here' => $here, 'expect' => $expect[$u] ?? '');
+	}
+	return $done;
+}
+
+/* Does $domain (a site) point to another server? (health_site_points()) */
+function health_site_elsewhere($domain) {
+	$p = health_site_points()[strtolower((string)$domain)] ?? null;
+	return $p !== null && !$p['here'];
+}
+
+/* Main and addon sites whose domain no longer points to this server: the
+   site moved (or its DNS was changed by mistake), so visitors get it from
+   elsewhere and the files here are not used. */
+function health_check_site_dns() {
+	$items = array();
+	$points = health_site_points();
+	$away = array_filter($points, function ($p) { return !$p['here']; });
+	/* none of several sites points here: more likely this server's own
+	   address is unknown to it (NAT) than every site moved */
+	if (count($points) > 3 && count($away) === count($points))
+		return array();
+	foreach ($away as $d => $p) {
+		$main = $p['kind'] === 'main';
+		$items[] = health_item_text(health_item('site_dns', $p['user'], $d, 'warning', '', '',
+		                                        $main ? '/accounts/' : '/addon-domains/', $main ? 'Accounts' : 'Addon domains'),
+		                            'site_dns', ($main ? 'site_dns_main' : 'site_dns_addon').($p['expect'] !== '' ? '' : '_any'),
+		                            array('domain' => $d, 'ips' => implode(', ', array_slice($p['ips'], 0, 3)), 'expect' => $p['expect']));
+	}
+	return $items;
 }
 
 /* Addon sites of an account with email that should have mail
@@ -498,9 +742,10 @@ function health_check_resources() {
 
 /* End of security support per PHP branch (php.net/supported-versions). */
 function health_php_eol() {
-	return array('5.4' => '2015-09-03', '5.6' => '2018-12-31', '7.0' => '2019-01-10', '7.1' => '2019-12-01', '7.2' => '2020-11-30',
+	return array('5.4' => '2015-09-03', '5.5' => '2016-07-21', '5.6' => '2018-12-31', '7.0' => '2019-01-10', '7.1' => '2019-12-01', '7.2' => '2020-11-30',
 	             '7.3' => '2021-12-06', '7.4' => '2022-11-28', '8.0' => '2023-11-26', '8.1' => '2025-12-31',
-	             '8.2' => '2026-12-31', '8.3' => '2027-12-31', '8.4' => '2028-12-31', '8.5' => '2029-12-31');
+	             '8.2' => '2026-12-31', '8.3' => '2027-12-31', '8.4' => '2028-12-31', '8.5' => '2029-12-31',
+	             '8.6' => '2030-12-31');
 }
 
 /* Installed PHP versions newer than $v, oldest first. */
@@ -516,7 +761,7 @@ function health_php_newer($v) {
 /* Sites on an older PHP branch (php.net's end of security support has
    passed), and the server default new accounts get. Info only: the PHP
    builds Reqad installs carry security fixes for these branches too
-   (5.4/5.6/7.4 included), so they are not unsafe - only older. */
+   (5.4/5.5/5.6/7.4 included), so they are not unsafe - only older. */
 function health_check_php_eol() {
 	global $db, $ini;
 	$eol   = health_php_eol();
@@ -675,34 +920,129 @@ function health_check_wordpress() {
 		return $j['offers'][0]['current'] ?? '';
 	});
 	$items = array();
-	$res = $db->query("SELECT user, domain, path, wp_version FROM wordpress WHERE status = 'active' ORDER BY user");
-	$users = array();
+	$res = $db->query("SELECT id, user, domain, path, wp_version FROM wordpress WHERE status = 'active' ORDER BY user");
+	$rows = array();
 	while ($res && ($r = $res->fetchArray(SQLITE3_ASSOC))) {
 		$site = $r['domain'].($r['path'] !== '' ? '/'.trim($r['path'], '/') : '');
-		$users[$r['user']] = true;
+		$rows[] = $r;
 		if ($latest !== '' && $r['wp_version'] !== '' && version_compare($r['wp_version'], $latest, '<'))
 			$items[] = health_item('wordpress', $r['user'], $site, 'warning', "WordPress {$r['wp_version']} on $site (latest $latest)",
 			                       'Older releases miss security fixes. Update it from WP Toolkit (wp-cli core update).',
-			                       '/wp-toolkit/'.rawurlencode($r['user']).'/', 'WP Toolkit');
+			                       '/wp-toolkit/'.(int)$r['id'].'/', 'WP Toolkit');
 	}
-	foreach (array_keys($users) as $u) {
-		$file = wp_site_probe_file($u);
+	foreach ($rows as $r) {
+		$key = wp_site_key($r);
+		$file = wp_site_probe_file($key);
 		$p = is_file($file) ? json_decode((string)@file_get_contents($file), true) : null;
 		$n = is_array($p) ? (int)($p['plugins_updates'] ?? 0) : 0;
-		if ($n > 0)
-			$items[] = health_item('wordpress', $u, 'plugins', 'info', "$n plugin update".($n == 1 ? '' : 's').' for '.$u."'s WordPress",
-			                       'As of the site check on '.date('j M Y H:i', filemtime($file)).'.',
-			                       '/wp-toolkit/'.rawurlencode($u).'/', 'WP Toolkit');
+		if ($n <= 0)
+			continue;
+		$u = $r['user'];
+		$site = $r['domain'].($r['path'] !== '' ? '/'.trim($r['path'], '/') : '');
+		/* the main site keeps its old subject, so a dismissal still applies */
+		$main = $key === wp_site_file_key($u);
+		$items[] = health_item('wordpress', $u, $main ? 'plugins' : 'plugins:'.$site, 'info',
+		                       "$n plugin update".($n == 1 ? '' : 's').' for '.($main ? $u."'s WordPress" : $site),
+		                       'As of the site check on '.date('j M Y H:i', filemtime($file)).'.',
+		                       '/wp-toolkit/'.(int)$r['id'].'/', 'WP Toolkit');
 	}
 	/* auto-updates (wordpress_auto.php) whose last 3 runs failed */
 	if (function_exists('wordpress_auto_ready') && wordpress_auto_ready()) {
-		$res = $db->query('SELECT a.site_id, a.fails, a.last_message, w.user, w.domain, w.path FROM wordpress_auto a JOIN wordpress w ON w.id = a.site_id WHERE a.fails >= 3');
+		$res = $db->query('SELECT a.site_id, a.fails, a.last_message, w.id, w.user, w.domain, w.path FROM wordpress_auto a JOIN wordpress w ON w.id = a.site_id WHERE a.fails >= 3');
 		while ($res && ($r = $res->fetchArray(SQLITE3_ASSOC))) {
 			$site = $r['domain'].($r['path'] !== '' ? '/'.trim($r['path'], '/') : '');
 			$items[] = health_item('wordpress', $r['user'], 'auto:'.$site, 'warning', "Auto-updates of $site failed {$r['fails']} times in a row",
-			                       mb_substr((string)$r['last_message'], 0, 300), '/wp-toolkit/'.rawurlencode($r['user']).'/', 'WP Toolkit');
+			                       mb_substr((string)$r['last_message'], 0, 300), '/wp-toolkit/'.(int)$r['id'].'/', 'WP Toolkit');
 		}
 	}
+	/* database updates for newer WordPress files (wordpress_dbupdate.php) */
+	if (function_exists('wordpress_dbupdate_health_items'))
+		$items = array_merge($items, wordpress_dbupdate_health_items());
+	return $items;
+}
+
+/* Apps of the app installer with a newer version offered (as of the daily
+   check or their last update), and auto-updates that failed 3 times in a row. */
+function health_check_installer() {
+	$items = array();
+	if (!function_exists('installer_rows') || !installer_available())
+		return $items;
+	foreach (installer_rows() as $r) {
+		$p = installer_public($r);
+		$site = $r['domain'].($r['path'] !== '' ? '/'.$r['path'] : '');
+		if ($p['update'])
+			$items[] = health_item('installer', $r['account'], $r['app'].':'.$site, 'warning',
+			                       "{$p['name']} {$p['version']} on $site (newest {$p['latest']})",
+			                       $p['update_why'] !== '' ? $p['update_why']
+			                       : 'Older releases miss security fixes. Update it from the app installer: its files and database are saved first.',
+			                       '/app-installer/', 'App Installer');
+		if ((int)($r['auto_fails'] ?? 0) >= 3)
+			$items[] = health_item('installer', $r['account'], 'auto:'.$r['app'].':'.$site, 'warning',
+			                       "Auto-updates of {$p['name']} on $site failed {$r['auto_fails']} times in a row",
+			                       $p['job'] ? mb_substr($p['job']['message'], 0, 300) : 'They stay off until it is updated by hand or the setting is saved again.',
+			                       '/app-installer/', 'App Installer');
+	}
+	return $items;
+}
+
+/* Mailing lists (app/functions/mailing_lists.php) with messages or requests
+   that have waited for an owner more than 3 days (the owners are told about
+   each one when it is held; this is for the ones nobody handled). One item
+   a list, so a dismissal stays with it. */
+function health_check_mailing_lists() {
+	$items = array();
+	if (!function_exists('mailing_list_enabled') || !mailing_list_enabled() || !mailing_list_installed())
+		return $items;
+	$old = time() - 3 * 86400;
+	$by = array();
+	foreach (mailing_list_held() as $h)
+		if ($h['received'] && $h['received'] < $old)
+			$by[$h['list']][] = $h;
+	foreach ($by as $list => $hs) {
+		$L = mailing_list_get($list);
+		if (!$L)
+			continue;
+		$n = count($hs);
+		$items[] = health_item('mailing_lists', scope_domain_owner($L['domain']), $L['id'], 'warning',
+			($n === 1 ? '1 message' : "$n messages").' for the mailing list '.$list.' waited more than 3 days for an owner',
+			'Approve, reject or discard them on the list\'s Held messages page.'
+			.((int)$L['max_days_to_hold'] > 0 ? ' The list discards held messages after '.(int)$L['max_days_to_hold'].' days.' : ''),
+			'/mailing-lists/'.rawurlencode($L['id']).'/held/', 'Held messages');
+	}
+	return $items;
+}
+
+/* While mailing lists are on: set up, their services running, the exim
+   router in place, and no post left undelivered in the spool. */
+function health_check_mailing_lists_run() {
+	if (!function_exists('mailing_list_enabled') || !mailing_list_enabled())
+		return array();
+	$fix = 'Run bash /usr/local/reqad/scripts/update/setup_mailing_lists.sh as root; it says what it could not do.';
+	if (!mailing_list_installed())
+		return array(health_item('mailing_lists_run', '', 'setup', 'critical', 'Mailing lists are turned on but not set up',
+		                         'mailinglists=1 is set in etc/server-software.ini, but the list engine is not installed yet. '.$fix, '/mailing-lists/', 'Mailing Lists'));
+	$items = array();
+	$units = array('reqad-mailing-list-run.path', 'reqad-mailing-list-web.socket', 'reqad-mailing-list-housekeeping.timer');
+	$out = (string)shell_exec('systemctl is-active '.implode(' ', array_map('escapeshellarg', $units)).' 2>/dev/null');
+	$st = explode("\n", trim($out));
+	foreach ($units as $i => $u)
+		if (($st[$i] ?? '') !== 'active')
+			$items[] = health_item('mailing_lists_run', '', $u, 'critical', "$u is not running",
+			                       'Without it '.(strpos($u, 'run') !== false ? 'accepted posts are not delivered to the members'
+			                       : (strpos($u, 'web') !== false ? 'the lists\' pages (subscribe, unsubscribe, options) do not answer' : 'held messages, bounces and confirmations are not cleaned up'))
+			                       .'. State: '.($st[$i] ?? '?').'. '.$fix);
+	$conf = @file_get_contents('/etc/exim/exim.conf');
+	if (is_string($conf) && $conf !== '' && !preg_match('/^reqad_mailing_lists:/m', $conf))
+		$items[] = health_item('mailing_lists_run', '', 'exim', 'critical', 'Mail to the mailing lists is not delivered',
+		                       'The mail server has no reqad_mailing_lists router: mail to the lists\' addresses is refused. '.$fix);
+	$stuck = 0;
+	foreach ((array)@glob(ML_BASE.'/spool/out/*.json') as $f)
+		if (is_string($f) && @filemtime($f) < time() - 1800)
+			$stuck++;
+	if ($stuck)
+		$items[] = health_item('mailing_lists_run', '', 'spool', 'warning',
+		                       ($stuck === 1 ? '1 mailing list post has' : "$stuck mailing list posts have").' waited more than 30 minutes to be sent to the members',
+		                       'They are in '.ML_BASE.'/spool/out. See why with: journalctl -u reqad-mailing-list-run.service');
 	return $items;
 }
 
@@ -772,6 +1112,15 @@ function health_check_backup() {
 	return $items;
 }
 
+/* The local backup folder the admin chose (Backup > Local backup > Change):
+   missing, or its disk not mounted (backup_local_dir_error()). The default
+   folder is part of the panel and never checked here. */
+function health_check_backup_local() {
+	if (!function_exists('backup_local_dir') || backup_local_dir() === BACKUP_LOCAL_DIR || ($e = backup_local_dir_error()) === '')
+		return array();
+	return array(health_item('backup_local', '', 'folder', 'critical', 'Local backups cannot be written', $e, '/backup/?tab=local', 'Local backup'));
+}
+
 /* The server's IPv4 on the big mail blocklists. A 127.255.255.x answer means
    the list refuses this resolver (Spamhaus and public DNS) - not checked then. */
 function health_check_rbl() {
@@ -827,6 +1176,15 @@ function health_check_webmail() {
 	global $ini;
 	if (!feature_enabled($ini, 'email') || !is_file(WEBMAIL_RC_DIR.'/public_html/index.php'))
 		return array();
+	/* auto-login on (master password kept) but dovecot's passdb block for the
+	   master user gone from local.conf: every "open webmail" from 2087, 2083 and
+	   Webmail Home lands back on a sign-in page */
+	$lc = '/etc/dovecot/local.conf';
+	if (webmail_setting('webmail-master-pass') !== '' && is_readable($lc)
+	    && strpos((string)@file_get_contents($lc), 'passdb reqad_master {') === false)
+		return array(health_item('webmail', '', 'master', 'critical', 'Webmail cannot open mailboxes from the panels',
+		                         'The master user Roundcube signs in with is missing from '.$lc.', so opening webmail from the panels or from Webmail Home goes back to a sign-in page. Turn "Enable webmail auto-login" off, save, then on again and save.',
+		                         '/email-config/dovecot/', 'Dovecot Configuration'));
 	$fix = 'Run as root: bash /usr/local/reqad/scripts/update/setup_webmail_port.sh';
 	if (!webmail_port_ready())
 		return array(health_item('webmail', '', 'port', 'warning', 'Webmail is still served on the panel\'s port 2087',

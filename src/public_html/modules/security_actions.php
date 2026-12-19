@@ -207,7 +207,8 @@ function security_action($action) {
  * the change is made when that code is entered in the dialog the page then
  * shows - so a typo cannot lock the admin out. 'test' does the same for the
  * current address. Turning alerts off and changing the address need
- * sudo mode.
+ * sudo mode. The address and its confirmation are the logged-in admin's own
+ * (auth_email_confirmed()); another admin's is set with `reqad auth email`.
  */
 function security_email_action(array $p, $back, $current) {
 	if (!$current)
@@ -229,7 +230,7 @@ function security_email_action(array $p, $back, $current) {
 		header('Location: '.$back.'#new-devices');     // the page opens the code dialog
 		exit;
 	};
-	$verified = auth_setting('auth-email-verified', '');
+	$verified = auth_email_confirmed($p);          // this admin's own confirmed address
 
 	switch ($op) {
 	case 'code-on':     // also undoes `reqad auth email-code off`
@@ -270,7 +271,7 @@ function security_email_action(array $p, $back, $current) {
 			msg_redirect($back, 'That is already the address.', 'info');
 		if (smtp_configured() && $email !== $verified)
 			$verify($email, 'address');         // codes keep going to the old address until then
-		auth_q('UPDATE auth_principals SET email = :e WHERE id = :id', array('e' => $email, 'id' => (int)$p['id']));
+		auth_email_set($p['id'], $email);         // confirmed again only if it was this admin's confirmed one
 		auth_log_event('email_changed', $email, (int)$p['id'], $p['username']);
 		msg_redirect($back, 'Email address saved.', 'success');
 
@@ -283,8 +284,7 @@ function security_email_action(array $p, $back, $current) {
 		$t = json_decode($r['target'], true);
 		if (!is_array($t) || !isset($t['email'], $t['then']))
 			msg_redirect($back, 'Start again.', 'error');
-		auth_q('UPDATE auth_principals SET email = :e WHERE id = :id', array('e' => $t['email'], 'id' => (int)$p['id']));
-		auth_setting_put('auth-email-verified', $t['email']);
+		auth_email_set($p['id'], $t['email'], true);
 		auth_log_event('email_verified', $t['email'], (int)$p['id'], $p['username']);
 		$p['email'] = $t['email'];
 		security_email_apply($p, $t['then']);

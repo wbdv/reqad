@@ -15,7 +15,16 @@ $cron_cmd = str_replace(["\r", "\n"], '', $cron_cmd);
 $errmsg     = '';
 $successmsg = '';
 
-if ($orig_line == '') {
+$cron_id    = trim($_POST["cron_id"] ?? '');
+$cron_on    = !empty($_POST["cron_on"]);
+$cron_wason = ($_POST["cron_was_on"] ?? '1') !== '0';
+
+// A hosting account's job (cron_id set by the list): changed by its id through
+// app/functions/cron.php, as the account panel does, so a paused job keeps the
+// panel's "#reqad-off " form and the job keeps its name.
+$cron_by_id = $cron_id !== '' && $cron_type === 'user' && $cron_user !== 'root';
+
+if (!$cron_by_id && $orig_line == '') {
     $errmsg = "Error: Original cron entry not specified.";
 }
 
@@ -56,7 +65,21 @@ $schedule = "$cron_min $cron_hour $cron_dom $cron_mon $cron_dow";
 $new_line  = $cron_type === 'global' ? "$schedule $cron_user $cron_cmd" : "$schedule $cron_cmd";
 $cron_file = $cron_type === 'global' ? '/etc/crontab' : '/var/spool/cron/' . $cron_user;
 
-if ($errmsg == '') {
+if ($errmsg == '' && $cron_by_id) {
+    if (!preg_match('/^x?[a-z0-9]{7,8}$/', $cron_id) || !account_get($db, $cron_user)) {
+        $errmsg = "Error: Invalid cron job.";
+    } else {
+        $r = cron_edit($cron_user, $cron_id, array('name' => trim($_POST['cron_name'] ?? ''), 'schedule' => $schedule, 'command' => $cron_cmd, 'on' => $cron_on));
+        if (!$r['ok']) {
+            $errmsg = 'Error: '.$r['error'];
+        } else {
+            $successmsg = $cron_on === $cron_wason
+                ? "Cron job for user $cron_user saved."
+                : ($cron_on ? "Cron job for user $cron_user saved and enabled." : "Cron job for user $cron_user saved and disabled.");
+            error_log(date("Y-m-d H:i:s") . substr((string)microtime(), 1, 8) . " " . $_SERVER["REMOTE_ADDR"] . " " . auth_user() . " edit cron (user=$cron_user, id=$cron_id" . ($cron_on ? '' : ', disabled') . "): $schedule $cron_cmd\n", 3, '../log/route_log');
+        }
+    }
+} elseif ($errmsg == '') {
     // The helper matches on whitespace-normalised lines (the table rebuilds the
     // entry from parsed fields, while the file may be padded), replaces it in
     // place and preserves the crontab's owner and mode.

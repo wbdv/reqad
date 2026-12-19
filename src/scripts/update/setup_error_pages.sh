@@ -8,8 +8,13 @@
 #
 # nginx
 #   /etc/nginx/reqad-error-pages.conf holds error_page + an internal location;
-#   each vhost includes it (server level, after its `index` line). 403 is
-#   answered as 404 so a blocked file looks exactly like a missing one.
+#   each vhost includes it (server level, after its `index` line). 403 keeps
+#   its status with an "Access denied" page (until 2026-11 it was answered as
+#   404, which made a ModSecurity/deny block of the home page look like an
+#   empty site's "coming soon" page).
+#   406 is the ModSecurity add-on's own status for a request its rules
+#   blocked (modsec-helper.sh uses it once this file maps it; nginx makes no
+#   406 itself): the visitor gets a 403 with the "Request blocked" page.
 #   The vhost template set `fastcgi_intercept_errors on`, which with an
 #   error_page in place would swap WordPress's own themed 404s and maintenance
 #   503 for the generic page -- so it is turned off here: the generic pages are
@@ -20,13 +25,18 @@
 # Home page of a site with no files (no index page): empty.html ("This
 #   website is coming soon") instead of the 404 page (nginx) or the
 #   distribution's "HTTP Server Test Page" (Apache). Only for the home page
-#   itself; other missing paths keep the 404 page.
+#   itself, and only while the site's root has no index.php/.html/.htm (so a
+#   home page blocked by a rule shows the 403 page); other missing paths keep
+#   the 404 page.
 #
 # Apache
 #   /etc/httpd/conf.d/00-reqad-error-pages.conf: ErrorDocument + Alias,
 #   ServerTokens Prod, ServerSignature Off. Apache cannot change the status
 #   code of an ErrorDocument, so 403 keeps its own page there (and the empty
 #   site's home page answers 403, as before).
+#   A request the ModSecurity add-on blocked: its rules answer 403 and set
+#   the variable REQAD_MODSEC (modsec-helper.sh, once this file mentions it);
+#   a rewrite in the pages' folder then serves the "Request blocked" page.
 #   The httpd package's conf.d/welcome.conf (its test page on `/`, plus
 #   /.noindex.html and /poweredby.png on every site) loads after our file and
 #   would win, so its lines are commented out - the way the file itself says
@@ -66,22 +76,35 @@ if command -v nginx >/dev/null 2>&1 && [ -d /etc/nginx/conf.d ]; then
 # Reqad error pages -- managed by scripts/update/setup_error_pages.sh.
 # Included at server level by each vhost. Only errors nginx produces itself
 # get these pages (fastcgi_intercept_errors is off), so WordPress keeps its
-# own 404 and maintenance pages. 403 is answered as 404: a blocked file looks
-# the same as a missing one.
-error_page 403 =404 /reqad-error/404.html;
+# own 404 and maintenance pages. 403 keeps its status and says "Access
+# denied": a deny rule, a ModSecurity rule or the firewall must never look
+# like a missing page or an empty site. 406 = blocked by the ModSecurity
+# add-on's rules: a 403 with the "Request blocked" page.
+error_page 403 /reqad-error/403.html;
 error_page 404 /reqad-error/404.html;
+error_page 406 =403 /reqad-error/blocked.html;
 error_page 500 /reqad-error/500.html;
 error_page 502 /reqad-error/502.html;
 error_page 503 /reqad-error/503.html;
 error_page 504 /reqad-error/504.html;
 
+# The site's own root, kept before a location (the alias below) changes it.
+set \$reqad_site_root \$document_root;
+
 location ^~ /reqad-error/ {
     internal;
     alias $PAGES/;
-    # The home page of a site with no files yet: "coming soon" instead of
-    # the 404 page. \$request_uri is still the visitor's own request here.
-    # 'last' (not 'break'): alias cannot serve a URI rewritten in place.
-    if (\$request_uri ~ "^/+(\?.*)?\$") {
+    # The home page of a site with no index page yet: "coming soon" instead
+    # of 403/404 - only while the root really has none, so a home page that
+    # was blocked keeps its own page. \$request_uri is still the visitor's
+    # own request here. 'last' (not 'break'): alias cannot serve a URI
+    # rewritten in place.
+    set \$reqad_empty "";
+    if (\$request_uri ~ "^/+(\?.*)?\$") { set \$reqad_empty 1; }
+    if (-f \$reqad_site_root/index.php) { set \$reqad_empty ""; }
+    if (-f \$reqad_site_root/index.html) { set \$reqad_empty ""; }
+    if (-f \$reqad_site_root/index.htm) { set \$reqad_empty ""; }
+    if (\$reqad_empty) {
         rewrite ^/reqad-error/40[34]\.html\$ /reqad-error/empty.html last;
     }
 }
@@ -172,9 +195,21 @@ ServerSignature Off
 
 Alias /reqad-error/ $PAGES/
 <Directory $PAGES>
-    Options None
+    # SymLinksIfOwnerMatch: a RewriteRule in a folder needs it (with None
+    # Apache refuses the rule and answers every error with its own page);
+    # the folder holds only root's plain files.
+    Options SymLinksIfOwnerMatch
     AllowOverride None
     Require all granted
+    # A request the ModSecurity add-on's rules blocked (they set REQAD_MODSEC;
+    # an ErrorDocument is an internal redirect, hence REDIRECT_): its 403
+    # shows "Request blocked" - also on the home page of a site with no files.
+    <IfModule rewrite_module>
+        RewriteEngine On
+        RewriteBase /reqad-error/
+        RewriteCond %{ENV:REDIRECT_REQAD_MODSEC} =1
+        RewriteRule ^(?:403|empty)\.html\$ blocked.html [L]
+    </IfModule>
 </Directory>
 
 ErrorDocument 403 /reqad-error/403.html
@@ -185,9 +220,12 @@ ErrorDocument 503 /reqad-error/503.html
 ErrorDocument 504 /reqad-error/504.html
 
 # The home page of a site with no files yet (no index page): "coming soon".
+# Only while the root has no index page, so a blocked home page keeps 403.
 <LocationMatch "^/+\$">
     Options -Indexes
-    ErrorDocument 403 /reqad-error/empty.html
+    <If "! -f '%{DOCUMENT_ROOT}/index.php' && ! -f '%{DOCUMENT_ROOT}/index.html' && ! -f '%{DOCUMENT_ROOT}/index.htm'">
+        ErrorDocument 403 /reqad-error/empty.html
+    </If>
 </LocationMatch>
 EOF
 )

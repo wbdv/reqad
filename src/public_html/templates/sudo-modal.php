@@ -91,11 +91,29 @@ $sudo_pk  = $sudo_p && auth_rp_id() !== '' && auth_passkeys_on() && auth_passkey
 		form.reset();
 		pw.classList.remove('is-invalid');
 		if (code) code.classList.remove('is-invalid');
-		bootstrap.Modal.getOrCreateInstance(modal).show();
+		// One dialog at a time: two open dialogs' focus traps pull focus from
+		// each other forever (Bootstrap is loaded twice: its bundle + tabler).
+		// The dialog the form is in steps aside and comes back on Cancel.
+		var host = f.closest('.modal.show') || f.querySelector('.modal.show');
+		if (host && host !== modal) {
+			away = host;
+			host.addEventListener('hidden.bs.modal', open, { once: true });
+			bootstrap.Modal.getOrCreateInstance(host).hide();
+		} else {
+			away = null;
+			open();
+		}
 	}, true);
 
+	var away = null;
+	function open() { bootstrap.Modal.getOrCreateInstance(modal).show(); }
+
 	modal.addEventListener('shown.bs.modal', function () { pw.focus(); });
-	modal.addEventListener('hidden.bs.modal', function () { pending = null; });
+	modal.addEventListener('hidden.bs.modal', function () {
+		pending = null;
+		if (away) bootstrap.Modal.getOrCreateInstance(away).show();    // cancelled
+		away = null;
+	});
 
 	function confirm() {
 		if (busy || !pending) return;
@@ -121,6 +139,7 @@ $sudo_pk  = $sudo_p && auth_rp_id() !== '' && auth_passkeys_on() && auth_passkey
 	function confirmed(left) {
 		deadline = Date.now() + left * 1000;
 		var p = pending;
+		away = null;                                // sent: the form's dialog stays closed
 		bootstrap.Modal.getOrCreateInstance(modal).hide();
 		pending = p;
 		resend();

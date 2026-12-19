@@ -86,6 +86,22 @@ foreach ($res['rules'] as $r) {
         printf("          then %s%s\n", $a['type'], $a['value'] !== '' ? ' "' . $a['value'] . '"' : '');
 }
 
+/* cPanel's Exim filters forward to any number of addresses; Sieve stops at
+   sieve_max_redirects / sieve_max_actions, and past them the whole script fails
+   on every message it matches (nothing forwarded, the mail only kept). Such a
+   rule is still imported as it was - raising the limit makes it work - but the
+   transfer (tr_import_filters(), the "OVER LIMIT" lines) warns about it. */
+$lim = sieve_limits();
+foreach ($res['rules'] as $r) {
+    $acts = json_decode($r['actions'], true);
+    if (sieve_rule_limit_error($acts) === '')
+        continue;
+    $nr = count(array_filter($acts, function ($a) { return $a['type'] === 'redirect'; }));
+    printf("  OVER LIMIT  \"%s\" forwards to %d addresses in %d actions, but this server allows %d (sieve_max_redirects) and %s (sieve_max_actions):"
+         . " it forwards nothing and the mail stays in the mailbox until the limit is raised in /etc/dovecot/conf.d/90-sieve.conf (then systemctl reload dovecot).\n",
+           $r['name'], $nr, count($acts), $lim['redirects'], $lim['actions'] ?: 'any number');
+}
+
 /* Never half-translate: what could not be converted is shown verbatim so the
    admin can recreate it by hand, and it is NOT counted as imported. */
 if ($res['skipped']) {

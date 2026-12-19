@@ -473,10 +473,15 @@ function dns_cluster_health_collect($wait = 45, $registry = false) {
 			'in_step' => (int)$c['in_step'], 'total' => (int)$c['total'],
 			'behind' => array_slice(array_keys($c['behind']), 0, 20), 'missing' => array_slice($c['missing'], 0, 20), 'late' => $late);
 	}
-	/* secondaries no longer on the list */
-	foreach (array_keys($h['last']) as $n)
-		if (!in_array($n, array_column($sec, 'name'), true))
+	/* secondaries no longer on the list (their events too, but the "removed" one;
+	   also clears names that were never this server's, e.g. a file copied in) */
+	$names = array_column($sec, 'name');
+	foreach (array_keys($h['last'] + $h['samples']) as $n)
+		if (!in_array($n, $names, true))
 			unset($h['last'][$n], $h['samples'][$n]);
+	$h['events'] = array_values(array_filter($h['events'], function ($e) use ($names) {
+		return is_array($e) && isset($e[1]) && (in_array($e[1], $names, true) || ($e[2] ?? '') === 'removed');
+	}));
 
 	$h['primary'] = array_values(array_filter($h['primary'], function ($s) use ($keep) { return $s[0] >= $keep; }));
 	$h['events'] = array_slice(array_values(array_filter($h['events'], function ($e) use ($keep) { return $e[0] >= $keep; })), -300);

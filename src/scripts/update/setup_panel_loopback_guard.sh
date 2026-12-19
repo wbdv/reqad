@@ -2,8 +2,10 @@
 # Stop hosting accounts from connecting to the panel's ports over loopback.
 #
 # The panel (2087, later 2083) and the services behind it listen on, or are
-# reachable through, the loopback interface: wetty on 127.0.0.1:3000 runs a
-# shell for whichever user the panel last picked, monit on 127.0.0.1:2812
+# reachable through, the loopback interface: wetty on 127.0.0.1:3000 ran a
+# shell for whichever user the panel last picked (retired 2026-11 for
+# bin/reqad-terminal; the port stays closed in case an old one still runs),
+# monit on 127.0.0.1:2812
 # accepts any local client (`allow localhost`), and the wordfence console uses
 # websocat on 2122. A connection from the server to its OWN public IP also
 # travels over `lo`. So code running as a hosting account - a hacked plugin, a
@@ -23,6 +25,12 @@
 #
 #   /usr/local/csf/bin/reqad-post.sh  root-owned, 0700, regenerated every run
 #   csfpost.sh                        one managed line that calls it
+#
+# Apache (user apache, a system user) is held to the same ports: with
+# mod_proxy_http loaded (Rocky's default, so Apache behind nginx has it), a
+# RewriteRule [P] in any site's .htaccess makes Apache open the connection,
+# and Apache checks <Proxy> sections before .htaccess rewrites run. Apache
+# never needs those ports itself (nginx proxies to it, not the other way).
 #
 # The rules are applied immediately as well, so no csf restart is needed.
 # Idempotent; a no-op when csf is not installed.
@@ -85,7 +93,7 @@ cat > "$TMP" <<EOF
 #!/bin/bash
 # Managed by Reqad (scripts/update/setup_panel_loopback_guard.sh) - regenerated
 # on every update, local edits are lost. Rejects connections from hosting
-# accounts (uid $UID_RANGE) to the panel's ports over loopback.
+# accounts (uid $UID_RANGE) and Apache to the panel's ports over loopback.
 PORTS="$PORTS"
 for T in "$IPT" $( [ "$IPV6" = "1" ] && echo "\"$IPT6\"" ); do
     [ -x "\$T" ] || continue
@@ -96,6 +104,12 @@ for T in "$IPT" $( [ "$IPV6" = "1" ] && echo "\"$IPT6\"" ); do
     # $APP_PORTS (the kernel's range starts at 32768) was rejected, and about
     # one connection in four to an app - nginx's included - hung.
     \$T -w -A REQADLO -p tcp --syn -m multiport --dports "\$PORTS" -m owner --uid-owner $UID_RANGE -j REJECT --reject-with tcp-reset
+    # Apache, for a site's .htaccess proxy rules (RewriteRule [P]): the panel's
+    # ports and the accounts' apps (apps are behind nginx, never Apache)
+    if A=\$(id -u apache 2>/dev/null); then
+        \$T -w -A REQADLO -p tcp --syn -m multiport --dports "\$PORTS" -m owner --uid-owner "\$A" -j REJECT --reject-with tcp-reset
+        \$T -w -A REQADLO -p tcp --syn --dport $APP_PORTS -m owner --uid-owner "\$A" -j REJECT --reject-with tcp-reset
+    fi
     # apps: each port is for its own account only ("<port> <uid>" per line)
     if [ -r "$APP_PORTS_FILE" ]; then
         while read -r P U; do
@@ -122,7 +136,7 @@ fi
 
 # ── apply now ────────────────────────────────────────────────────────────────
 if "$HOOK" && $IPT -w -C OUTPUT -o lo -j REQADLO 2>/dev/null; then
-    echo "setup_panel_loopback_guard: hosting accounts can no longer reach ports $PORTS on loopback"
+    echo "setup_panel_loopback_guard: hosting accounts$(id -u apache >/dev/null 2>&1 && echo ' and Apache') can no longer reach ports $PORTS on loopback"
 else
     echo "setup_panel_loopback_guard: WARNING - rules not active, check $HOOK"
 fi

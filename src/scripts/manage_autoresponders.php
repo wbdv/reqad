@@ -45,7 +45,7 @@ foreach ($rows as $row) {
     /* A mailbox left over from the exim backend counts as inactive above, so
        the write below happens on the first run after the switch and migrates it. */
     if ($should_be_active && !$is_active) {
-        $err = autoresponder_apply($user, $domain, $row['subject'], $row['message']);
+        $err = autoresponder_apply($user, $domain, $row['subject'], $row['message'], (string)($row['html'] ?? ''));
         echo date('Y-m-d H:i:s') . ($err === ''
             ? " activated autoresponder for $user@$domain\n"
             : " FAILED to activate autoresponder for $user@$domain: $err\n");

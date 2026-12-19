@@ -22,7 +22,7 @@
 #            changed files go to /var/lib/reqad/symlink-protection/<time>/.
 #
 # Before turning it on, links that would stop working are listed. Runs on
-# every update; idempotent.
+# every update (then only the .htaccess check walks the sites); idempotent.
 #
 # Usage: setup_symlink_protection.sh [--dry-run|--htaccess|--remove]
 #   --htaccess  only fix .htaccess files (the dashboard asks for it when Apache
@@ -63,17 +63,33 @@ docroots() {
         | awk '{print $2}' | tr -d '";' | sort -u
 }
 
+# the document roots without those inside another one (an addon site in
+# public_html), so each tree is walked once; a root that is a link (Git
+# deployments) is kept, the walk of its parent does not follow it
+top_docroots() {
+    local d p
+    local -A kept=()
+    while IFS= read -r d; do
+        [ -d "$d" ] || continue
+        if [ ! -L "$d" ]; then
+            p=$d
+            while p=${p%/*}; [ -n "$p" ]; do [ -n "${kept[$p]:-}" ] && continue 2; done
+        fi
+        kept[$d]=1
+        printf '%s\n' "$d"
+    done < <(docroots)
+}
+
 # links whose owner differs from their target's: they stop being served
 mismatched_links() {
     local d l t
-    for d in $(docroots); do
-        [ -d "$d" ] || continue
+    while IFS= read -r d; do
         find "$d/" -xdev -type l 2>/dev/null | while read -r l; do
             t=$(readlink -f "$l") || continue
             [ -e "$t" ] || continue
             [ "$(stat -c %u "$l")" = "$(stat -c %u "$t")" ] || echo "$l ($(stat -c %U "$l")) -> $t ($(stat -c %U "$t"))"
         done
-    done
+    done < <(top_docroots)
 }
 
 # Apache counts only where it reads the files as apache
@@ -81,12 +97,12 @@ apache_used() {
     [ "$PHP_MODE" = fpm ] && { [ "$WEB_FRONT" = httpd ] || [ "$WEB_BACKEND" = httpd ]; } && command -v httpd >/dev/null 2>&1
 }
 
+# Every update: an account may have uploaded one since. One grep for many
+# files (it was a grep per .htaccess) over each tree once.
 fix_htaccess() {
     local d f n=0
-    for d in $(docroots); do
-        [ -d "$d" ] || continue
+    while IFS= read -r d; do
         while IFS= read -r -d '' f; do
-            grep -qiE '^[[:space:]]*Options[[:space:]].*FollowSymLinks' "$f" || continue
             n=$((n + 1))
             if [ "$MODE" = dry ]; then say "would change FollowSymLinks to SymLinksIfOwnerMatch in $f"; continue; fi
             backup "$f"
@@ -94,8 +110,8 @@ fix_htaccess() {
             sed -E 's/^([[:space:]]*Options[[:space:]].*)([+-]?)FollowSymLinks/\1\2SymLinksIfOwnerMatch/I' "$f" > "$f.reqad-tmp" \
                 && cat "$f.reqad-tmp" > "$f"; rm -f "$f.reqad-tmp"
             say "$f: FollowSymLinks -> SymLinksIfOwnerMatch"
-        done < <(find "$d/" -xdev -name .htaccess -type f -print0 2>/dev/null)
-    done
+        done < <(find "$d/" -xdev -name .htaccess -type f -exec grep -liZE '^[[:space:]]*Options[[:space:]].*FollowSymLinks' {} + 2>/dev/null)
+    done < <(top_docroots)
     [ "$n" -gt 0 ] || say ".htaccess files: none asks for FollowSymLinks"
 }
 
@@ -117,10 +133,14 @@ fi
 
 # ── nginx ────────────────────────────────────────────────────────────────────
 if [ "$WEB_FRONT" = nginx ] && command -v nginx >/dev/null 2>&1; then
-    m=$(mismatched_links)
-    if [ -n "$m" ]; then
-        say "these links point at files of another owner and will answer 403/404:"
-        echo "$m" | sed 's/^/    /'
+    # the links list matters only before the rule is turned on (it walked
+    # every file of every site on every update)
+    if [ ! -f "$NCONF" ]; then
+        m=$(mismatched_links)
+        if [ -n "$m" ]; then
+            say "these links point at files of another owner and will answer 403/404:"
+            echo "$m" | sed 's/^/    /'
+        fi
     fi
     if [ -f "$NCONF" ]; then
         say "nginx: already on"

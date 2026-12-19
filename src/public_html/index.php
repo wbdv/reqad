@@ -1,5 +1,4 @@
 <?php
-    #phpinfo(); exit;
   	if(in_array('shell_exec', explode(',', ini_get('disable_functions'))) || !function_exists('shell_exec')) {
 		echo "<pre style=\"border:1px solid #FCC;background:#FEE;color:#D55;padding:20px;max-width:300px;text-align:center;margin:20% auto;\"><b>Error:</b> Reqad requires shell_exec function.</pre>";
 		exit;
@@ -68,7 +67,7 @@
 		'databases' 		=> array('create-database', 'delete-database', 'change-db-password', 'assign-database'),
 		'email-accounts' 	=> array('create-email', 'edit-email', 'delete-email'),
 		'email'				=> array('clamav-exim'),
-		'email-config'		=> array('save-mail-settings', 'save-mail-rbl', 'save-mail-dbl', 'save-mail-skiprbl', 'reset-mail-limit'),
+		'email-config'		=> array('save-mail-settings', 'save-mail-rbl', 'save-mail-dbl', 'save-mail-skiprbl', 'reset-mail-limit', 'mail-hold-release', 'mail-hold-frozen'),
 		'forwarders'		=> array('create-forwarder', 'edit-forwarder', 'delete-forwarder'),
 		'autoresponders'	=> array('create-autoresponder', 'edit-autoresponder', 'delete-autoresponder'),
 		'email-filters'		=> array('create-email-filter', 'edit-email-filter', 'delete-email-filter', 'save-email-filter-raw'),
@@ -80,6 +79,7 @@
 							       'security-sessions-revoke-all', 'security-unban', 'security-fw', 'security-device-forget', 'security-email', 'security-passkey', 'security-shell-default', 'security-shell-log'),
 		'deployments'		=> array('deploy-site-save', 'deploy-site-remove'),
 		'bandwidth'			=> array('stats-settings', 'stats-geoip-update'),
+		'resources'			=> array('resources-stop'),
 		'api-access'		=> array('api-access-toggle', 'api-access-token-create', 'api-access-token-revoke'),
 		'ai-access'			=> array('ai-access-toggle', 'ai-access-token-create', 'ai-access-token-revoke'),
 		'dns-settings'		=> array('dns-settings'),
@@ -89,8 +89,7 @@
 		'php-settings'		=> array('php-settings'),
 		'wp-toolkit'		=> array('wp-install', 'wp-clone', 'wp-auto-login'),
 		'reboot'			=> array('reboot-server'),
-		'backup'			=> array('generate-backup', 'delete-backup', 'download-backup', 'restore-backup',
-							       'remote-backup-settings', 'remote-backup-cron', 'remote-backup-restore',
+		'backup'			=> array('remote-backup-settings', 'remote-backup-cron', 'remote-backup-restore',
 							       'remote-backup-restore-server', 'backup-exclude'),
 		'ssh-keys'			=> array('add-ssh-key', 'delete-ssh-key'),
 		'cron'				=> array('create-cron', 'edit-cron', 'delete-cron'),
@@ -155,6 +154,8 @@
         exit;
     }
 
+    $page_wide = true;   // the table has many columns: use more of a big screen
+
     switch ($route) {
         case 'accounts':
             $page = isset($_GET["page"])?(int)($_GET["page"]):0;
@@ -173,6 +174,10 @@
             break;
         case 'resources':
             include('templates/resources.php');
+            break;
+        case 'app-installer':
+            // App Installer: every account's apps, the switch and the apps offered
+            include('templates/app-installer.php');
             break;
         case 'shell-activity':
             // Accounts & Domains > Shell Activity: /shell-activity/[<user>/]
@@ -198,6 +203,9 @@
             break;
 		case 'services':
             include('templates/services.php');
+            break;
+		case 'processes':
+            include('templates/processes.php');
             break;
 		case 'apache':
             include('templates/apache.php');
@@ -226,6 +234,9 @@
 			break;
 		case 'spam-filters':
 			include('templates/spam-filters.php');
+			break;
+		case 'mailing-lists':
+			include('templates/mailing-lists.php');
 			break;
         case 'check-email-settings':
             include('templates/check-email-settings.php');
@@ -276,7 +287,7 @@
             include('templates/php-settings.php');
             break;
         case 'wp-toolkit':
-            // Per-site page: /wp-toolkit/<user>/ (and /wp-toolkit/<user>/screenshot)
+            // Per-site page: /wp-toolkit/<id>/ (and /wp-toolkit/<id>/screenshot); /wp-toolkit/<user>/ = its main site
             $wp_user = isset($reqs[2]) ? preg_replace('/[^a-z0-9]/', '', $reqs[2]) : '';
             if($wp_user != '')
                 include('templates/wp-site.php');

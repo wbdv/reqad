@@ -49,9 +49,14 @@ fi
 mkdir -p "$VOLATILE"
 chmod 1777 "$VOLATILE"
 
+# The clean-up below walks every home; once it has run with the setting in
+# place nothing new can appear, so later updates skip it.
+MARK=/var/lib/reqad/update-done/maildir-dotfiles-cleaned
+changed=0
 if grep -q '^mail_volatile_path' "$CONF"; then
     echo "Volatile path already configured."
 else
+    changed=1
     cp -a "$CONF" "$CONF.bak-$STAMP"
     cat >> "$CONF" <<'BLOCK'
 
@@ -84,6 +89,10 @@ BLOCK
 fi
 
 # ── clean up what the old layout already created ────────────────────────────
+if [ "$changed" = 0 ] && [ -f "$MARK" ]; then
+    echo "Old lock mailboxes were already cleaned up."
+    exit 0
+fi
 # These directories only ever held lock files; dovecot turned them into maildirs
 # by listing them. Anything with actual mail in it is left alone and reported —
 # a mailbox named "dovecot/lda-dupes/locks" should not contain mail, so if one
@@ -116,3 +125,4 @@ if [ -n "$subs" ]; then
 fi
 
 echo "Done."
+mkdir -p -m 0700 "${MARK%/*}" && touch "$MARK"

@@ -123,6 +123,10 @@ function email_filter_rule(array $o, array $old = null, $admin_tier = false) {
 	}
 	if (!$al)
 		return array(null, 'A filter needs at least one action.');
+	/* past Pigeonhole's limits the rule would fail on every message (nothing
+	   forwarded, the mail only kept), so it is refused here instead */
+	if (($e = sieve_rule_limit_error($al)) !== '')
+		return array(null, $e);
 
 	$b = function ($k, $def) use ($o) {
 		if (!array_key_exists($k, $o)) return $def;
@@ -645,11 +649,18 @@ function spam_settings_set($account, array $o) {
 
 /* ---- Mail DNS: MX, SPF, DKIM, DMARC -----------------------------------------
    Asked at the domain's own name server (a fix shows at once, no resolver
-   cache in the way), in one dig per domain, the domains in parallel. */
+   cache in the way), in one dig per domain, the domains in parallel. The
+   name servers come from the resolver, which may still hold an old set (s10,
+   2026-11-22: ns3/ns4 that no longer exist, for a day after a move), so each
+   is tried in turn until one answers for the zone, then the resolver itself;
+   when none does the check says it could not look ('lookup' => 'failed')
+   instead of "no MX" - a "fix" then would add records the domain may not
+   want. */
 
 /* Run dig for each job (key => arguments, already escaped) at the same time. */
 function mail_dns_dig(array $jobs) {
 	$procs = array();
+	/* every dig at once: a few hundred domains are a few hundred processes */
 	foreach ($jobs as $k => $args) {
 		$p = proc_open('dig +time=3 +tries=1 '.$args, array(0 => array('file', '/dev/null', 'r'), 1 => array('pipe', 'w'), 2 => array('file', '/dev/null', 'w')), $pipes);
 		if (is_resource($p))
@@ -662,6 +673,33 @@ function mail_dns_dig(array $jobs) {
 		proc_close($pp[0]);
 	}
 	return $out;
+}
+
+/* Did a dig with +comments get a real answer to its FIRST question: a
+   NOERROR or NXDOMAIN reply, with the aa flag when a name server was named
+   ($auth) - a server that does not hold the zone answers with a referral or
+   REFUSED, and one whose name does not resolve or that is down gives no
+   reply at all. */
+function mail_dns_answered($out, $auth) {
+	if (!preg_match('/status: ([A-Z]+),[^\n]*\n;; flags: ([a-z ]*);/', (string)$out, $m))
+		return false;
+	if ($m[1] !== 'NOERROR' && $m[1] !== 'NXDOMAIN')
+		return false;
+	return !$auth || in_array('aa', preg_split('/\s+/', trim($m[2])), true);
+}
+
+/* The first of $servers (name server names) that answers for $domain's zone
+   itself, '' when none does. For the pages that ask one server many things. */
+function mail_dns_auth_ns($domain, array $servers) {
+	foreach ($servers as $s) {
+		$s = rtrim(trim((string)$s), '.');
+		if ($s === '' || !preg_match('/^[a-z0-9.-]+$/i', $s))
+			continue;
+		$o = mail_dns_dig(array('q' => '+noall +comments '.escapeshellarg('@'.$s).' '.escapeshellarg($domain).' SOA'));
+		if (mail_dns_answered($o['q'] ?? '', true))
+			return $s;
+	}
+	return '';
 }
 
 /* dig +short output -> its lines (no ";; timed out" comments). */
@@ -709,20 +747,44 @@ function mail_dns_check_many(array $domains) {
 	$domains = array_values(array_unique(array_filter(array_map('strtolower', $domains), 'valid_domain')));
 	if (!$domains)
 		return array();
-	$ns = array();
-	foreach (mail_dns_dig(array_combine($domains, array_map(function ($d) { return '+short NS '.escapeshellarg($d); }, $domains))) as $d => $o) {
-		$l = mail_dns_short($o);
-		$ns[$d] = $l ? rtrim($l[0], '.') : '';
-	}
+	$nslist = array();
+	foreach (mail_dns_dig(array_combine($domains, array_map(function ($d) { return '+short NS '.escapeshellarg($d); }, $domains))) as $d => $o)
+		$nslist[$d] = array_values(array_unique(array_filter(array_map(function ($l) { return strtolower(rtrim($l, '.')); }, mail_dns_short($o)),
+			function ($l) { return (bool)preg_match('/^[a-z0-9.-]+$/', $l); })));
 	$sel = array();
-	$jobs = array();
-	foreach ($domains as $d) {
+	foreach ($domains as $d)
 		$sel[$d] = mail_dns_selector($d);
-		$jobs[$d] = '+noall +answer'.($ns[$d] !== '' ? ' '.escapeshellarg('@'.$ns[$d]) : '')
-			.' '.escapeshellarg($d).' MX '.escapeshellarg($d).' TXT '.escapeshellarg($d).' A '
-			.escapeshellarg($sel[$d].'._domainkey.'.$d).' TXT '.escapeshellarg('_dmarc.'.$d).' TXT';
+	/* round n asks every domain still without an answer at its n-th name
+	   server; after the last one, the resolver; after that it failed */
+	$ans = $ns = $failed = $try = array();
+	$left = $domains;
+	while ($left) {
+		$jobs = $used = array();
+		foreach ($left as $d) {
+			$i = $try[$d] ?? 0;
+			if ($i > count($nslist[$d] ?? array())) {
+				$failed[$d] = true;
+				continue;
+			}
+			$used[$d] = $nslist[$d][$i] ?? '';
+			$jobs[$d] = '+noall +answer +comments'.($used[$d] !== '' ? ' '.escapeshellarg('@'.$used[$d]) : '')
+				.' '.escapeshellarg($d).' MX '.escapeshellarg($d).' TXT '.escapeshellarg($d).' A '
+				.escapeshellarg($sel[$d].'._domainkey.'.$d).' TXT '.escapeshellarg('_dmarc.'.$d).' TXT';
+		}
+		$left = array();
+		foreach ($jobs ? mail_dns_dig($jobs) : array() as $d => $o) {
+			if (mail_dns_answered($o, $used[$d] !== '')) {
+				$ans[$d] = $o;
+				$ns[$d] = $used[$d];
+			} else {
+				$try[$d] = ($try[$d] ?? 0) + 1;
+				$left[] = $d;
+			}
+		}
 	}
-	$ans = mail_dns_dig($jobs);
+	foreach ($domains as $d)
+		if (!isset($ns[$d]))
+			$ns[$d] = $nslist[$d][0] ?? '';
 	$rec = array();
 	$mxhosts = array();
 	foreach ($domains as $d) {
@@ -789,6 +851,18 @@ function mail_dns_check_many(array $domains) {
 			$match = $p === $key;
 		}
 		$checks = $missing = $fix = array();
+		if (isset($failed[$d])) {
+			/* nothing is known: no state of a record, nothing to fix */
+			$why = $nslist[$d] ? 'none of its name servers ('.implode(', ', $nslist[$d]).') answered for it'
+			                   : 'the DNS did not answer';
+			foreach (array('mx', 'spf', 'dkim', 'dmarc') as $k)
+				$checks[$k] = array('state' => 'warn', 'text' => $k === 'mx' ? "Could not check: $why. Try again in a few minutes." : 'Not checked.');
+			$out[$d] = array('domain' => $d, 'ns' => $ns[$d], 'ns_all' => $nslist[$d], 'lookup' => 'failed', 'mx' => array(), 'mx_local' => false,
+				'spf' => '', 'spf_count' => 0, 'dkim' => '', 'dkim_selector' => $sel[$d], 'dkim_match' => null,
+				'dmarc' => '', 'dmarc_policy' => '', 'checks' => $checks, 'missing' => array(), 'fixable' => array(),
+				'expected' => mail_dns_expected($d, $sel[$d], $key));
+			continue;
+		}
 		if (!$r['mx']) {
 			$checks['mx'] = array('state' => 'bad', 'text' => "There is no MX record: mail to @$d cannot be delivered.");
 			$fix[] = 'mx';
@@ -831,7 +905,7 @@ function mail_dns_check_many(array $domains) {
 			$checks['dmarc'] = array('state' => 'ok', 'text' => $policy === 'none' ? 'Present, in monitoring mode (p=none): failing mail is still delivered.'
 				: "Present, failing mail is ".($policy === 'reject' ? 'refused' : 'sent to spam')." (p=$policy).");
 		}
-		$out[$d] = array('domain' => $d, 'ns' => $ns[$d], 'mx' => $r['mx'], 'mx_local' => $local,
+		$out[$d] = array('domain' => $d, 'ns' => $ns[$d], 'ns_all' => $nslist[$d], 'lookup' => 'ok', 'mx' => $r['mx'], 'mx_local' => $local,
 			'spf' => $spf[0] ?? '', 'spf_count' => count($spf), 'dkim' => $dkim, 'dkim_selector' => $sel[$d], 'dkim_match' => $match,
 			'dmarc' => $dmarc, 'dmarc_policy' => $policy, 'checks' => $checks, 'missing' => $missing, 'fixable' => $fix,
 			'expected' => mail_dns_expected($d, $sel[$d], $key));
@@ -906,6 +980,8 @@ function mail_dns_fix($domain) {
 	if (!valid_domain($domain) || !email_domain_exists($domain))
 		return result_error("$domain does not have mail on this server.");
 	$c = mail_dns_check($domain);
+	if (($c['lookup'] ?? 'ok') === 'failed')
+		return result_error("The DNS of $domain could not be checked, so nothing was added: ".$c['checks']['mx']['text'], array('check' => $c));
 	if (!$c['fixable'])
 		return result_ok("Nothing to add for $domain.", array('check' => $c));
 	if (dns_provider_load($db) === 'none')
@@ -1281,6 +1357,10 @@ function mail_provider_set($account, $domain, array $o, $preview = false) {
 	if ($switch)
 		mail_remote_set($domain, $plan['remote']);
 	$data['switched'] = $switch;
+	/* handed to the provider, or its MX written back here: the health item
+	   "Mail for <domain> goes to ..." is answered at once */
+	if ($switch && ($plan['remote'] || $zone !== '') && function_exists('health_item_refresh'))
+		health_item_refresh($db, 'mail_mx:'.$account.':'.$domain, null);
 	route_log("mail provider $domain: ".$plan['provider'].($zone !== '' ? ' (dns '.$zone.')' : ' (dns elsewhere)').($here ? ($switch ? '' : ', mail here not switched yet') : ', no mail here').' for '.$account);
 	plugin_hook('mail_provider.changed', array('account' => $account, 'domain' => $domain, 'provider' => $plan['provider'], 'remote' => $plan['remote'] && $switch));
 	if ($plan['remote'] && $n && ($switch || !$here))
@@ -1326,8 +1406,9 @@ function mail_spf_senders() {
 function mail_txt_now($name, array $sets = null) {
 	if ($sets !== null)
 		return dns_set_of($sets, $name, 'TXT')[0];
-	$ns = mail_dns_short(mail_dns_dig(array('ns' => '+short NS '.escapeshellarg(preg_replace('/^_dmarc\./', '', $name))))['ns'] ?? '');
-	$out = mail_dns_dig(array('t' => '+short'.($ns ? ' '.escapeshellarg('@'.rtrim($ns[0], '.')) : '').' TXT '.escapeshellarg($name)))['t'] ?? '';
+	$zone = preg_replace('/^_dmarc\./', '', $name);
+	$ns = mail_dns_auth_ns($zone, mail_dns_short(mail_dns_dig(array('ns' => '+short NS '.escapeshellarg($zone)))['ns'] ?? ''));
+	$out = mail_dns_dig(array('t' => '+short'.($ns !== '' ? ' '.escapeshellarg('@'.$ns) : '').' TXT '.escapeshellarg($name)))['t'] ?? '';
 	$vals = array();
 	foreach (mail_dns_short($out) as $l)
 		$vals[] = dns_txt_decode($l);
@@ -1563,6 +1644,219 @@ function mail_dmarc_set($account, $domain, array $c, $preview = false) {
 	return mail_txt_write($account, $domain, '_dmarc.'.$domain, 'dmarc', $record, $d['zone'], $preview, $warn);
 }
 
+/* Add the missing mail records of every mail domain at once (reqad email
+   dns-fix): what mail_dns_fix() adds for one domain - MX when there is none,
+   SPF when there is none (a record that is there is never changed), DKIM when
+   there is none or it is not this server's key, DMARC (p=none, the record a
+   new account gets) when there is none - limited to $kinds (mx, spf, dkim,
+   dmarc). Written into the zone at the DNS provider that holds the name (a
+   subdomain inside its parent's zone too; other TXT values at the name stay),
+   but only when that zone's name servers on the internet are the provider's
+   (dns_expected_nameservers(), or other names for their addresses): a zone
+   the provider still has for a domain that has moved its DNS elsewhere is
+   never written, the domain is listed as "dns elsewhere". A record the zone
+   already has that the name servers do not show yet is left alone (pending).
+   $only: just these domains; $preview: only say what would be done.
+   data.rows: {domain, account, zone, mx, spf, dkim, dmarc, state, note}: per
+   kind '' (nothing to do) | add | replace (DKIM of another key) | would add |
+   would replace | added | replaced | pending | failed | missing / wrong key
+   (dns elsewhere); state = done | would change | pending | dns elsewhere |
+   skipped | failed. Server-wide: the caller is the server's admin. */
+function mail_dns_fix_missing(array $only = array(), array $kinds = array(), $preview = false) {
+	global $db;
+	$all = array('mx', 'spf', 'dkim', 'dmarc');
+	$kinds = $kinds ? array_values(array_intersect($all, array_map('strtolower', $kinds))) : $all;
+	if (!$kinds)
+		return result_error('Nothing to fix: choose from mx, spf, dkim, dmarc.');
+	$ud = email_userdomains();
+	if ($only) {
+		$only = array_map(function ($d) { return strtolower(rtrim(trim((string)$d), '.')); }, $only);
+		foreach ($only as $d)
+			if (!isset($ud[$d]))
+				return result_error("$d does not have mail on this server.");
+		$ud = array_intersect_key($ud, array_flip($only));
+	}
+	$zones = array();
+	if (dns_managed()) {
+		dns_provider_load($db);
+		$z = get_zones();
+		if (!is_array($z))
+			return result_error('The DNS provider did not list its zones: '.preg_replace('/^Error:\s*/', '', (string)$z));
+		$zones = $z;
+	}
+	$checks = mail_dns_check_many(array_keys($ud));
+	ksort($checks);
+
+	/* the zones that would be written: who serves them on the internet */
+	$want = array();
+	foreach ($checks as $d => $c)
+		if (($c['lookup'] ?? 'ok') !== 'failed' && array_intersect($kinds, $c['fixable']) && ($zone = dns_zone_for($d, $zones)) !== '')
+			$want[$zone] = true;
+	$served = array();
+	if ($want) {
+		$zl = array_keys($want);
+		$dig = mail_dns_dig(array_combine($zl, array_map(function ($z) { return '+short NS '.escapeshellarg($z); }, $zl)));
+		foreach ($zl as $zone) {
+			$have = array_values(array_unique(array_map('dns_host_canon', mail_dns_short($dig[$zone] ?? ''))));
+			$exp = dns_expected_nameservers($zone);
+			$ours = !$exp || array_intersect($have, $exp);
+			if (!$ours && $have) {
+				$ea = array();
+				foreach ($exp as $n)
+					$ea = array_merge($ea, dns_ns_addrs($n, true));
+				foreach ($have as $n)
+					if (array_intersect(dns_ns_addrs($n, true), $ea))
+						$ours = true;
+			}
+			$served[$zone] = array('ours' => (bool)$ours, 'ns' => $have);
+		}
+	}
+
+	$label = array('mx' => 'MX', 'spf' => 'SPF', 'dkim' => 'DKIM', 'dmarc' => 'DMARC');
+	$rows = $written = array();
+	foreach ($checks as $d => $c) {
+		$row = array('domain' => $d, 'account' => $ud[$d] ?? '', 'zone' => '', 'mx' => '', 'spf' => '', 'dkim' => '', 'dmarc' => '', 'state' => '', 'note' => '');
+		if (($c['lookup'] ?? 'ok') === 'failed') {
+			$rows[] = array('state' => 'skipped', 'note' => 'its DNS could not be checked') + $row;
+			continue;
+		}
+		$fix = array_values(array_intersect($kinds, $c['fixable']));
+		if (!$fix)
+			continue;
+		$repl = array('dkim' => $c['dkim'] !== '');   // a DKIM record of another key
+		$zone = dns_zone_for($d, $zones);
+		$row['zone'] = $zone;
+		if ($zone === '' || !$served[$zone]['ours']) {
+			foreach ($fix as $k)
+				$row[$k] = !empty($repl[$k]) ? 'wrong key' : 'missing';
+			$ns = $zone !== '' ? $served[$zone]['ns'] : array();
+			$row['note'] = $zone === '' ? 'no zone at the DNS provider: fix it where its DNS is hosted'
+				: ($ns ? 'zone '.$zone.' is served by '.implode(', ', $ns).', not by this server\'s DNS provider'
+				       : 'zone '.$zone.' has no name servers on the internet');
+			$rows[] = array('state' => 'dns elsewhere') + $row;
+			continue;
+		}
+		$sets = dns_zone_sets($zone);
+		if (!is_array($sets)) {
+			$rows[] = array('state' => 'failed', 'note' => $sets) + $row;
+			continue;
+		}
+		$exp = $c['expected'];
+		$notes = $done = array();
+		$bad = $pend = $todo = 0;
+		foreach ($fix as $k) {
+			$name = $exp[$k]['name'];
+			$cur = dns_set_of($sets, $name, $exp[$k]['type']);
+			$now = $cur[0];
+			/* already in the zone: its name servers do not show it yet */
+			if ($k === 'mx' ? (bool)$now
+			    : ($k === 'dkim' ? in_array($exp[$k]['value'], $now, true)
+			    : (bool)preg_grep('/^\s*'.($k === 'spf' ? 'v=spf1' : 'v=dmarc1').'(\s|;|$)/i', $now))) {
+				$row[$k] = 'pending';
+				$pend++;
+				continue;
+			}
+			if (dns_set_of($sets, $name, 'CNAME')[0]) {
+				$row[$k] = 'failed';
+				$notes[] = $name.' is a CNAME';
+				$bad++;
+				continue;
+			}
+			$verb = !empty($repl[$k]) ? 'replace' : 'add';
+			if ($preview) {
+				$row[$k] = 'would '.$verb;
+				$todo++;
+				continue;
+			}
+			if ($k === 'dkim' || $k === 'mx') {
+				$e = trim((string)dns_zone_put($zone, $name, $exp[$k]['type'], $cur[1] ?: 3600, array($exp[$k]['value'])));
+				$ok = $e === '';
+				$err = preg_replace('/^Error:\s*(DNS API:\s*)?/', '', $e);
+			} else {
+				$w = mail_txt_write($row['account'], $d, $name, $k, $exp[$k]['value'], $zone, false, array());
+				$ok = $w['ok'];
+				$err = $w['error'] ?? '';
+			}
+			if ($ok) {
+				$row[$k] = $verb === 'replace' ? 'replaced' : 'added';
+				$done[] = $k;
+			} else {
+				$row[$k] = 'failed';
+				$notes[] = $label[$k].': '.$err;
+				$bad++;
+			}
+		}
+		if ($done) {
+			$written[$d] = $done;
+			route_log("mail dns fix $d (cli): ".implode(', ', array_map(function ($k) use ($label) { return $label[$k]; }, $done)));
+			plugin_hook('mail_dns.fixed', array('domain' => $d, 'records' => array_map(function ($k) use ($label) { return $label[$k]; }, $done)));
+		}
+		if ($pend)
+			$notes[] = 'pending = zone '.$zone.' has it; its name servers do not show it yet';
+		$row['note'] = implode('; ', $notes) ?: 'zone '.$zone;
+		$row['state'] = $bad ? 'failed' : ($todo ? 'would change' : ($done ? 'done' : 'pending'));
+		$rows[] = $row;
+	}
+	if ($written) {
+		/* the Needs attention items: a fresh check, the records just written
+		   counted as there (a secondary may still be waiting for its copy) */
+		sleep(2);
+		$after = mail_dns_check_many(array_keys($written));
+		foreach ($after as $d => &$c) {
+			$added = $written[$d] ?? array();
+			$c['pending'] = array_values(array_intersect($added, $c['fixable']));
+			$c['fixable'] = array_values(array_diff($c['fixable'], $added));
+			$c['missing'] = array_values(array_filter($c['missing'], function ($m) use ($added) {
+				foreach ($added as $k)
+					if (stripos($m, $k.' ') === 0)
+						return false;
+				return true;
+			}));
+		}
+		unset($c);
+		mail_dns_health_refresh($after);
+	}
+	$n = array_count_values(array_column($rows, 'state'));
+	$what = implode(', ', array_map(function ($k) use ($label) { return $label[$k]; }, $kinds));
+	if (!$rows)
+		$msg = 'Every mail domain'.($only ? ' asked' : '').' has its '.$what.' records.';
+	elseif ($preview)
+		$msg = ($n['would change'] ?? 0).' domain(s) would get records.';
+	else
+		$msg = 'Records added for '.count($written).' domain(s).';
+	$warn = array();
+	if (!empty($n['dns elsewhere']))
+		$warn[] = $n['dns elsewhere'].' domain(s) have their DNS elsewhere: fix their records there.';
+	if (!empty($n['failed']))
+		$warn[] = $n['failed'].' domain(s) could not be changed.';
+	if (!empty($n['skipped']))
+		$warn[] = $n['skipped'].' domain(s) were not checked: their name servers did not answer.';
+	return result_ok($msg, array('rows' => $rows, 'kinds' => $kinds), $warn);
+}
+
+/* reqad email dmarc-fix: mail_dns_fix_missing() for DMARC only, its rows as
+   {domain, account, state, note}, state = added | would add | pending |
+   dns elsewhere | skipped | failed. */
+function mail_dmarc_fix_missing(array $only = array(), $preview = false) {
+	$r = mail_dns_fix_missing($only, array('dmarc'), $preview);
+	if (!$r['ok'])
+		return $r;
+	$rows = array();
+	foreach ($r['data']['rows'] as $x) {
+		$st = $x['state'] === 'dns elsewhere' || $x['state'] === 'skipped' ? $x['state'] : ($x['dmarc'] === 'would add' ? 'would add' : $x['dmarc']);
+		$rows[] = array('domain' => $x['domain'], 'account' => $x['account'], 'state' => $st,
+		                'note' => $x['state'] === 'dns elsewhere' || $x['state'] === 'skipped' || $st === 'failed' || $st === 'pending' ? $x['note'] : 'zone '.$x['zone']);
+	}
+	$n = array_count_values(array_column($rows, 'state'));
+	if (!$rows)
+		$msg = 'Every mail domain'.($only ? ' asked' : '').' has a DMARC record.';
+	elseif ($preview)
+		$msg = ($n['would add'] ?? 0).' domain(s) would get a DMARC record.';
+	else
+		$msg = 'DMARC added for '.($n['added'] ?? 0).' domain(s).';
+	return result_ok($msg, array('rows' => $rows, 'record' => mail_dns_expected('', '', '')['dmarc']['value']), $r['warnings'] ?? array());
+}
+
 /* ---- Delivery log ------------------------------------------------------------
    The exim main log (the current file and the one before it), as messages:
    who sent it, to whom, and what happened to each recipient. With $domains
@@ -1728,6 +2022,18 @@ function mail_log_search($domains, $search = '', $limit = 50) {
 				if (preg_match('/ for (.+)$/', $tail, $t))
 					$g['for'] = preg_split('/\s+/', trim($t[1]));
 			} elseif (preg_match('/^(=>|->|==|\*\*) (\S+)(?: \([^)]*\))?(?: <([^>]+)>)?(.*)$/', $rest, $r)) {
+				$par = preg_match('/^(=>|->|==|\*\*) \S+ \(([^)]*)\)/', $rest, $t) ? $t[2] : '';
+				/* A forwarder's target that is a mailbox here is logged by its
+				   local part alone ("=> bob (bob@b.ro, fwd@a.ro) <fwd@a.ro>"):
+				   the LMTP answer names the full address, else the domain of the
+				   nearest parent. Without it every target of a forwarder had the
+				   same key and the last one (often the dropper's) hid the rest. */
+				if (strpos($r[2], '@') === false && $r[3] !== '') {
+					if (preg_match('/ C="250 [0-9.]+ <([^>@\s]+@[^>\s]+)>/', $r[4], $t))
+						$r[2] = $t[1];
+					elseif ($par !== '' && ($at = strrpos(trim(explode(',', $par)[0]), '@')) !== false)
+						$r[2] .= substr(trim(explode(',', $par)[0]), $at);
+				}
 				$to = $r[3] !== '' ? $r[3] : $r[2];
 				$via = $r[3] !== '' && strpos($r[2], '@') !== false && strcasecmp($r[2], $r[3]) !== 0 ? $r[2] : '';
 				if ($set !== null && strcasecmp(substr(strrchr($via, '@'), 1), $host) === 0)
@@ -1785,11 +2091,33 @@ function mail_log_search($domains, $search = '', $limit = 50) {
 			if ($mine || $ours($x['to']) || ($x['via'] !== '' && $ours($x['via'])))
 				foreach (mail_log_filtered($x, $sieve) as $y)
 					$rc[] = $y;
+		/* a forward-only address also reaches the dropper (the forwards router
+		   is unseen): its "discarded" is no news once a forward took it */
+		$sent = array();
+		foreach ($rc as $x)
+			if ($x['via'] !== '' && $x['status'] !== 'discarded')
+				$sent[strtolower($x['to'])] = true;
+		$rc = array_values(array_filter($rc, function ($x) use ($sent) {
+			return !($x['status'] === 'discarded' && $x['via'] === '' && isset($sent[strtolower($x['to'])]));
+		}));
 		$seen = array_map(function ($x) { return strtolower($x['to']); }, $rc);
-		foreach ($g['for'] as $f)
-			if (($mine || $ours($f)) && !in_array(strtolower($f), $seen, true))
+		/* Exim delivers an address once: a recipient that is also a forwarder's
+		   target is logged only as the forward (=> it (parent) <forwarder>) */
+		$fwd = array();
+		foreach ($g['recipients'] as $x)
+			if ($x['via'] !== '' && !isset($fwd[strtolower($x['via'])]))
+				$fwd[strtolower($x['via'])] = $x;
+		foreach ($g['for'] as $f) {
+			if (!($mine || $ours($f)) || in_array(strtolower($f), $seen, true))
+				continue;
+			if (isset($fwd[strtolower($f)])) {
+				$x = $fwd[strtolower($f)];
+				$rc[] = array('to' => $f, 'via' => '', 'status' => $x['status'], 'time' => $x['time'], 'detail' => $x['detail']);
+			} else {
 				$rc[] = array('to' => $f, 'via' => '', 'status' => $g['rejected'] !== '' ? 'refused' : 'waiting', 'time' => $g['time'],
 				              'detail' => $g['rejected']);
+			}
+		}
 		if (!$rc && !$mine)
 			continue;     // the domain was only in the subject: a stranger's message
 		/* in = from outside to these domains, out = from them to outside,

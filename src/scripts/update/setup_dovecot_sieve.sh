@@ -176,6 +176,11 @@ sieve_script autoresponder {
 sieve_plugins           = sieve_extprograms
 sieve_global_extensions = vnd.dovecot.pipe
 sieve_pipe_bin_dir      = /var/lib/reqad/sieve/bin
+# How many addresses one filter may redirect a message to (Pigeonhole's own
+# default is 4: a group filter with more fails on every message and the mail
+# only stays in the mailbox). Raise it here for a bigger group; Reqad's updates
+# never lower a value set here (setup_sieve_limits.sh).
+sieve_max_redirects = 10
 EOF
 
 # lmtp socket must be openable by exim (runs as exim, in the mail group); the

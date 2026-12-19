@@ -31,6 +31,15 @@
  * panel session is gone -- logout, revoked, expired, idle -- the mailbox is
  * logged out too. Basic-auth panels have no sessions and leave it empty.
  *
+ * Webmail Home (the reqad-account add-on, port 2096): when its nginx part is
+ * there (/etc/reqad/webmail-home.conf) mailbox owners sign in on Home and
+ * come here with a ticket of their Home session. Roundcube's own login page
+ * then sends them to Home's (and its login form is refused, so Home's checks
+ * cannot be walked around), sessions opened from Home get a "Webmail Home"
+ * button in the menu, and logging out here ends the Home session too. Their
+ * Settings > Filters (managesieve) is left out: Home's Filters page edits the
+ * same rules.
+ *
  * NOTE: this plugin deliberately declares no $task. It must be initialized on
  * every request of an auto-logged-in session, not just on 'login' — storage_init
  * has to re-apply the proxy credentials each time Roundcube reconnects to IMAP,
@@ -51,6 +60,15 @@ class reqad_autologin extends rcube_plugin
     /** Roundcube's background polls: they must not count as panel activity. */
     private $background_actions = ['refresh', 'keep-alive'];
 
+    /** Webmail Home's nginx part: present = Home is in front of this Roundcube. */
+    private $home_conf = '/etc/reqad/webmail-home.conf';
+
+    /** @var string type of the session the ticket came from ('mailbox' = Webmail Home) */
+    private $panel_type = '';
+
+    /** @var array the Home session being logged out (taken in startup, before the session is gone) */
+    private $logout = null;
+
     public function init()
     {
         $this->add_hook('startup', [$this, 'startup']);
@@ -59,6 +77,132 @@ class reqad_autologin extends rcube_plugin
         $this->add_hook('managesieve_connect', [$this, 'managesieve_connect']);
         $this->add_hook('smtp_connect', [$this, 'smtp_connect']);
         $this->add_hook('login_after', [$this, 'login_after']);
+        $this->add_hook('unauthenticated', [$this, 'unauthenticated']);
+        $this->add_hook('logout_after', [$this, 'logout_after']);
+
+        if (!empty($_SESSION['reqad_home']) && !empty($_SESSION['user_id'])) {
+            $this->home_button();
+            // the mailbox's filters are Home's Filters page (the same Sieve rules)
+            $this->add_hook('settings_actions', [$this, 'home_settings_actions']);
+        }
+    }
+
+    /**
+     * A session opened from Webmail Home: Settings > Filters (managesieve) is
+     * left out, since Home has its own Filters page for the same rules. This
+     * plugin is listed after managesieve, so its hook runs after the one that
+     * adds the entry.
+     */
+    public function home_settings_actions($args)
+    {
+        $args['actions'] = array_values(array_filter((array) ($args['actions'] ?? []), function ($a) {
+            return strpos((string) ($a['action'] ?? ''), 'plugin.managesieve') !== 0;
+        }));
+
+        return $args;
+    }
+
+    /** managesieve's pages in a Home session: Home's Filters page instead. */
+    private function home_filters_redirect($args)
+    {
+        if (empty($_SESSION['reqad_home']) || strpos((string) ($args['action'] ?? ''), 'plugin.managesieve') !== 0) {
+            return;
+        }
+        if (!empty($_REQUEST['_framed']) || !empty($_REQUEST['_remote'])) {
+            // inside Settings' frame or an AJAX call: nothing of managesieve
+            http_response_code(403);
+            header('Content-Type: text/html; charset=utf-8');
+            echo '<!doctype html><p><a href="/filters/" target="_top">Filters</a></p>';
+            exit;
+        }
+        header('Location: /filters/', true, 302);
+        exit;
+    }
+
+    /** Is Webmail Home in front of this Roundcube? Needs auto-login too: Home opens it with tickets. */
+    private function home_in_front()
+    {
+        return is_file($this->home_conf) && $this->master_password() !== '';
+    }
+
+    /**
+     * The "Webmail Home" button in the menu: a white R (the Reqad mark, drawn in
+     * the colour of the other menu icons) back to Home's page. The label in the
+     * languages Home has; the rest get the English one.
+     */
+    private function home_button()
+    {
+        $rc = rcmail::get_instance();
+        if (empty($rc->output) || $rc->output->type != 'html' || $rc->output->get_env('framed')) {
+            return;
+        }
+        $labels = ['en' => 'Webmail Home', 'ro' => 'Acasă webmail', 'de' => 'Webmail-Start', 'fr' => 'Accueil webmail',
+                   'es' => 'Inicio de webmail', 'el' => 'Αρχική webmail', 'zh' => '网页邮箱主页', 'ar' => 'رئيسية بريد الويب'];
+        $lang  = strtolower((string) ($_SESSION['language'] ?? 'en_US'));
+        $short = substr($lang, 0, 2);
+        $text  = $labels[$short] ?? $labels['en'];
+        $this->add_button([
+            'type'       => 'link',
+            'href'       => '/',
+            'class'      => 'reqad-home',
+            'innerclass' => 'inner',
+            'label'      => ['name' => 'reqad_home', $lang => $text, 'en_us' => $labels['en']],
+            'title'      => ['name' => 'reqad_home', $lang => $text, 'en_us' => $labels['en']],
+        ], 'taskbar');
+        $r = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='430 330 2640 2520'><path d='M3016 1197C2979 1367 2909 1505 2808 1610 2707 1718 2574 1802 2407 1866L2688 2702C2690 2708 2692 2714 2692 2720 2692 2746 2681 2770 2660 2790 2639 2810 2615 2820 2589 2820H2113C2068 2820 2036 2810 2017 2792 1998 2776 1983 2752 1974 2724L1728 1972H1342L1168 2724C1164 2750 1149 2772 1125 2792 1102 2810 1076 2820 1048 2820H553C525 2820 502 2810 487 2792 469 2772 463 2750 469 2724L990 451C997 425 1010 403 1033 385 1059 365 1085 357 1112 357H2098C2371 357 2594 415 2771 531 2947 646 3035 810 3035 1022 3035 1089 3029 1147 3016 1197ZM2011 902H1584L1466 1423H1895C2139 1423 2281 1335 2321 1161 2326 1129 2328 1107 2328 1099 2328 968 2223 902 2011 902Z'/></svg>";
+        $url = 'data:image/svg+xml,' . rawurlencode($r);
+        $rc->output->add_header('<style>'
+            . '#taskmenu a.reqad-home:before{content:"\\00a0";background-color:currentColor;'
+            . '-webkit-mask:url("' . $url . '") center/auto 1.05em no-repeat;mask:url("' . $url . '") center/auto 1.05em no-repeat}'
+            // the skin's three menus: labels under the icons (wide screens, "Webmail Home" on
+            // two lines like the label it replaces), icons only, rows (phones)
+            . '@media screen and (min-width:1025px){#taskmenu a.reqad-home{height:auto;min-height:58px}'
+            . '#taskmenu a.reqad-home .inner{display:block;white-space:normal;overflow:visible;line-height:1.15}}'
+            . '@media screen and (min-width:481px) and (max-width:1024px){#taskmenu a.reqad-home:before{height:42px!important}}'
+            . '@media screen and (max-width:480px){#taskmenu a.reqad-home:before{height:47px!important}}'
+            // managesieve's "Create filter" in the message menu (Home has the Filters page)
+            . '.filterlink,a.filterlink{display:none!important}'
+            . '</style>');
+    }
+
+    /**
+     * Not logged in, and Home is in front: its sign-in page instead of ours
+     * (the ticket POST never gets here: it logs in first).
+     */
+    public function unauthenticated($args)
+    {
+        if ($this->home_in_front()) {
+            header('Location: /login/', true, 302);
+            exit;
+        }
+
+        return $args;
+    }
+
+    /**
+     * Logging out of a session opened from Webmail Home ends the Home session
+     * too (only a 'mailbox' session: a mailbox opened from 2087 or 2083 leaves
+     * that panel's session alone), then goes to Home's sign-in page with its
+     * "logged out" notice (Home's one-shot message cookie, same origin).
+     */
+    public function logout_after($args)
+    {
+        if ($this->logout === null || !$this->home_in_front()) {
+            return $args;
+        }
+        $sid = $this->logout['sid'];
+        if (preg_match('/^[0-9a-f]{64}$/', $sid) && ($db = $this->open_db())) {
+            $stmt = $db->prepare("DELETE FROM auth_sessions WHERE id = :id
+                                  AND principal_id IN (SELECT id FROM auth_principals WHERE type = 'mailbox')");
+            if ($stmt) {
+                $stmt->bindValue(':id', $sid, SQLITE3_TEXT);
+                $stmt->execute();
+            }
+        }
+        setcookie('__Host-reqad_wm_msg', rawurlencode('You have been logged out.'), ['expires' => 0, 'path' => '/',
+                  'secure' => true, 'httponly' => true, 'samesite' => 'Strict']);
+        header('Location: /login/', true, 302);
+        exit;
     }
 
     /**
@@ -77,6 +221,13 @@ class reqad_autologin extends rcube_plugin
      */
     public function startup($args)
     {
+        // a Home session's logout: remember it while the session still exists
+        if ($args['task'] === 'logout' && !empty($_SESSION['reqad_home'])) {
+            $this->logout = ['sid' => (string) ($_SESSION['reqad_panel_sid'] ?? '')];
+        }
+
+        $this->home_filters_redirect($args);
+
         // POST only -- see the note at the top of this file.
         if ($_SERVER['REQUEST_METHOD'] !== 'POST' || empty($_POST['_reqad_login'])) {
             return $this->check_panel_session($args);
@@ -110,6 +261,13 @@ class reqad_autologin extends rcube_plugin
     public function authenticate($args)
     {
         if ($this->target === null) {
+            // Home in front: mailbox owners sign in there (its lockouts and,
+            // later, its second step); a password typed into Roundcube's own
+            // form is refused (and counted by reqad_guard like a wrong one)
+            if ($this->home_in_front()) {
+                $args['abort'] = true;
+                $args['valid'] = true;
+            }
             return $args;
         }
 
@@ -134,6 +292,8 @@ class reqad_autologin extends rcube_plugin
         if ($this->target !== null) {
             $_SESSION['reqad_autologin'] = true;
             $_SESSION['reqad_panel_sid'] = $this->panel_sid;
+            // opened from Webmail Home: its button, and logout ends Home's session
+            $_SESSION['reqad_home'] = $this->panel_type === 'mailbox';
         }
 
         return $args;
@@ -376,6 +536,16 @@ class reqad_autologin extends rcube_plugin
         }
 
         $this->panel_sid = (string) $row['session_id'];
+        $this->panel_type = '';
+        if ($this->panel_sid !== '') {
+            $q = $db->prepare('SELECT p.type FROM auth_sessions s JOIN auth_principals p ON p.id = s.principal_id WHERE s.id = :id');
+            if ($q) {
+                $q->bindValue(':id', $this->panel_sid, SQLITE3_TEXT);
+                $r = $q->execute();
+                $t = $r ? $r->fetchArray(SQLITE3_ASSOC) : false;
+                $this->panel_type = is_array($t) ? (string) $t['type'] : '';
+            }
+        }
 
         return (string) $row['email'];
     }

@@ -1,6 +1,6 @@
 #!/bin/bash
 
-VERSION='0.0.3 - Jul 28, 2026'
+VERSION='0.0.4 - Nov 09, 2026'
 
 WHITE='\033[1;37m'
 RED='\033[0;31m'
@@ -46,6 +46,21 @@ if [ "$(systemctl is-active monit)" == "inactive" ]; then
                 cat /usr/local/reqad/scripts/install/config/monit.txt > /etc/monit.d/custom
                 SHORTHOST=$(hostname -s)
                 sed -i "s/\$HOST/${SHORTHOST}/" /etc/monit.d/custom
+                # Apache alone serves the sites (apache_modphp, apache_phpfpm): watch
+                # httpd, not nginx (the panel's nginx is reqad.service, watched above)
+                TPL=$(grep -e '^template=' /usr/local/reqad/etc/server-software.ini | awk -F= {'print $2'})
+                if [ "${TPL#apache_}" != "${TPL}" ]; then
+                    sed -i -e 's|^check process nginx with pidfile /var/run/nginx.pid|check process httpd with pidfile /run/httpd/httpd.pid|' \
+                           -e 's|"/usr/bin/systemctl start nginx"|"/usr/bin/systemctl start httpd"|' \
+                           -e 's|"/usr/bin/systemctl stop nginx"|"/usr/bin/systemctl stop httpd"|' \
+                           -e 's|if failed host localhost port 80 protocol http for 2 cycles then restart|if failed host 127.0.0.1 port 80 type tcp for 2 cycles then restart|' /etc/monit.d/custom
+                    # (Apache's default host answers 403, which monit's http test counts as down)
+                fi
+                # the default pool's socket is where www.conf says (apache_phpfpm: /run/php-fpm/www.sock)
+                WWW_SOCK=$(awk -F' *= *' '/^listen *=/ {print $2; exit}' /etc/php-fpm.d/www.conf 2>/dev/null)
+                if [ -n "${WWW_SOCK}" ] && [ "${WWW_SOCK#/}" != "${WWW_SOCK}" ]; then
+                    sed -i "s|if failed unixsocket /run/php-fpm.sock then restart|if failed unixsocket ${WWW_SOCK} then restart|" /etc/monit.d/custom
+                fi
                 #sed -i 's/^set httpd port/#set httpd port/' /etc/monitrc
                 #sed -i 's/^    use address localhost/#    use address localhost/' /etc/monitrc
                 #sed -i 's/^    allow localhost/#    allow localhost/' /etc/monitrc

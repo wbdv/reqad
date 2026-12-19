@@ -1,0 +1,20 @@
+# Reqad mailing lists: the list pages at /mailman/... and /pipermail/... on the
+# sites. The web server (nginx: /etc/nginx/reqad-mailing-lists.conf, included
+# by every site; Apache in front: /etc/httpd/conf.d/reqad-mailing-lists.conf)
+# passes those paths here; each request starts one reqad-mailing-list-web@
+# (the engine as reqadlist). Installed by scripts/update/setup_mailing_lists.sh.
+#
+# 0666: the pages are public anyway, and the socket keeps working whichever
+# server (nginx or apache) is in front. Nothing behind it trusts the request.
+[Unit]
+Description=Reqad mailing lists: web pages socket
+
+[Socket]
+ListenStream=/run/reqad-mailing-lists/web.sock
+SocketMode=0666
+DirectoryMode=0755
+Accept=yes
+MaxConnections=32
+
+[Install]
+WantedBy=sockets.target

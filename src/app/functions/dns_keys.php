@@ -62,13 +62,40 @@ function dns_api_set_enabled($on) {
 		return result_error('The DNS API tables are missing. Run the Reqad update (database 1055) first.');
 	setting_put('dns-api-enabled', $on ? '1' : '0');
 	auth_log_event($on ? 'dns_api_on' : 'dns_api_off', '', 0, auth_user());
-	return result_ok($on ? 'The DNS API is on.' : 'The DNS API is off. Keys and their zones are kept, but no request is answered.');
+	$fw = dns_key_fw_sync();
+	return result_ok($on ? 'The DNS API is on.' : 'The DNS API is off. Keys and their zones are kept, but no request is answered.',
+	                 array(), $fw !== '' ? array($fw) : array());
 }
 
 /* The address other servers put in their DNS Settings as "Server address". */
 function dns_api_url() {
 	$host = PHP_SAPI !== 'cli' && !empty($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : gethostname().':2087';
 	return 'https://'.$host.'/pdns';
+}
+
+/* The addresses of the active keys reach the panel port through csf
+   (scripts/dns/dns_key_fw.sh: one tagged csf.allow rule each, a full sync),
+   also while the panel's firewall allowlist keeps 2087 closed to others.
+   No rules while the DNS API is off; a revoked or expired key's go at the
+   next sync (key changes here, and `reqad dns check` every 5 minutes).
+   A key from anywhere ('' addresses) has nothing to open. '' when done (or
+   no csf), else the error. */
+function dns_key_fw_sync() {
+	if (!dns_api_ready())
+		return '';
+	$args = array();
+	if (dns_api_enabled())
+		foreach (api_tokens_list(false, 'dns') as $t) {
+			if (api_token_state($t) !== 'active')
+				continue;
+			foreach (api_token_ips($t) as $ip)
+				$args[] = escapeshellarg($ip.',#'.(int)$t['id'].' '.preg_replace('#[^A-Za-z0-9 ._@-]#', '', (string)$t['name']));
+		}
+	exec('sudo -n '._PATH.'/scripts/dns/dns_key_fw.sh sync '.implode(' ', $args).' 2>&1', $lines, $rc);
+	$out = trim(implode(' ', $lines));
+	if ($rc !== 0 || strpos($out, 'error') === 0)
+		return 'The firewall (csf) was not updated for the DNS API keys: '.trim(preg_replace('/^error\s*/', '', $out)).'.';
+	return '';
 }
 
 /* ---------- keys ---------- */
@@ -139,6 +166,8 @@ function dns_key_create($name, $allow_ips, array $perms, $max_zones, $days, $zon
 	              'perms' => $r['data']['scopes'], 'allow_ips' => $r['data']['allow_ips'], 'max_zones' => $max_zones,
 	              'zones' => array());
 	$warn = array();
+	if (($fw = dns_key_fw_sync()) !== '')
+		$warn[] = $fw;
 	if (trim(is_array($zones) ? implode(' ', $zones) : (string)$zones) !== '') {
 		$a = dns_key_assign($id, $zones, $by);
 		if (!$a['ok'])
@@ -158,6 +187,8 @@ function dns_key_revoke($id, $by = '') {
 	if (!$r['ok'])
 		return $r;
 	$r['message'] = preg_replace('/^Token /', 'Key ', $r['message']);
+	if (($fw = dns_key_fw_sync()) !== '')
+		$r['warnings'][] = $fw;
 	if (dns_key_zones($id))
 		$r['message'] .= ' Its zones stay on this server: move them to another key, or remove them under DNS Zones.';
 	return $r;

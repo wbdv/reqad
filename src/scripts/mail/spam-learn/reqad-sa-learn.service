@@ -1,0 +1,12 @@
+# Reqad: SpamAssassin learns from the spam folder (scripts/update/setup_spam_learning.sh).
+# Started by reqad-sa-learn.path; runs sa-learn AS each account that queued
+# messages (runuser), never reading a home as root.
+[Unit]
+Description=Reqad spam learning (sa-learn as the accounts)
+
+[Service]
+Type=oneshot
+ExecStart=/var/lib/reqad/sieve/bin/reqad-sa-learn --run
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3600

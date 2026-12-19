@@ -1,0 +1,15 @@
+[Unit]
+Description=Reqad panel terminal (one browser terminal of the 2087 Terminal page)
+# a terminal that ended badly leaves no failed unit behind
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+# root: it starts the shell with su, which opens a PAM session (an account's
+# own user slice and limits, its expiry). No sandboxing here: the shell would
+# inherit it.
+ExecStart=/usr/libexec/platform-python -I /usr/local/reqad/bin/reqad-terminal serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0022

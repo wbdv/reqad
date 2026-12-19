@@ -1,19 +1,25 @@
 <?php
-	/* Per-site WordPress management page: /wp-toolkit/<user>/
+	/* Per-site WordPress management page: /wp-toolkit/<id>/ (an install's id;
+	   /wp-toolkit/<user>/ from older links opens the account's main site).
 	   Replaces the old "Manage" modal. Summary cards up top, then the
-	   Performance and Security tabs. Everything that needs wp-cli is loaded
-	   over AJAX (ajax-wp-site-status, one probe) so the page renders at once.
+	   Performance, Security and Update tabs. Everything that needs wp-cli is
+	   loaded over AJAX (ajax-wp-site-status, one probe) so the page renders at
+	   once. The Update tab reads its updates when first opened and runs them
+	   as background jobs (ajax-wp-update, modules/wp_update_admin.php: the same
+	   functions as the account panel's WordPress Toolkit > Updates).
 	   $wp_user is set by index.php (already [a-z0-9]). */
 
-	$site = valid_username($wp_user) ? wp_site_row($db, $wp_user) : false;
+	$site = wp_site_row($db, $wp_user);
 	if(!$site) {
 		header("Location: ".$_SERVER['REQUEST_SCHEME'].'://'.$_SERVER['HTTP_HOST'].'/wp-toolkit/');
 		exit;
 	}
 
-	// GET /wp-toolkit/<user>/screenshot — the cached home page thumbnail.
+	$wp_key = wp_site_key($site);
+
+	// GET /wp-toolkit/<id>/screenshot — the cached home page thumbnail.
 	if(($reqs[3] ?? '') === 'screenshot') {
-		$shot = wp_screenshot_file($site['user']);
+		$shot = wp_screenshot_file($wp_key);
 		if(!is_file($shot)) { http_response_code(404); exit; }
 		header('Content-Type: image/jpeg');
 		header('Cache-Control: private, max-age=86400');
@@ -45,9 +51,9 @@
 	/* First paint: the last cached WordPress probe plus the live checks that
 	   need no wp-cli (vhost, cron spool, maintenance file, permissions). The
 	   switches are usable at once; ajax-wp-site-status refreshes them ~1s later. */
-	$probe0 = wp_site_probe_cached($site['user']);
+	$probe0 = wp_site_probe_cached($wp_key);
 	list($wp_versions0, ) = wp_stable_versions();
-	$shot0 = wp_screenshot_file($site['user']);
+	$shot0 = wp_screenshot_file($wp_key);
 	$initial = array(
 		'ok'          => true,
 		'cached'      => true,
@@ -55,11 +61,11 @@
 		'info'        => $probe0 + array(
 			'wp_status'   => $wp_versions0[$probe0['wp_version'] ?? ''] ?? '',
 			'screenshot'  => is_file($shot0) ? filemtime($shot0) : 0,
-			'pagespeed'   => wp_pagespeed_cached($site['user']),
+			'pagespeed'   => wp_pagespeed_cached($wp_key),
 			'psi_key'     => wp_pagespeed_key() !== '',
 			'chromium'    => wp_chromium_bin() !== '',
 		),
-		'performance' => wp_manage_status($db, $ini, $site['user'], $probe0),
+		'performance' => wp_manage_status($db, $ini, $site, $probe0),
 		'security'    => wp_security_status($ini, $site, $probe0),
 		'allow_ips'   => wp_sec_allowed_ips($domain),
 	);
@@ -87,6 +93,7 @@
                   <form method="post" action="./wp-toolkit/" target="_blank" style="display:inline;margin:0;">
                     <input type="hidden" name="action" value="wp-auto-login">
                     <input type="hidden" name="user" value="<?=h($site['user']);?>">
+                    <input type="hidden" name="id" value="<?=(int)$site['id'];?>">
                     <button type="submit" class="btn btn-primary">
                       <svg xmlns="http://www.w3.org/2000/svg" class="icon" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M14 8v-2a2 2 0 0 0 -2 -2h-7a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h7a2 2 0 0 0 2 -2v-2" /><path d="M20 12h-13l3 -3m0 6l-3 -3" /></svg>
                       Log in to WordPress
@@ -124,6 +131,10 @@
           .wp-sec-row .wp-sec-state { flex:0 0 auto; white-space:nowrap; }
           .wp-sec-row.na { opacity:.55; }
           .psi-seg .btn { padding:3px 12px; }
+          .wpu-row .wpu-vers { flex:0 0 auto; white-space:nowrap; font-variant-numeric:tabular-nums; }
+          .wpu-row .wpu-needs { color:#c25d00; font-size:.82rem; margin-top:2px; }
+          .wpu-row.blocked .wp-sec-label { cursor:default; }
+          #wpu-job pre { background:#222; color:#ccc; padding:10px 14px; max-height:260px; overflow:auto; font-size:11px; border-radius:4px; margin:8px 0 0; white-space:pre-wrap; }
           .psi-seg .btn.active { background:#206bc4; color:#fff; border-color:#206bc4; }
           .psi-gauges { display:flex; flex-wrap:wrap; gap:18px 28px; justify-content:space-around; }
           .psi-gauge { text-align:center; width:96px; }
@@ -213,7 +224,7 @@
                 <div class="card-body" style="padding:12px;">
                   <a href="<?=h($site_url);?>" target="_blank" class="wp-shot" id="wp-shot">
                     <?php if($initial['info']['screenshot']): ?>
-                    <img alt="Screenshot of the home page" src="/wp-toolkit/<?=h($site['user']);?>/screenshot?t=<?=(int)$initial['info']['screenshot'];?>">
+                    <img alt="Screenshot of the home page" src="/wp-toolkit/<?=(int)$site['id'];?>/screenshot?t=<?=(int)$initial['info']['screenshot'];?>">
                     <?php else: ?>
                     <div class="wp-shot-empty" id="wp-shot-empty">&nbsp;</div>
                     <?php endif; ?>
@@ -258,6 +269,7 @@
                 <ul class="nav nav-tabs card-header-tabs" id="wp-tabs">
                   <li class="nav-item"><a class="nav-link active" href="#performance" data-tab="performance">Performance</a></li>
                   <li class="nav-item"><a class="nav-link" href="#security" data-tab="security">Security</a></li>
+                  <li class="nav-item"><a class="nav-link" href="#update" data-tab="update">Update</a></li>
                 </ul>
               </div>
               <div class="tab-content">
@@ -349,6 +361,28 @@
                   </div>
                 </div>
 
+                <!-- Update tab -->
+                <div class="wp-tab-pane" id="tab-update">
+                  <div class="card-body pb-2">
+                    <div class="d-flex align-items-center flex-wrap gap-2">
+                      <div id="wpu-ver" class="d-flex align-items-center flex-wrap gap-2"></div>
+                      <button type="button" class="btn btn-sm btn-white ms-auto" id="wpu-check" title="Ask wordpress.org for updates now">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" /><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" /></svg>
+                        Check again
+                      </button>
+                    </div>
+                    <div id="wpu-job" class="alert mt-3 mb-0" role="status" style="display:none;"></div>
+                    <div id="wpu-alert" class="alert alert-danger mt-3 mb-0" role="alert" style="display:none;"></div>
+                  </div>
+                  <div id="wpu-body" class="mt-2">
+                    <div class="text-muted px-4 pb-4"><span class="spinner-border spinner-border-sm me-2"></span>Checking for updates&hellip;</div>
+                  </div>
+                  <div id="wpu-foot" style="display:none;"><div class="card-footer d-flex align-items-center flex-wrap gap-2">
+                    <span class="text-muted small">The site's database is saved to <code>~/wp-backups/</code> first (the 5 newest copies of each site are kept). Caches are emptied after the update.</span>
+                    <button type="button" class="btn btn-primary ms-auto" id="wpu-go" disabled>Update selected</button>
+                  </div></div>
+                </div>
+
               </div><!-- .tab-content -->
             </div><!-- .card -->
           </div><!-- .col-12 -->
@@ -380,8 +414,8 @@ jQuery(document).ready(function () {
 	'use strict';
 	// footer.php leaves a <div> unclosed; keep the modal out of it
 	$('#modal-wp-confirm').appendTo(document.body);
-	var wpUser  = <?=json_encode($site['user']);?>;
-	var shotUrl = '/wp-toolkit/' + wpUser + '/screenshot';
+	var wpSite  = <?=json_encode((string)(int)$site['id']);?>;
+	var shotUrl = '/wp-toolkit/' + wpSite + '/screenshot';
 	var secState = {};
 
 	function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
@@ -392,6 +426,8 @@ jQuery(document).ready(function () {
 		$('#wp-tabs .nav-link').removeClass('active').filter('[data-tab="' + name + '"]').addClass('active');
 		$('.wp-tab-pane').removeClass('active');
 		$('#tab-' + name).addClass('active');
+		// the Update tab reads the site with wp-cli: only once it is opened
+		if(name === 'update') setTimeout(wpuFirst, 0);
 	}
 	$('#wp-tabs .nav-link').on('click', function (e) {
 		e.preventDefault();
@@ -413,12 +449,12 @@ jQuery(document).ready(function () {
 	   request only starts the job and returns at once, then the page polls.
 	   So they never hold a connection open while the switches are used. */
 	function jobRun(kind, onDone) {
-		$.post('./ajax-wp-job/', { action: 'ajax-wp-job', kind: kind, user: wpUser }, null, 'json')
+		$.post('./ajax-wp-job/', { action: 'ajax-wp-job', kind: kind, site: wpSite }, null, 'json')
 			.done(function () { setTimeout(function () { jobPoll(kind, onDone, 0); }, 3000); })
 			.fail(function () { onDone({ error: 'Could not start the job.' }); });
 	}
 	function jobPoll(kind, onDone, n) {
-		$.post('./ajax-wp-job-status/', { action: 'ajax-wp-job-status', kind: kind, user: wpUser }, null, 'json').done(function (r) {
+		$.post('./ajax-wp-job-status/', { action: 'ajax-wp-job-status', kind: kind, site: wpSite }, null, 'json').done(function (r) {
 			if(r && r.running && n < 100) { setTimeout(function () { jobPoll(kind, onDone, n + 1); }, 3000); return; }
 			onDone(r || { error: 'No answer from the server.' });
 		}).fail(function () {
@@ -522,7 +558,7 @@ jQuery(document).ready(function () {
 		if(i.plugins_total !== undefined) {
 			$('#st-plugins').html(esc(i.plugins_active) + ' <span class="text-muted" style="font-size:.9rem;font-weight:400;">of ' + esc(i.plugins_total) + ' active</span>');
 			$('#st-plugins-sub').html(i.plugins_updates > 0
-				? '<span class="text-orange">' + esc(i.plugins_updates) + ' update' + (i.plugins_updates > 1 ? 's' : '') + ' available</span>'
+				? '<a href="#update" class="text-orange wpu-open">' + esc(i.plugins_updates) + ' update' + (i.plugins_updates > 1 ? 's' : '') + ' available</a>'
 				: 'all up to date');
 		}
 	}
@@ -555,7 +591,7 @@ jQuery(document).ready(function () {
 		wpManageAlert('info', (enable ? 'Enabling' : 'Disabling') + ' &hellip; this can take a few seconds.');
 		$('#wp-manage-log').hide().text('');
 
-		$.post('./ajax-wp-manage-toggle/', { action: 'ajax-wp-manage-toggle', user: wpUser, option: option, enable: enable ? '1' : '0' }, null, 'json')
+		$.post('./ajax-wp-manage-toggle/', { action: 'ajax-wp-manage-toggle', site: wpSite, option: option, enable: enable ? '1' : '0' }, null, 'json')
 		.done(function (resp) {
 			perfBusy = false;
 			$spin.hide();
@@ -641,7 +677,7 @@ jQuery(document).ready(function () {
 		$('.wp-sec-cb').prop('disabled', true);
 		secAlert('info', 'Applying &hellip; this can take a little while.');
 		$('#wp-sec-log-wrap').hide();
-		$.post('./ajax-wp-security-apply/', { action: 'ajax-wp-security-apply', user: wpUser, on: on,
+		$.post('./ajax-wp-security-apply/', { action: 'ajax-wp-security-apply', site: wpSite, on: on,
 			login_slug: $('#sec-login-slug').val(), regen_keys: regen ? '1' : '0', allow_ips: ipList().join('\n') }, null, 'json')
 		.done(function (r) {
 			if(r && r.security) secRender(r.security, r.login_slug, r.login_url);
@@ -697,6 +733,190 @@ jQuery(document).ready(function () {
 			function () { secApply(true); });
 	});
 
+	/* ---- Update tab -------------------------------------------------------
+	   The same as the account panel's WordPress Toolkit > Updates: the site's
+	   updates read live with wp-cli (a few seconds, so only once the tab is
+	   opened), the chosen ones run as a background job (database saved first)
+	   followed until it ends. Names and wp-cli's output come from the site:
+	   only ever put on the page as text. */
+	var wpu = { data: null, loaded: false, poll: null };
+	function wpuAgo(ts) {
+		var s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+		if(s < 60) return 'just now';
+		if(s < 3600) { var m = Math.floor(s / 60); return m + ' minute' + (m > 1 ? 's' : '') + ' ago'; }
+		if(s < 6 * 3600) { var h = Math.floor(s / 3600); return h + ' hour' + (h > 1 ? 's' : '') + ' ago'; }
+		return new Date(ts * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+	}
+	function wpuHm(ts) { var d = new Date(ts * 1000); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); }
+	function wpuPost(data) {
+		return $.post('./ajax-wp-update/', $.extend({ action: 'ajax-wp-update', site: wpSite }, data), null, 'json');
+	}
+	function wpuRunning(j) { return j && (j.status === 'queued' || j.status === 'running'); }
+	function wpuLoad(refresh) {
+		wpu.loaded = true;
+		$('#wpu-alert').hide();
+		$('#wpu-foot').hide();
+		$('#wpu-check').prop('disabled', true);
+		$('#wpu-body').html('<div class="text-muted px-4 pb-4"><span class="spinner-border spinner-border-sm me-2"></span>'
+			+ (refresh ? 'Asking wordpress.org&hellip;' : 'Checking for updates&hellip;') + '</div>');
+		return wpuPost({ op: 'info', refresh: refresh ? '1' : '0' }).done(function (r) {
+			if(!r || !r.ok) {
+				$('#wpu-body').empty();
+				$('#wpu-alert').text((r && r.error ? r.error : 'Could not read the site.')
+					+ (r && r.data && r.data.broken ? ' Nothing was changed on the site. Updates can run once WordPress starts again.' : '')).show();
+				if(r && r.data && r.data.job) wpuJob(r.data.job);
+				$('#wpu-check').prop('disabled', !!wpu.poll);
+				return;
+			}
+			wpu.data = r.data;
+			wpuRender();
+			if(r.data.job) wpuJob(r.data.job);
+			$('#wpu-check').prop('disabled', !!wpu.poll);
+		}).fail(function () {
+			$('#wpu-body').empty();
+			$('#wpu-alert').text('Could not reach the panel. Try again.').show();
+			$('#wpu-check').prop('disabled', false);
+		});
+	}
+	function wpuRow(kind, name, from, to, val, sub, needs) {
+		var $r = $('<div class="wp-sec-row wpu-row">').toggleClass('blocked na', !!needs);
+		var id = 'wpu-' + kind + '-' + String(val).replace(/[^A-Za-z0-9_-]/g, '_');
+		$('<input class="form-check-input wpu-cb" type="checkbox">').attr({ id: id, 'data-kind': kind, 'data-val': val })
+			.prop('checked', !needs).prop('disabled', !!needs).appendTo($r);
+		var $t = $('<div class="wp-sec-text">').appendTo($r);
+		$('<label class="wp-sec-label">').attr('for', id).text(name).appendTo($t);
+		if(sub) $('<span class="badge bg-muted-lt ms-2">').text(sub).appendTo($t);
+		if(needs) $('<div class="wpu-needs">').text(needs).appendTo($t);
+		var $v = $('<div class="wpu-vers">').appendTo($r);
+		$('<span class="text-muted">').text(from || '?').appendTo($v);
+		$v.append(' &rarr; ');
+		$('<b>').text(to).appendTo($v);
+		return $r;
+	}
+	function wpuRender() {
+		var d = wpu.data, $b = $('#wpu-body').empty(), $v = $('#wpu-ver').empty();
+		$('<span class="h3 mb-0">').text('WordPress ' + d.version).appendTo($v);
+		var st = { latest: ['bg-green-lt', 'Latest'], outdated: ['bg-orange-lt', 'Update available'], insecure: ['bg-red-lt', 'Insecure: update now'] }[d.core_status];
+		if(st) $('<span class="badge">').addClass(st[0]).text(st[1]).appendTo($v);
+		if(/^\d+\.\d+$/.test(d.php || '')) $('<span class="badge">').addClass(d.php_ended ? 'bg-orange-lt' : 'bg-muted-lt').text('PHP ' + d.php).appendTo($v);
+		function needs(n) {
+			if(!n) return '';
+			return n.what === 'php' ? 'Cannot update to the latest version: it needs PHP ' + n.version + ' and this site runs PHP ' + d.php + '.'
+				: 'Cannot update to the latest version: it needs WordPress ' + n.version + '. Update WordPress first.';
+		}
+		var groups = [['WordPress', []], ['Plugins', []], ['Themes', []]];
+		var cb = d.core_blocked;
+		if(d.core_updates && d.core_updates.length)
+			groups[0][1].push(wpuRow('core', 'WordPress', d.version, d.core_updates[0], 'core', '', '')
+				.each(function () { if(cb) $(this).find('.wp-sec-text').append($('<div class="wp-sec-desc">').text('WordPress ' + cb.version + ' needs PHP ' + cb.php + '.')); }));
+		else if(cb) groups[0][1].push(wpuRow('core', 'WordPress', d.version, cb.version, 'core', '', needs({ what: 'php', version: cb.php })));
+		(d.plugins || []).forEach(function (p) { if(p.update) groups[1][1].push(wpuRow('plugins', p.name || p.slug, p.version, p.update, p.slug, p.active ? 'active' : '', needs(p.needs))); });
+		(d.themes || []).forEach(function (p) { if(p.update) groups[2][1].push(wpuRow('themes', p.name || p.slug, p.version, p.update, p.slug, p.active ? 'active' : '', needs(p.needs))); });
+		var n = 0;
+		groups.forEach(function (g) {
+			if(!g[1].length) return;
+			n += g[1].length;
+			$('<div class="wp-sec-group">').text(g[0]).appendTo($b);
+			g[1].forEach(function ($r) { $b.append($r); });
+		});
+		var checked = d.updates_checked ? ' WordPress last looked for updates ' + wpuAgo(d.updates_checked) + '.' : '';
+		var np = (d.plugins || []).length, nt = (d.themes || []).length;
+		if(!n) {
+			$('<div class="px-4 pb-4">').append($('<b class="text-green">').text('Everything is up to date.'))
+				.append($('<div class="text-muted">').text(np + ' plugin' + (np === 1 ? '' : 's') + ', ' + nt + ' theme' + (nt === 1 ? '' : 's') + '.' + checked))
+				.appendTo($b);
+			$('#wpu-foot').hide();
+			return;
+		}
+		var can = $b.find('.wpu-cb:not(:disabled)').length;
+		if(can > 1)
+			$('<div class="wp-sec-row">')
+				.append('<input class="form-check-input" type="checkbox" id="wpu-all" checked>')
+				.append('<div class="wp-sec-text"><label class="wp-sec-label" for="wpu-all">Select all</label></div>')
+				.prependTo($b);
+		$('<div class="text-muted small px-4 pt-2 pb-3">').text((can < n
+			? 'Updates that need a newer PHP stay off until the site gets a newer PHP version (Accounts page). Check that its plugins work on it first.' : '')
+			+ checked).appendTo($b);
+		if(can) $('#wpu-foot').show(); else $('#wpu-foot').hide();
+		wpuCount();
+	}
+	function wpuPicked() { return $('#wpu-body .wpu-cb:checked:not(:disabled)'); }
+	function wpuCount() {
+		var n = wpuPicked().length, tot = $('#wpu-body .wpu-cb:not(:disabled)').length;
+		$('#wpu-go').text(n > 1 ? 'Update ' + n + ' selected' : 'Update selected').prop('disabled', !n || !!wpu.poll);
+		$('#wpu-all').prop('checked', n === tot).prop('indeterminate', n > 0 && n < tot);
+	}
+	$('#wpu-body').on('change', '.wpu-cb', wpuCount);
+	$('#wpu-body').on('change', '#wpu-all', function () {
+		$('#wpu-body .wpu-cb:not(:disabled)').prop('checked', this.checked);
+		wpuCount();
+	});
+	function wpuJob(j) {
+		var $box = $('#wpu-job').empty().removeClass('alert-info alert-success alert-warning alert-danger');
+		if(wpuRunning(j)) {
+			$box.addClass('alert-info')
+				.append('<div><span class="spinner-border spinner-border-sm me-2"></span><b>Updating&hellip;</b> The database is saved first, then each update runs in turn. You can leave this page: it goes on.</div>')
+				.append($('<div class="text-muted small mt-1">').text(j.started ? 'Started at ' + wpuHm(j.started) + '.' : 'Waiting to start…'))
+				.show();
+			$('#wpu-body input, #wpu-check').prop('disabled', true);
+			if(!wpu.poll) wpu.poll = setTimeout(function () { wpuFollow(j.id); }, 3000);
+			wpuCount();
+			return;
+		}
+		$box.addClass({ ok: 'alert-success', warn: 'alert-warning' }[j.status] || 'alert-danger');
+		var head = j.status === 'ok' ? 'Updated ' + wpuAgo(j.finished) + '.'
+			: j.status === 'warn' ? 'Updated ' + wpuAgo(j.finished) + ', but the site has a problem.'
+			: 'The last update failed ' + wpuAgo(j.finished) + '.';
+		var $h = $('<div>').append($('<b>').text(head));
+		if(j.by === 'auto') $h.append(' <span class="badge bg-muted-lt ms-1">Automatic update</span>');
+		else if(/^admin:/.test(j.by || '')) $h.append($('<span class="text-muted small ms-2">').text('by ' + j.by.substring(6)));
+		else if(j.by) $h.append($('<span class="text-muted small ms-2">').text('by ' + j.by));
+		$box.append($h);
+		if(j.message) $box.append($('<div>').text(j.message));
+		if(j.backup) $box.append($('<div class="small mt-1">').text('Saved database: ' + j.backup));
+		if(j.output) $box.append($('<details class="mt-2">').append('<summary>What wp-cli said</summary>').append($('<pre>').text(j.output)));
+		$box.show();
+	}
+	function wpuFollow(jid) {
+		wpuPost({ op: 'job', job: jid }).done(function (r) {
+			wpu.poll = null;
+			if(!r || !r.ok) { wpu.poll = setTimeout(function () { wpuFollow(jid); }, 5000); return; }
+			if(wpuRunning(r.data)) { wpuJob(r.data); return; }
+			// ended: read the site again (new versions), then show how it went
+			wpuLoad(false).always(function () { wpuJob(r.data); });
+			statusRefresh();
+		}).fail(function () {
+			wpu.poll = setTimeout(function () { wpuFollow(jid); }, 5000);
+		});
+	}
+	$('#wpu-check').on('click', function () { if(!wpu.poll) wpuLoad(true); });
+	$('#wpu-go').on('click', function () {
+		var core = false, steps = { plugins: [], themes: [] };
+		wpuPicked().each(function () {
+			var k = $(this).data('kind'), v = String($(this).attr('data-val'));
+			if(k === 'core') core = true; else steps[k].push(v);
+		});
+		var list = [];
+		if(core) list.push({ what: 'core' });
+		if(steps.plugins.length) list.push({ what: 'plugins', items: steps.plugins });
+		if(steps.themes.length) list.push({ what: 'themes', items: steps.themes });
+		if(!list.length) return;
+		var $b = $(this).prop('disabled', true).html('<span class="spinner-border spinner-border-sm me-2"></span>Starting&hellip;');
+		$('#wpu-alert').hide();
+		wpuPost({ op: 'start', steps: list }).done(function (r) {
+			$b.text('Update selected');
+			if(r && r.ok) { wpuJob(r.data.job); return; }
+			$('#wpu-alert').text(r && r.error ? r.error : 'The update could not start.').show();
+			if(r && r.data && r.data.job && (r.data.job.kind || 'update') === 'update') wpuJob(r.data.job);
+			wpuCount();
+		}).fail(function () {
+			$b.text('Update selected');
+			$('#wpu-alert').text('Could not reach the panel. Try again.').show();
+			wpuCount();
+		});
+	});
+	function wpuFirst() { if(!wpu.loaded) wpuLoad(false); }
+
 	/* ---- state: first paint from PHP, then a live refresh ----------------- */
 	var perfBusy = false, secBusy = false;
 	function applyStatus(r, first) {
@@ -732,14 +952,24 @@ jQuery(document).ready(function () {
 	}
 	applyStatus(<?=json_encode($initial, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);?>, true);
 
-	$.post('./ajax-wp-site-status/', { action: 'ajax-wp-site-status', user: wpUser }, null, 'json').done(function (r) {
-		if(!r || !r.ok) {
-			$('#wp-probe-alert').text((r && r.error) ? r.error : 'Could not load the site status.').show();
-			return;
-		}
-		applyStatus(r, false);
-	}).fail(function () {
-		$('#wp-probe-alert').text('Could not refresh the site status.').show();
+	function statusRefresh() {
+		$.post('./ajax-wp-site-status/', { action: 'ajax-wp-site-status', site: wpSite }, null, 'json').done(function (r) {
+			if(!r || !r.ok) {
+				$('#wp-probe-alert').text((r && r.error) ? r.error : 'Could not load the site status.').show();
+				return;
+			}
+			applyStatus(r, false);
+		}).fail(function () {
+			$('#wp-probe-alert').text('Could not refresh the site status.').show();
+		});
+	}
+	statusRefresh();
+	// "N updates available" on the Plugins card opens the Update tab
+	$(document).on('click', '.wpu-open', function (e) {
+		e.preventDefault();
+		showTab('update');
+		history.replaceState(null, '', '#update');
+		$('html, body').animate({ scrollTop: $('#wp-main-card').offset().top - 10 }, 200);
 	});
 });
 </script>

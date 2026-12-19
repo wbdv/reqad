@@ -13,6 +13,19 @@ if (!defined('_PATH'))
 if (isset($db) && $db instanceof SQLite3)
 	$db->busyTimeout(5000);
 
+/* log/debug_log is appended to by `sudo ... >> debug_log` from the panel, whose shell runs as
+   reqad. A root process (a transfer job, cron) that creates it first leaves it root's, and from
+   then on every such command fails before it starts: the shell cannot open the file, so the
+   reload after an Advanced Config save never runs. Whoever includes this as root mends it. */
+if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+	$_dbg_log = __DIR__.'/../../log/debug_log';
+	if (!file_exists($_dbg_log))
+		@touch($_dbg_log);
+	if (@fileowner($_dbg_log) === 0 && @chown($_dbg_log, 'reqad'))
+		@chgrp($_dbg_log, 'reqad');
+	unset($_dbg_log);
+}
+
 function log_debug($message) {
 	global $_debug;
 	if(isset($_debug) && $_debug == true) {
@@ -235,6 +248,16 @@ function valid_mysql_identifier($s) {
 	return preg_match('/^[A-Za-z0-9_]{1,64}$/', (string)$s) === 1;
 }
 
+/* A DATABASE name: letters, digits, underscores and dashes (other panels
+   made names like shop-old; MariaDB keeps the dash as @002d in its folder
+   name). Never a dash first, so it cannot read as an option of mysql /
+   mysqldump. Only for names that reach SQL in backquotes (`name`) or as a
+   quoted string, and the shell through escapeshellarg() - never bare. Users
+   stay valid_mysql_identifier(). */
+function valid_mysql_db_name($s) {
+	return preg_match('/^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/', (string)$s) === 1;
+}
+
 /* ===========================================================================
    Databases page: system databases, optimize, remote access
    ===========================================================================
@@ -254,7 +277,7 @@ function db_hidden_databases() {
 
 /* A database the page manages: valid name, exists, not a system database. */
 function db_is_managed($dbname) {
-	return valid_mysql_identifier($dbname)
+	return valid_mysql_db_name($dbname)
 		&& !in_array($dbname, db_hidden_databases(), true)
 		&& in_array($dbname, mysql_rows('SHOW DATABASES'), true);
 }
@@ -285,7 +308,7 @@ function db_remote_normalize_ip($ip) {
 /* Users holding a localhost grant on $dbname. */
 function db_local_users($dbname) {
 	return mysql_rows('SELECT DISTINCT User FROM mysql.db WHERE '.mysql_db_match_sql($dbname).
-		" AND Host = 'localhost' AND User <> '' AND User NOT LIKE 'rqpma-%' ORDER BY User");   // not the account panel's phpMyAdmin logins
+		" AND Host = 'localhost' AND User <> '' AND User NOT LIKE 'rqpma-%' AND User NOT LIKE 'rqimp-%' ORDER BY User");   // not the panel's own logins (account panel phpMyAdmin, imports)
 }
 
 /* Remote hosts $dbuser is granted $dbname from. */
@@ -418,6 +441,43 @@ function sed_escape_pattern($s) {
    and & (which means "the whole match" in a replacement). */
 function sed_escape_replacement($s) {
 	return str_replace(array('\\', '/', '&'), array('\\\\', '\\/', '\\&'), (string)$s);
+}
+
+/* A php.ini switch written as 1 / 0 (pcre.jit), read as on or off. No active
+   line = PHP's own default ($default). Stock php.ini files have it only as a
+   comment (";pcre.jit=1", no spaces), which the page's generic code neither
+   finds nor uncomments, so these two handle such keys themselves. */
+function php_ini_flag_get($file, $key, $default) {
+	$val = null;
+	$out = (string)shell_exec('grep '.escapeshellarg('^[[:space:]]*'.sed_escape_pattern($key).'[[:space:]]*=').' '.escapeshellarg($file).' 2>/dev/null');
+	foreach (explode("\n", trim($out)) as $line) {
+		$p = explode('=', $line, 2);
+		if (count($p) === 2)
+			$val = strtolower(trim(trim($p[1]), "\"'"));	// the last line wins, as in PHP
+	}
+	if ($val === null)
+		return (bool)$default;
+	return in_array($val, array('1', 'on', 'true', 'yes'), true);
+}
+
+/* Writes "key = 1|0" over the active line, else over the first commented one,
+   else at the end. Returns true when the file changed. */
+function php_ini_flag_set($file, $key, $on, $default) {
+	if (php_ini_flag_get($file, $key, $default) === (bool)$on)
+		return false;
+	$k = sed_escape_pattern($key);
+	$line = $key.' = '.($on ? '1' : '0');
+	$f = escapeshellarg($file);
+	if (trim((string)shell_exec('grep -c '.escapeshellarg('^[[:space:]]*'.$k.'[[:space:]]*=').' '.$f.' 2>/dev/null')) !== '0')
+		$expr = 's/^[[:space:]]*'.$k.'[[:space:]]*=.*/'.sed_escape_replacement($line).'/';
+	else if (trim((string)shell_exec('grep -c '.escapeshellarg('^;[[:space:]]*'.$k.'[[:space:]]*=').' '.$f.' 2>/dev/null')) !== '0')
+		$expr = '0,/^;[[:space:]]*'.$k.'[[:space:]]*=.*/s//'.sed_escape_replacement($line).'/';
+	else {
+		shell_exec('echo '.escapeshellarg($line).' | sudo tee --append '.$f.' >/dev/null');
+		return true;
+	}
+	shell_exec('sudo sed -i '.escapeshellarg($expr).' '.$f);
+	return true;
 }
 
 /*
@@ -754,6 +814,7 @@ function settings_main_save($p) {
 
 	setting_put('email', $email);
 	setting_put('welcome_dismissed', isset($p['show_welcome']) ? '0' : '1');
+	setting_put('header-load', isset($p['header_load']) ? '1' : '0');
 	setting_put('telemetry', isset($p['telemetry']) ? '1' : '0');
 
 	/* only when the field was posted: the modals re-post just the main form's
@@ -798,6 +859,15 @@ function settings_main_save($p) {
 		setting_put('webmail-link', isset($p['webmail_link']) ? '1' : '0');
 		if ($w = webmail_links_sync_all())
 			$errs[] = 'The /webmail address was not changed on every site: '.implode('; ', $w);
+	}
+	/* HTTP/3: only when the row was on the page (nginx in front) and the switch
+	   changed - it writes every site's vhost */
+	if (isset($p['http3_row']) && isset($p['http3']) !== http3_enabled()) {
+		$r = http3_set(isset($p['http3']));
+		if (!$r['ok'])
+			$errs[] = 'HTTP/3 was not changed: '.$r['error'];
+		elseif ($r['warnings'])
+			$warn .= ' '.implode(' ', $r['warnings']);
 	}
 
 	$errs = array_filter($errs);
@@ -946,6 +1016,14 @@ function remote_backup_ssh($cfg, $remote_cmd, &$rc = null) {
 function csf_open_tcp_out($port) {
 	if (!ctype_digit((string)$port)) return 'error';
 	$out = trim((string)shell_exec('sudo -n '._PATH.'/scripts/csf_open_tcp_out.sh '.escapeshellarg((string)$port).' 2>/dev/null'));
+	return $out !== '' ? strtok($out, "\n") : 'error';
+}
+
+/* Make sure csf lets incoming UDP to $port in (UDP_IN, UDP6_IN: HTTP/3).
+   Returns nocsf|unchanged|updated|error. */
+function csf_open_udp_in($port) {
+	if (!ctype_digit((string)$port)) return 'error';
+	$out = trim((string)shell_exec('sudo -n '._PATH.'/scripts/csf_open_tcp_out.sh '.escapeshellarg((string)$port).' UDP_IN 2>/dev/null'));
 	return $out !== '' ? strtok($out, "\n") : 'error';
 }
 
@@ -1105,7 +1183,7 @@ function remote_backup_date_detail($cfg, $date) {
 				break;
 			case 'DBGZ':
 				/* ground truth for a backup taken before .index existed */
-				if (count($f) < 4 || !valid_username($f[1]) || !valid_mysql_identifier($f[2])) break;
+				if (count($f) < 4 || !valid_username($f[1]) || !valid_mysql_db_name($f[2])) break;
 				$u = $f[1];
 				if (!isset($acct[$u])) $acct[$u] = array('user'=>$u,'bytes'=>0,'mtime'=>0,'home'=>array(),'db'=>array(),'domain'=>'','home_kb'=>0);
 				if (!isset($acct[$u]['db'][$f[2]])) $acct[$u]['db'][$f[2]] = array('kb'=>(int)round($f[3]/1024), 'src'=>'remote');
@@ -1346,8 +1424,14 @@ function msg_add($message, $type = 'info') {
 /* Queue a message and 302-redirect to $url?msgid=<token>. Stops the request. */
 function msg_redirect($url, $message, $type = 'info') {
     $token = msg_add($message, $type);
+    /* msgid goes before a #fragment: after it the browser never sends it */
+    $frag = '';
+    if (($p = strpos($url, '#')) !== false) {
+        $frag = substr($url, $p);
+        $url = substr($url, 0, $p);
+    }
     $sep = (strpos($url, '?') !== false) ? '&' : '?';
-    header('Location: '.$url.$sep.'msgid='.$token);
+    header('Location: '.$url.$sep.'msgid='.$token.$frag);
     exit;
 }
 
@@ -1450,10 +1534,14 @@ function msg_icon_svg($type, $textClass) {
 // filemanager_compression ("Compress and download" in the file manager, the
 // API/MCP compress route) also defaults to ON, and needs filemanager=1 too.
 function feature_enabled($ini, $flag) {
-	if ($flag === 'root_access')
+	// on unless set to 0 (app_installer: servers from before the flag keep their app installer)
+	if ($flag === 'root_access' || $flag === 'app_installer')
 		return !isset($ini[$flag]) ? true : ((int)$ini[$flag] === 1);
 	if ($flag === 'filemanager_compression')
 		return feature_enabled($ini, 'filemanager') && (!isset($ini[$flag]) || (int)$ini[$flag] === 1);
+	// mailing lists need the mail server; off unless mailinglists=1
+	if ($flag === 'mailinglists')
+		return feature_enabled($ini, 'email') && isset($ini[$flag]) && (int)$ini[$flag] === 1;
 	return isset($ini[$flag]) && (int)$ini[$flag] === 1;
 }
 
@@ -1467,11 +1555,13 @@ function route_required_features($route) {
 		'autoresponders'       => array('email'),
 		'email-filters'        => array('email'),
 		'spam-filters'         => array('email'),
+		'mailing-lists'        => array('email', 'mailinglists'),
 		'check-email-settings' => array('email'),
 		'email-stats'          => array('email'),
 		'email'                => array('email'),
 		'email-config'         => array('email'),
 		'wp-toolkit'           => array('wptoolkit'),
+		'app-installer'        => array('app_installer'),
 		'backup'               => array('backup'),
 		'backupdb'             => array('backupdb'),
 		'terminal'             => array('terminal'),
@@ -1510,6 +1600,7 @@ function ajax_required_feature($action) {
 		'ajax-forward'            => 'email',
 		'ajax-autoresponder'      => 'email',
 		'ajax-email-filter'       => 'email',
+		'ajax-mailing-lists'      => 'mailinglists',
 		'ajax-mq-count'           => 'email',
 		'ajax-mq-list'            => 'email',
 		'ajax-mq-view'            => 'email',
@@ -1522,8 +1613,10 @@ function ajax_required_feature($action) {
 		'ajax-mailconf-versions'  => 'email',
 		'ajax-mailconf-restore'   => 'email',
 		'ajax-webmail-ticket'     => 'email',
+		'ajax-email-rows'         => 'email',
 		'ajax-mobileconfig'       => 'email',
 		'ajax-wp-install'         => 'wptoolkit',
+		'ajax-installer'          => 'app_installer',
 		'ajax-transfer-start'     => 'transfer',
 		'ajax-transfer-status'    => 'transfer',
 		'ajax-transfer-stop'      => 'transfer',
@@ -1545,10 +1638,12 @@ function ajax_required_feature($action) {
 		'ajax-fm-extract'         => 'filemanager',
 		'ajax-fm-download'        => 'filemanager',
 		'ajax-restore-server-status' => 'backup',
+		'ajax-backup-local'       => 'backup',
 		'ajax-backup-exclude-preview' => 'backup',
 		'ajax-backup-exclude-setting' => 'backup',
 		'ajax-backup-exclude-suggest' => 'backup',
-		'ajax-terminal-target'    => 'terminal',
+		'ajax-terminal-open'      => 'terminal',
+		'ajax-terminal-ping'      => 'terminal',
 		'ajax-deploy-run'         => 'deployments',
 		'ajax-deploy-rollback'    => 'deployments',
 		'ajax-deploy-log'         => 'deployments',
@@ -1640,7 +1735,12 @@ function plugin_for_action($action) {
  *   database.remote_added / .remote_removed [user, database, ip, account]
  *   php.version      [account, domain, from, to]  php.settings [account, domain, settings (key => value, '' = default)]
  *   mailbox.created  [email, account]          mailbox.deleted [email]
+ *   mailbox.held     [email, kind (ips|newip|admin), reason]  (stolen-password guard, app/functions/mail_guard.php)
+ *   mailbox.hold_released [email, by (admin|password|deleted|...), frozen (keep|deliver|delete)]
  *   forwarder.created [email, account]         forwarder.deleted [email]
+ *   mailing_list.created [account, list (name@domain), id]  mailing_list.deleted [account, list, id]
+ *   mailing_list.changed [account, list, id, changed (setting names)]
+ *   mailing_list.members [account, list, added, removed]  (app/functions/mailing_lists.php)
  *   autoresponder.created [email, account]     autoresponder.deleted [email]
  *   mailbox_filter.created [email, name, account]  mailbox_filter.changed / .deleted [email, name]
  *   domain_filter.created [domain, id, name, account]  domain_filter.changed / .deleted [domain, id, name]
@@ -1663,6 +1763,11 @@ function plugin_for_action($action) {
  *   cron.deleted     [account, id, schedule, command]  (app/functions/cron.php: the API, the account panel)
  *   ssh_key.created [account, id, fingerprint, name]  ssh_key.deleted [account, id, fingerprint, name]
  *     (app/functions/ssh.php: 2087's SSH keys, the API, the account panel)
+ *   protected_dir.created [account, id, folder, name]  protected_dir.deleted [account, id, folder]
+ *   protected_dir.changed [account, id, folder, name (a new name) or user (added, removed or a new password)]
+ *     (app/functions/protect.php: password protected directories - the API, the account panel, reqad protect)
+ *   maintenance.changed [account, domain, on, page, allow]  (a site's maintenance mode turned on, changed or off;
+ *     app/functions/maintenance.php - the API, the account panel, reqad maintenance)
  *   account.contact_changed [account, email, old]  account.notify_changed [account, kinds]
  *   account.notified [account, kind, to, subject]  (app/functions/notify.php: the account panel's Profile page)
  *   ssl.issued       [account, domain, names]   (a Let's Encrypt certificate, domains.php)
@@ -1670,6 +1775,9 @@ function plugin_for_action($action) {
  *   wordpress.scanned [account, added, removed] (installs found / gone, app/functions/wordpress.php)
  *   wordpress.updated [account, domain, what, items]
  *   wordpress.installed [account, domain, path, database]
+ *   installer.created [account, app, id, domain, path, database, version]  (the app installer: Joomla, ...; app/functions/installer.php)
+ *   installer.updated [account, app, id, domain, path, status (ok|rolled_back|failed), from, to]  (an update job ended; app/functions/installer_update.php)
+ *   installer.deleted [account, app, id, domain, path, files (deleted or kept), database (the one dropped, '' = kept)]  (app/functions/installer_remove.php)
  *   wordpress.tool    [account, domain, path, tool, on]  (Performance switch, wordpress_tools.php)
  *   wordpress.cache_rules [account, domain, rules]     (Performance > page cache rules, wordpress_tools.php)
  *   wordpress.security [account, domain, path, on]   (Security measures saved)
@@ -1692,7 +1800,9 @@ function plugin_for_action($action) {
  * an unknown package), account.edit.check (the same for account_edit()),
  * account.edit.apply (array(changes, warnings), + user, $o: a plugin's own
  * part of account_edit(), run last), account.info (account_info()'s data,
- * + user), accounts.create.form / accounts.edit.form (HTML added to the
+ * + user), accounts.list (the rows of GET /v1/accounts, + the token's scope:
+ * null = the server, an account or 'reseller:<name>'; add fields, keep
+ * the rows), accounts.create.form / accounts.edit.form (HTML added to the
  * Create account / Manage account dialogs; Manage hands fields named
  * plugin[<name>] to account.edit.apply as $o['plugin'][<name>]),
  * accounts.user.badge (HTML after the user name in the accounts list, + user),
@@ -1712,6 +1822,9 @@ function plugin_for_action($action) {
  * Edit email account dialogs), emails.columns (extra columns of the email
  * accounts list, after Usage; cell gets the mailbox_usage_list() row),
  * emails.usage (the HTML of a mailbox's Usage cell, + that row),
+ * emails.rows (the mailbox_usage_list() rows whose Usage / Filters / plugin
+ * cells are about to be drawn - the rows on screen, see
+ * email_accounts_cells(); an add-on may read what it needs for just those),
  * api.mailboxes (the rows GET /v1/mailboxes returns, + the token's account
  * or null: a plugin adds its fields, e.g. size_mb),
  * account.active (true, or why the account may not run things now, + user:
@@ -1720,7 +1833,14 @@ function plugin_for_action($action) {
  * an add-on adds its own and sends them with account_notify_send()),
  * account.notify.brand (array(name, panel) the messages to an account come
  * from, + user: the account panel sets the provider and its address;
- * app/functions/notify.php),
+ * app/functions/notify.php; the Reqad Reseller add-on then puts in the
+ * reseller's name for its accounts),
+ * account.panel.brand (array(name, support, help) - who hosts the account,
+ * as its account panel on 2083 shows it (reqad-account's ra_provider()),
+ * + user; starts as the server's Accounts > Account panel settings: the
+ * Reqad Reseller add-on answers its brand for a reseller's accounts; it may
+ * add logo = '/brand/<16 hex>-<dark|light|opaque>.png' (served by the 2083 /
+ * 2096 nginx from /var/lib/reqad/brand) and color / menu = '#rrggbb'),
  * ssl.free ('' or why the account may not get free Let's Encrypt
  * certificates, + user, + account_create()'s $o while the account is being
  * made (else null); core asks it through ssl_free_error() in
@@ -1737,13 +1857,28 @@ function plugin_for_action($action) {
  * app/functions/stats.php),
  * wptoolkit.site_buttons (HTML of extra buttons on a WP Toolkit row, after
  * Login, + the wordpress table row: e.g. the malware scanner's Scan),
+ * ssl.page (HTML printed at the end of the SSL page, after its scripts: an
+ * add-on's dialogs and script; the page fires the jQuery event
+ * `reqad:ssl-row` [$row, domain, cn2] on document each time it filled a
+ * row, whose buttons are in #excl_<cn2> and expiry in #expire_<cn2>: the
+ * DigiCert add-on's DigiCert button),
+ * account.config.files (extra config files of an account's Advanced settings >
+ * Advanced Config editor, + domain, ini: key => array like
+ * account_config_target()'s + title, note, snippets; account_config_files():
+ * Hosting Pro's Apache vhost behind nginx),
  * account.owner.check ('' or why reseller $owner may not own account $user,
  * + owner, user (an account about to be made too); the default refuses, so
  * without the reseller add-on only the admin owns accounts),
  * reseller.active (false, or true when $name is a reseller now, + name: the
  * reseller scope of scope_check() asks it first),
  * transfer.can (array(): what an add-on takes over from cPanel in the
- * transfer tool - 'packages' => true (Hosting Pro), 'resellers' => true),
+ * transfer tool - 'packages' => true (Hosting Pro), 'resellers' => true,
+ * 'ftp' => true + 'ftp_off' => '' or why FTP users cannot be made now
+ * (Pure-FTPd)),
+ * transfer.ftp (array() of log lines, "!" = a warning, + user, array(home =>
+ * the cPanel home folder, users => list of login, hash, dir, exists (the
+ * folder is there on cPanel)): cPanel's FTP accounts of the account, after
+ * its files (part 'ftp'),
  * transfer.reseller and transfer.account (array() of log lines, "!" in
  * front = a warning, + user, what cPanel says: plan, package (its KEY=VALUE
  * settings or null), package_owner (the reseller whose "<name>_" it has),
@@ -1751,6 +1886,19 @@ function plugin_for_action($action) {
  * ns, mainip, ips, packages (name => KEY=VALUE), owns, email)) - the last
  * step of a transferred account (scripts/transfer_cpanel.php): the first
  * only for a cPanel reseller, before the second.
+ * api.account.refuse ('' or why a token of an account may not use this API
+ * route, + the route, the account; app/api/api.php's api_route_refusal(),
+ * also for the account panel's own calls: Hosting Pro's packages leave parts
+ * of the panel out - the panel itself asks the account panel's filter
+ * account.features).
+ * api.reseller.handlers (array "METHOD /v1/path" => handler: what a reseller
+ * token may call by itself, with $ctx['reseller'] set - Reqad Reseller's
+ * account create / change / delete / package / suspend and its packages;
+ * app/api/api.php's api_reseller_handler(); core routes with 'reseller' =>
+ * true need no entry).
+ * transfer.locale (array() of log lines, "!" = a warning, + user, cPanel's
+ * LOCALE code other than en: ro, fr, pt_br...) - asked once the account is
+ * made; the account panel keeps it as the account's 2083 language.
  * Plugins may add their own fields to a mailbox's /etc/dovecot/users line;
  * core keeps them when it rewrites the line (mailbox_extra_fields()). For
  * state every site of an account must carry, core writes named marker blocks
@@ -1761,7 +1909,11 @@ function plugin_for_action($action) {
  * accounts (given back to the admin)].
  *
  * Events fired by Hosting Pro: account.suspended [user, reason, source]
- * account.unsuspended [user], account.ips [user, ipv4, ipv6], package.*
+ * account.unsuspended [user], account.suspension_check [user, source] (hourly,
+ * per suspended account: put back what a suspension shut that went missing;
+ * the Pure-FTPd add-on locks the account's FTP users on all three),
+ * account.ips [user, ipv4, ipv6], package.* (package.bandwidth_extra [user,
+ * gb, month ('' = every month)]: an account's extra monthly bandwidth)
  * (see plugins/hosting). Filters Hosting Pro asks other add-ons: ip.use (''
  * or why account $user may not use extra address $ip, + address row, user,
  * the accounts using it; the default refuses an address another account
@@ -1775,11 +1927,29 @@ function plugin_for_action($action) {
 function core_hooks() {
 	return array(
 		/* http(s)://<site>/webmail (webmail_link_sync(), app/functions/emails.php) */
-		'account.created' => array('webmail_link_on_event'),
-		'account.edited'  => array('webmail_link_on_event'),
-		'addon.created'   => array('webmail_link_on_event'),
-		'ssl.issued'      => array('webmail_link_on_event'),
-		'php.version'     => array('webmail_link_on_event'),
+		/* + the password protected directories' block (protect_on_event(),
+		   app/functions/protect.php): back into a vhost that was written again */
+		/* + HTTP/3's quic lines (http3_on_event(), app/functions/http3.php), likewise */
+		/* + a site's maintenance mode block (maintenance_on_event(), app/functions/maintenance.php), likewise;
+		   on addon.deleted / account.deleted its entries go */
+		'account.created' => array('webmail_link_on_event', 'http3_on_event'),
+		/* + the app installer's block (installer_on_event(), app/functions/installer.php), likewise;
+		   on addon.deleted it drops the site's installs */
+		'account.edited'  => array('webmail_link_on_event', 'protect_on_event', 'http3_on_event', 'installer_on_event', 'maintenance_on_event'),
+		'addon.created'   => array('webmail_link_on_event', 'protect_on_event', 'http3_on_event', 'installer_on_event', 'maintenance_on_event'),
+		'addon.deleted'   => array('protect_on_event', 'installer_on_event', 'maintenance_on_event'),
+		'ssl.issued'      => array('webmail_link_on_event', 'protect_on_event', 'http3_on_event', 'installer_on_event', 'maintenance_on_event'),
+		'ssl.renewed'     => array('protect_on_event', 'http3_on_event', 'installer_on_event', 'maintenance_on_event'),
+		'php.version'     => array('webmail_link_on_event', 'protect_on_event', 'http3_on_event', 'installer_on_event', 'maintenance_on_event'),
+		'app.created'     => array('protect_on_event', 'http3_on_event', 'maintenance_on_event'),
+		'app.deleted'     => array('protect_on_event', 'http3_on_event', 'maintenance_on_event'),
+		'deployment.created' => array('protect_on_event', 'http3_on_event', 'maintenance_on_event'),
+		'deployment.deleted' => array('protect_on_event', 'http3_on_event', 'maintenance_on_event'),
+		'account.deleted' => array('protect_on_event', 'maintenance_on_event'),
+		/* webmail.<domain> servers copy their sites' listen lines (webmail_names_on_event()) */
+		'account.ips'     => array('webmail_names_on_event'),
+		/* its API tokens are revoked (app/api/api.php), so they do not come back if it is made a reseller again */
+		'reseller.deleted' => array('api_tokens_on_reseller_deleted'),
 	);
 }
 
@@ -2238,7 +2408,40 @@ function account_config_target($ini, $domain, $which) {
 		);
 	}
 
-	return null;
+	$extra = account_config_files($ini, $domain);
+	return $extra[$which] ?? null;
+}
+
+/* Config files an add-on adds to the Advanced Config editor (filter
+   account.config.files, + domain, ini): key => the same array as
+   account_config_target() gives, plus 'title' (the switch's label),
+   optional 'note' (a line above the editor) and 'snippets' (name => text).
+   'bin' httpd gets Apache's pre-check and icon. Keys are [a-z], never
+   nginx / fpm / limits (the page's own panels), and the file must be
+   under /etc/. Same root_access gate and version history as core's. */
+function account_config_files($ini, $domain) {
+	$out = array();
+	$files = plugin_filter('account.config.files', array(), $domain, $ini);
+	foreach (is_array($files) ? $files : array() as $k => $t) {
+		if (!is_string($k) || !preg_match('/^[a-z]{2,16}$/', $k) || in_array($k, array('nginx', 'fpm', 'limits'), true) || !is_array($t))
+			continue;
+		foreach (array('path', 'test', 'bin', 'service', 'label', 'mode') as $f)
+			if (!isset($t[$f]) || !is_string($t[$f]) || $t[$f] === '')
+				continue 2;
+		if (strpos($t['path'], '/etc/') !== 0 || strpos($t['path'], '..') !== false)
+			continue;
+		$t['title'] = (string)($t['title'] ?? $t['label']);
+		$t['snippets'] = is_array($t['snippets'] ?? null) ? $t['snippets'] : array();
+		$out[$k] = $t;
+	}
+	return $out;
+}
+
+/* The config key a form posted: nginx (the default), fpm or an add-on's key;
+   account_config_target() refuses one that does not exist. */
+function account_config_which($v) {
+	$v = (string)$v;
+	return preg_match('/^[a-z]{2,16}$/', $v) ? $v : 'nginx';
 }
 
 /* Validate proposed config content WITHOUT touching the live file, by running the
@@ -2246,7 +2449,10 @@ function account_config_target($ini, $domain, $which) {
      - nginx:   events{} http{ include <content>; }  ->  nginx -t -c wrapper
      - php-fpm: [global] include=<content>           ->  php-fpm -y wrapper -t
    Returns '' when valid, or a cleaned error message (temp paths/timestamps stripped
-   so it reads like the real file). Apache falls back to '' (real save validates). */
+   so it reads like the real file).
+     - Apache:  Include httpd.conf + <content>        ->  httpd -t -f wrapper
+       (the live copy of the file is read too: a second vhost with the same
+       names is no error, and every module the server loads is known) */
 function validate_config_content($ini, $domain, $which, $content) {
 	$t = account_config_target($ini, $domain, $which);
 	if(!$t) return 'Unknown config file.';
@@ -2271,9 +2477,13 @@ function validate_config_content($ini, $domain, $which, $content) {
 		file_put_contents($dir.'/pool.conf', $content);
 		file_put_contents($dir.'/fpm.conf', "[global]\ninclude=".$dir."/pool.conf\n");
 		$out = shell_exec('sudo '.escapeshellarg($t['bin']).' -y '.escapeshellarg($dir.'/fpm.conf').' -t 2>&1');
+	} elseif($t['bin'] === 'httpd' && is_file('/etc/httpd/conf/httpd.conf')) {
+		file_put_contents($dir.'/vhost.conf', $content);
+		file_put_contents($dir.'/wrapper.conf', "Include /etc/httpd/conf/httpd.conf\nInclude ".$dir."/vhost.conf\n");
+		$out = shell_exec('sudo httpd -t -f '.escapeshellarg($dir.'/wrapper.conf').' 2>&1');
 	} else {
 		shell_exec('rm -rf '.escapeshellarg($dir));
-		return '';   // apache / unknown: skip isolated preflight
+		return '';   // unknown: skip isolated preflight (the real save still tests)
 	}
 
 	shell_exec('rm -rf '.escapeshellarg($dir));
@@ -2286,7 +2496,7 @@ function validate_config_content($ini, $domain, $which, $content) {
 	$err = str_replace($dir.'/', '', $err);
 	$err = preg_replace('/^\[\d{2}-\w{3}-\d{4} \d{2}:\d{2}:\d{2}\]\s*/m', '', $err);
 	$err = str_replace(array('vhost.conf', 'pool.conf'), basename($t['path']), $err);
-	$err = preg_replace('#(nginx\.conf|fpm\.conf)#', basename($t['path']), $err);
+	$err = preg_replace('#(nginx\.conf|fpm\.conf|wrapper\.conf)#', basename($t['path']), $err);
 	return trim($err) !== '' ? trim($err) : 'Configuration test failed.';
 }
 
@@ -2352,6 +2562,7 @@ function human_duration($seconds) {
 function human_mb($mb) {
 	$mb = (float)$mb;
 	if($mb <= 0) return '0 MB';
+	if($mb < 1) return max(1, (int)round($mb * 1024)).' KB';
 	if($mb < 1024) return round($mb, ($mb < 10 ? 1 : 0)).' MB';
 	if($mb < 1048576) return round($mb / 1024, 1).' GB';
 	return round($mb / 1048576, 2).' TB';
@@ -2514,84 +2725,35 @@ function account_pool_pm_apply($ini, $user, $domain, array $v) {
 }
 
 /**
- * State of wetty, the browser terminal behind the Terminal page.
- *
- * wetty is a Node app, not an RPM dependency, so it can legitimately be absent
- * or stopped on a working server. The Terminal page has no way to tell — the
- * iframe just renders blank — so check here and report something actionable.
+ * State of the terminal service behind the Terminal page (bin/reqad-terminal,
+ * reqad-panel-term.socket, set up by scripts/update/setup_panel_terminal.sh).
  *
  * Returns:
- *   ok      bool    true only when wetty is running and accepting connections
- *   state   string  ok | no-unit | no-build | stopped | unreachable
+ *   ok      bool    true when the socket listens and nginx passes /terminal/ws to it
  *   title   string  short headline for the alert
  *   message string  what is wrong, in plain language
  *   hint    string  the command that fixes it ('' when there is none)
  *   detail  string  service output, when there is any worth showing
  */
-function wetty_status() {
-	$installer = _PATH.'/scripts/install/install-wetty.sh';
-	$out = array('ok' => false, 'state' => '', 'title' => '', 'message' => '', 'hint' => '', 'detail' => '');
-
-	// 1. Is there a service at all?
-	if(!file_exists('/usr/lib/systemd/system/wetty.service') && !file_exists('/etc/systemd/system/wetty.service')) {
-		$out['state']   = 'no-unit';
-		$out['title']   = 'The terminal is not installed';
-		$out['message'] = 'wetty, the browser terminal this page embeds, is not set up on this server.';
-		$out['hint']    = $installer;
-		return $out;
-	}
-
-	// 2. Running? Ask systemd before looking at the checkout: wetty is built and
-	//    run out of /root, which the panel user cannot even traverse on a stock
-	//    Rocky box (/root is 0550), so any stat of the build from here answers
-	//    "missing" on a perfectly healthy install. A running unit is proof
-	//    enough that there is something to run.
-	$active = trim((string)shell_exec('sudo systemctl is-active wetty 2>&1'));
-	if($active !== 'active') {
-		// Only now is the checkout worth inspecting — and only through sudo, for
-		// the reason above. The build sits next to the unit's WorkingDirectory
-		// (ExecStart runs ./build/main.js relative to it).
-		$dir = trim((string)shell_exec('sudo systemctl show wetty -p WorkingDirectory --value 2>/dev/null'));
-		if($dir == '') $dir = '/root/wetty';
-		$built = trim((string)shell_exec('sudo test -f '.escapeshellarg($dir.'/build/main.js').' && echo 1'));
-
-		if($built !== '1') {
-			$out['state']   = 'no-build';
-			$out['title']   = 'The terminal is not built';
-			$out['message'] = 'wetty is present but has not been built, so the service cannot start.';
-			$out['hint']    = $installer;
-			return $out;
-		}
-
-		$out['state']   = 'stopped';
+function terminal_status() {
+	$fix = 'bash '._PATH.'/scripts/update/setup_panel_terminal.sh';
+	$out = array('ok' => false, 'title' => '', 'message' => '', 'hint' => '', 'detail' => '');
+	$active = trim((string)shell_exec('sudo -n systemctl is-active reqad-panel-term.socket 2>&1'));
+	if($active !== 'active' || !file_exists('/run/reqad-term/term.sock')) {
 		$out['title']   = 'The terminal service is not running';
-		$out['message'] = 'wetty.service reports "'.$active.'".';
-		$out['hint']    = 'systemctl start wetty';
-		$out['detail']  = trim((string)shell_exec('sudo systemctl status wetty --no-pager -n 8 2>&1'));
+		$out['message'] = 'reqad-panel-term.socket reports "'.$active.'".';
+		$out['hint']    = $fix;
+		$out['detail']  = trim((string)shell_exec('sudo -n systemctl status reqad-panel-term.socket --no-pager -n 8 2>&1'));
 		return $out;
 	}
-
-	// 3. Active but actually accepting connections? A crash-looping or
-	//    misconfigured wetty can report active while nothing is listening.
-	// Read the merged ExecStart, not `systemctl cat` — cat prints the base unit
-	// and every drop-in, so a drop-in that overrides the port would be missed.
-	$port = 3000;
-	if(preg_match('/--port\s+(\d+)/', (string)shell_exec('sudo systemctl show wetty -p ExecStart --value 2>/dev/null'), $m))
-		$port = (int)$m[1];
-
-	$sock = @fsockopen('127.0.0.1', $port, $errno, $errstr, 2);
-	if(!$sock) {
-		$out['state']   = 'unreachable';
-		$out['title']   = 'The terminal is not responding';
-		$out['message'] = 'wetty.service is running but nothing is listening on 127.0.0.1:'.$port.'.';
-		$out['hint']    = 'systemctl restart wetty';
-		$out['detail']  = trim((string)shell_exec('sudo systemctl status wetty --no-pager -n 8 2>&1'));
+	$wired = trim((string)shell_exec('sudo -n grep -l "reqad-terminal BEGIN" /etc/reqad/conf.d/*.conf 2>/dev/null'));
+	if($wired === '') {
+		$out['title']   = 'The panel does not pass the terminal on yet';
+		$out['message'] = 'The panel\'s web server has no /terminal/ws location.';
+		$out['hint']    = $fix;
 		return $out;
 	}
-	fclose($sock);
-
-	$out['ok']    = true;
-	$out['state'] = 'ok';
+	$out['ok'] = true;
 	return $out;
 }
 
@@ -2608,10 +2770,24 @@ function wetty_status() {
    always mirrors reality even if the admin changed things by hand.
    ========================================================================== */
 
-/* The server's primary public IPv4 — used to allow the WP purge plugin (which
-   calls /purge over the public hostname) through the purge location's ACL. */
+/* The server's primary public IPv4. */
 function reqad_server_ip() {
 	return trim(shell_exec("/usr/sbin/ip address show | grep 'scope global' | grep 'inet ' | head -n 1 | awk {'print \$2'} | awk -F/ {'print \$1'}"));
+}
+
+/* Every global address of this server (IPv4 and IPv6), for the purge
+   location's ACL: the WordPress purge plugin calls /purge over the site's own
+   hostname, so the request comes from whichever local address that name
+   points at - with extra addresses (a moved IP, an account's own address)
+   that is often not the first one. */
+function reqad_server_ips() {
+	$out = array();
+	foreach (preg_split('/\s+/', trim((string)shell_exec('/usr/sbin/ip -o addr show scope global 2>/dev/null | awk \'{print $4}\''))) as $c) {
+		$ip = strtolower(explode('/', $c)[0]);
+		if ($ip !== '' && filter_var($ip, FILTER_VALIDATE_IP))
+			$out[$ip] = true;
+	}
+	return array_keys($out);
 }
 
 /* Is nginx the front server? The nginx cache only applies then. */
@@ -2770,13 +2946,12 @@ EOT;
 	add_header X-Cache-Skip    $%ZONE%_skip_cache      always;
 
 	# Purge endpoint for the WordPress reqad-cache-purger plugin. The plugin calls
-	# it over the public hostname, so the request arrives from this server's own
-	# public IP — hence the allow below. The key must match fastcgi_cache_key.
+	# it over the site's own hostname, so the request arrives from one of this
+	# server's addresses — hence the allows below. The key must match fastcgi_cache_key.
 	location ~ ^/purge(/.*) {
 	    allow 127.0.0.1;
 	    allow ::1;
-	    allow %IP%;
-	    deny  all;
+%ALLOW%	    deny  all;
 
 	    cache_purge_response_type json;
 	    fastcgi_cache_purge %ZONE% "$scheme$host$1";
@@ -2845,15 +3020,22 @@ EOT;
 		                     array('proxy_cache_purge   %ZONE%', 'must match proxy_cache_key'), $purge);
 	}
 
-	$sub = function($s) use ($zone, $ip, $cookies, $pages, $track) {
-		return str_replace(array('%ZONE%', '%IP%', '%COOKIES%', '%PAGES%', '%TRACK%'), array($zone, $ip, $cookies, $pages, $track), $s);
+	/* $ip: one address or a list; the server's own addresses are always in */
+	$allow = '';
+	foreach (array_unique(array_merge(array_filter((array)$ip), reqad_server_ips())) as $a)
+		if (filter_var($a, FILTER_VALIDATE_IP) && $a !== '127.0.0.1' && $a !== '::1')
+			$allow .= "\t    allow ".$a.";\n";
+	$sub = function($s) use ($zone, $allow, $cookies, $pages, $track) {
+		return str_replace(array('%ZONE%', '%ALLOW%', '%COOKIES%', '%PAGES%', '%TRACK%'), array($zone, $allow, $cookies, $pages, $track), $s);
 	};
 	return array('http' => $sub($http), 'purge' => $sub($purge), 'fcgi' => $sub($fcgi), 'proxy' => $sub($proxy));
 }
 
 /* Put the location-level cache blocks of $mode into a vhost, after taking
-   out any there are (of either kind). fcgi: after the first PHP handler's
-   `fastcgi_pass php-fpm...;`. proxy: after every `include
+   out any there are (of either kind). fcgi: after every PHP handler's
+   `fastcgi_pass php-fpm...;` that passes to the same pool as the first one
+   (until 2026-11 only the first: a vhost whose first PHP location was a
+   WordPress in a folder left the main site uncached). proxy: after every `include
    /etc/nginx/reqad-backend.conf;` (`location /` and its PHP location; not the
    server's @reqad_backend, which only gets static files that are not on
    disk). Returns array(conf, blocks placed); 0 = no place for them (PHP off,
@@ -2861,7 +3043,7 @@ EOT;
 function wp_nginx_cache_place($conf, array $frag, $mode) {
 	foreach (array('reqad-nginx-cache-fcgi', 'reqad-nginx-cache-proxy') as $mk)
 		$conf = preg_replace('/[ \t]*# BEGIN '.$mk.'\b.*?# END '.$mk.'[^\n]*\n?/s', '', $conf);
-	$out = array(); $n = 0; $loc = '';
+	$out = array(); $n = 0; $loc = ''; $pool = '';
 	foreach (explode("\n", $conf) as $ln) {
 		$out[] = $ln;
 		if (preg_match('/^[ \t]*location\b[^{]*\{/', $ln))
@@ -2871,7 +3053,12 @@ function wp_nginx_cache_place($conf, array $frag, $mode) {
 				$out[] = conf_indent(preg_replace('/^[ \t]+/m', '', trim($frag['proxy'], "\n")), $m[1]);
 				$n++;
 			}
-		} elseif ($n === 0 && strpos($ln, 'fastcgi_pass') !== false && strpos($ln, 'php-fpm') !== false) {
+		} elseif (preg_match('/^[ \t]*fastcgi_pass[ \t]+(\S*php-fpm[^;\s]*)[ \t]*;/', $ln, $m)
+		          && ($pool === '' || $m[1] === $pool)) {
+			/* every PHP handler of the site's pool: a vhost with a WordPress in
+			   a folder (its own `location ^~ /shop/`) has more than one, and
+			   the first is not always the main site's */
+			$pool = $m[1];
 			$out[] = rtrim($frag['fcgi'], "\n");
 			$n++;
 		}
@@ -2940,6 +3127,19 @@ function wp_cache_rules_get($domain) {
 	return $out;
 }
 
+/* The rules a site's cache blocks are written with: its own (above) plus
+   the folders of the apps the app installer put into it, which are never
+   cached - the page cache knows only WordPress's sign-in cookies, so a page
+   of a signed-in Joomla user would be kept and shown to everyone. An app at
+   the top of the site turns the cache off for the whole site ('/'). The
+   app folders come first, so the 50-rule cap never drops them. */
+function wp_cache_rules_site($domain) {
+	$rules = wp_cache_rules_get($domain);
+	if (function_exists('installer_cache_pages'))
+		$rules['pages'] = array_merge(installer_cache_pages($domain), $rules['pages']);
+	return $rules;
+}
+
 /* Replace a site's cache rules in the table (already checked). */
 function wp_cache_rules_put($domain, array $rules) {
 	global $db;
@@ -2977,7 +3177,8 @@ function wp_cache_rules_forget($domain) {
 
 /* A vhost's text with its cache blocks written again from the current
    fragments (same zone, the site's rules), or null when it has no cache. The
-   purge block keeps the address it allows. The kind follows the vhost
+   purge block keeps the addresses it allows and gets every current address
+   of the server. The kind follows the vhost
    (wp_nginx_cache_mode()): after a switch between nginx alone and Apache
    behind nginx the location-level blocks of the other kind are replaced, so
    this is also how a switch keeps the cache on (the old kind's folder is then
@@ -2986,12 +3187,22 @@ function wp_nginx_cache_rewrite($conf, $domain) {
 	if (!preg_match('/^# BEGIN reqad-nginx-cache[ \t]*$/m', $conf) || !preg_match('/keys_zone=([a-z0-9_]+):/', $conf, $zm))
 		return null;
 	$mode = wp_nginx_cache_mode($conf);
-	$ip = preg_match('/# BEGIN reqad-nginx-cache-purge.*?allow\s+(?!127\.0\.0\.1|::1)([0-9a-fA-F.:]+);/s', $conf, $im) ? $im[1] : reqad_server_ip();
-	$frag = wp_nginx_cache_fragments($zm[1], $ip, wp_cache_rules_get($domain), $mode);
+	$ip = array();
+	if (preg_match('/# BEGIN reqad-nginx-cache-purge.*?# END reqad-nginx-cache-purge/s', $conf, $pb)
+	    && preg_match_all('/^[ \t]*allow[ \t]+([0-9a-fA-F.:]+);/m', $pb[0], $im))
+		$ip = $im[1];
+	$frag = wp_nginx_cache_fragments($zm[1], $ip, wp_cache_rules_site($domain), $mode);
 	$want  = $mode === 'proxy' ? 'reqad-nginx-cache-proxy' : 'reqad-nginx-cache-fcgi';
 	$other = $mode === 'proxy' ? 'reqad-nginx-cache-fcgi' : 'reqad-nginx-cache-proxy';
 	if (strpos($conf, '# BEGIN '.$other) !== false || strpos($conf, '# BEGIN '.$want) === false)
 		list($conf, ) = wp_nginx_cache_place($conf, $frag, $mode);
+	elseif ($mode !== 'proxy') {
+		/* a PHP handler without its block (placed by an older version that
+		   filled only the first one): place them all again */
+		list($again, $n) = wp_nginx_cache_place($conf, $frag, $mode);
+		if ($n > substr_count($conf, '# BEGIN '.$want))
+			$conf = $again;
+	}
 	$swap = function ($mk, $text, $c) {
 		/* the block keeps the indent of its BEGIN line */
 		$text = trim($text, "\n");
@@ -3077,7 +3288,7 @@ function wp_install_cache_purger($user, $docroot) {
 	$asuser = 'sudo -u '.escapeshellarg($user).' ';
 	$log    = '';
 
-	$is = trim((string)shell_exec($asuser.'/usr/local/bin/wp plugin is-installed '.$slug
+	$is = trim((string)shell_exec($asuser.'/usr/bin/wp plugin is-installed '.$slug
 		.' --path='.escapeshellarg($docroot).' 2>/dev/null; echo $?'));
 
 	if(substr($is, -1) !== '0') {
@@ -3086,11 +3297,11 @@ function wp_install_cache_purger($user, $docroot) {
 			return "Error: could not determine the latest ".$slug." release from GitHub.\n";
 		$log .= "Installing ".$slug." from ".$url."\n";
 		// --activate installs and enables in one step.
-		$log .= (string)shell_exec($asuser.'/usr/local/bin/wp plugin install '.escapeshellarg($url)
+		$log .= (string)shell_exec($asuser.'/usr/bin/wp plugin install '.escapeshellarg($url)
 			.' --force --activate --path='.escapeshellarg($docroot).' 2>&1');
 	} else {
 		$log .= $slug." already installed.\n";
-		$log .= (string)shell_exec($asuser.'/usr/local/bin/wp plugin activate '.$slug
+		$log .= (string)shell_exec($asuser.'/usr/bin/wp plugin activate '.$slug
 			.' --path='.escapeshellarg($docroot).' 2>&1');
 	}
 	return $log;
@@ -3115,9 +3326,9 @@ function wp_nginx_cache_enable($ini, $user, $domain, $docroot, $zone = null) {
 
 	/* the zone: wordpress_tool_ctx() gives one per site (an account's sites must not share one) */
 	$zone = $zone ?? wp_cache_zone($user);
-	$ip   = reqad_server_ip();
+	$ip   = reqad_server_ips();
 	$mode = wp_nginx_cache_mode($orig);
-	$frag = wp_nginx_cache_fragments($zone, $ip, wp_cache_rules_get($domain), $mode);
+	$frag = wp_nginx_cache_fragments($zone, $ip, wp_cache_rules_site($domain), $mode);
 
 	// 1) http-context block at the very top of the file (conf.d is http context).
 	$new = $frag['http']."\n".$orig;
@@ -3213,9 +3424,9 @@ function wp_nginx_cache_disable($ini, $user, $domain, $docroot, $zone = null) {
 	// Deactivate the canonical slug, plus any branch-suffixed copy left behind by
 	// an install that went through the GitHub archive (reqad-cache-purger-main).
 	foreach(array(WP_CACHE_PURGER_SLUG, WP_CACHE_PURGER_SLUG.'-main', WP_CACHE_PURGER_SLUG.'-master') as $pslug) {
-		$is = trim((string)shell_exec('sudo -u '.escapeshellarg($user).' /usr/local/bin/wp plugin is-installed '.$pslug.' --path='.escapeshellarg($docroot).' 2>/dev/null; echo $?'));
+		$is = trim((string)shell_exec('sudo -u '.escapeshellarg($user).' /usr/bin/wp plugin is-installed '.$pslug.' --path='.escapeshellarg($docroot).' 2>/dev/null; echo $?'));
 		if(substr($is, -1) === '0')
-			$log .= "\n".(string)shell_exec('sudo -u '.escapeshellarg($user).' /usr/local/bin/wp plugin deactivate '.$pslug.' --path='.escapeshellarg($docroot).' 2>&1');
+			$log .= "\n".(string)shell_exec('sudo -u '.escapeshellarg($user).' /usr/bin/wp plugin deactivate '.$pslug.' --path='.escapeshellarg($docroot).' 2>&1');
 	}
 
 	log_debug('[wp-manage] nginx-cache disabled for '.$domain.' ('.$user.')');
@@ -3232,7 +3443,7 @@ function wp_nginx_cache_disable($ini, $user, $domain, $docroot, $zone = null) {
    fitting in memory_consumption) aborts every PHP process for that version at
    startup. Reading only stdout made that look like an empty, successful run. */
 function wp_cli_run($user, $args) {
-	$out = (string)shell_exec('sudo -u '.escapeshellarg($user).' /usr/local/bin/wp '.$args.' 2>&1; echo "|rc:$?"');
+	$out = (string)shell_exec('sudo -u '.escapeshellarg($user).' /usr/bin/wp '.$args.' 2>&1; echo "|rc:$?"');
 	$rc  = 255;
 	$pos = strrpos($out, '|rc:');
 	if($pos !== false) {
@@ -3273,23 +3484,62 @@ function wp_cli_error($r) {
 	return trim($out);
 }
 
-/* Performance-tab status of an account's tracked install (2087's site page,
-   one per account): core's wordpress_tools_status(). null when the account
-   has no tracked install. $probe: a wp_site_probe() result, if at hand. */
-function wp_manage_status($db, $ini, $user, $probe = null) {
-	$row = wp_site_row($db, $user);
+/* Performance-tab status of a tracked install (2087's site page): core's
+   wordpress_tools_status(). $site: its wordpress row, or a key for
+   wp_site_row(). null when there is no such install. $probe: a
+   wp_site_probe() result, if at hand. */
+function wp_manage_status($db, $ini, $site, $probe = null) {
+	$row = is_array($site) ? $site : wp_site_row($db, $site);
 	if(!$row) return null;
 	$st = wordpress_tools_status($row, $probe);
-	return array('user' => $row['user'], 'domain' => $row['domain'], 'is_nginx' => wp_is_nginx($ini)) + $st['data']['performance'];
+	return array('id' => (int)$row['id'], 'user' => $row['user'], 'domain' => $row['domain'], 'is_nginx' => wp_is_nginx($ini)) + $st['data']['performance'];
 }
 
-/* --- WP Toolkit site page (/wp-toolkit/<user>/) --------------------------- */
+/* --- WP Toolkit site page (/wp-toolkit/<id>/) ----------------------------- */
 
-/* The tracked install for an account, or false. $user must already be a
-   validated account name. */
-function wp_site_row($db, $user) {
-	$res = $db->query('SELECT * FROM wordpress WHERE user="'.$db->escapeString($user).'"');
+/* A tracked install, or false. $key: its id (the site page's links), or an
+   account name (older links: the install at the top of its main domain first,
+   then its other installs). */
+function wp_site_row($db, $key) {
+	$key = trim((string)$key);
+	if(ctype_digit($key))
+		$res = $db->query('SELECT * FROM wordpress WHERE id = '.(int)$key);
+	elseif(valid_username($key))
+		$res = $db->query('SELECT w.* FROM wordpress w LEFT JOIN accounts a ON a.user = w.user WHERE w.user = "'.$db->escapeString($key).'"'
+		                 .' ORDER BY lower(w.domain) <> lower(ifnull(a.domain, "")), w.path <> "", w.id LIMIT 1');
+	else
+		return false;
 	return $res ? $res->fetchArray(SQLITE3_ASSOC) : false;
+}
+
+/* The name of an install's cached files (probe, screenshot, PageSpeed, jobs):
+   the account name for the top of its main domain (as before, when the page
+   had one install an account), <account>_<id> for the others. */
+function wp_site_key(array $row) {
+	global $db;
+	$u = wp_cache_zone($row['user']);
+	if(trim((string)($row['path'] ?? ''), '/') === '') {
+		$a = account_get($db, $row['user']);
+		if($a && strtolower((string)$a['domain']) === strtolower((string)$row['domain']))
+			return $u;
+	}
+	return $u.'_'.(int)$row['id'];
+}
+
+/* A file name part from wp_site_key() (or a plain account name). */
+function wp_site_file_key($key) {
+	return preg_replace('/[^a-z0-9_]/', '', strtolower((string)$key));
+}
+
+/* The account a site (main domain or addon domain / subdomain) belongs to, or ''. */
+function wp_domain_account($db, $ini, $domain) {
+	$domain = strtolower(trim((string)$domain));
+	if(!valid_domain($domain)) return '';
+	$res = $db->query('SELECT user FROM accounts WHERE lower(domain) = "'.$db->escapeString($domain).'"');
+	if($res && ($r = $res->fetchArray(SQLITE3_ASSOC)))
+		return (string)$r['user'];
+	$a = addon_domain_get($ini, $domain);
+	return $a ? (string)$a['user'] : '';
 }
 
 /* URL path prefix of a subdirectory install ('' for the docroot), safe to drop
@@ -3302,17 +3552,31 @@ function wp_site_url_prefix($path) {
 }
 
 /* wordpress.org core stable-check (version => latest|outdated|insecure),
-   cached for an hour in wptoolkit/stable-check.json. Returns array($map, $err). */
+   cached for an hour in wptoolkit/stable-check.json. Returns array($map, $err).
+   Refreshed by the 2087 WP Toolkit pages, a site's info and the 2-hourly
+   scan_for_wordpress cron; lists (wordpress_core_status) only read it. Root
+   callers (cron, the 2083 broker) leave it reqad's, so the panel can refresh it too. */
 function wp_stable_versions() {
 	$file = _PATH.'/wptoolkit/stable-check.json';
 	$err  = '';
 	if(!is_file($file) || time() - filemtime($file) >= 3600) {
+		@unlink($file.'.tmp');
 		shell_exec('curl -s --max-time 10 https://api.wordpress.org/core/stable-check/1.0/ > '.escapeshellarg($file.'.tmp'));
 		$v = @json_decode((string)@file_get_contents($file.'.tmp'), true);
-		if(!empty($v))
+		if(!empty($v)) {
+			if(function_exists('posix_getuid') && posix_getuid() === 0) {
+				@chown($file.'.tmp', 'reqad');
+				@chgrp($file.'.tmp', 'reqad');
+			}
+			@chmod($file.'.tmp', 0644);
 			@rename($file.'.tmp', $file);
-		else
+			/* the latest release's date, for the app installer's WordPress card (fetched once per release) */
+			if (function_exists('wordpress_latest_release_refresh'))
+				wordpress_latest_release_refresh($v);
+		} else {
+			@unlink($file.'.tmp');
 			$err = 'Error: Cannot download stable-check.json from wordpress.org website.';
+		}
 	}
 	$map = is_file($file) ? json_decode((string)file_get_contents($file), true) : array();
 	return array(is_array($map) ? $map : array(), $err);
@@ -3334,14 +3598,28 @@ function wp_site_php_version($ini, $domain) {
 /* One wp-cli round trip that reads everything the site page shows: header
    cards plus the WordPress-side state of the Performance/Security options.
    Every wp-cli start costs 1-2s, so this replaces a string of `config get`s.
-   Runs as the site's own user (tenant PHP never enters the panel process). */
-function wp_site_probe($user, $docroot) {
+   Runs as the site's own user (tenant PHP never enters the panel process).
+   $row (the site's wordpress row): run as wordpress_info() does - on the
+   site's PHP, with a time limit, WordPress loaded with its plugins and theme
+   so plugins_updates also counts the updates of plugins that update from their
+   own server, and again with them off only when it does not start that way. */
+function wp_site_probe($user, $docroot, $key = null, $row = null) {
 	$code = <<<'EOT'
 $t = wp_get_theme();
 if (!function_exists('get_plugins')) require_once ABSPATH.'wp-admin/includes/plugin.php';
 $all = get_plugins();
 $act = (array)get_option('active_plugins');
 $up  = get_site_transient('update_plugins');
+/* updates the Update tab offers: installed plugins, a newer version, this PHP and WordPress */
+$n_up = 0;
+if (is_object($up) && !empty($up->response))
+	foreach ((array)$up->response as $f => $e) {
+		$e = (array)$e;
+		if (isset($all[$f], $e['new_version']) && version_compare((string)$e['new_version'], (string)$all[$f]['Version'], '>')
+		    && (empty($e['requires_php']) || version_compare(PHP_VERSION, (string)$e['requires_php'], '>='))
+		    && (empty($e['requires']) || version_compare(get_bloginfo('version'), (string)$e['requires'], '>=')))
+			$n_up++;
+	}
 $weak = 0;
 foreach (array('AUTH_KEY','SECURE_AUTH_KEY','LOGGED_IN_KEY','NONCE_KEY','AUTH_SALT','SECURE_AUTH_SALT','LOGGED_IN_SALT','NONCE_SALT') as $k)
 	if (!defined($k) || strlen(constant($k)) < 32 || constant($k) === 'put your unique phrase here') $weak++;
@@ -3357,7 +3635,7 @@ echo "\n##REQAD##".json_encode(array(
 	'theme_version'   => $t->get('Version'),
 	'plugins_total'   => count($all),
 	'plugins_active'  => count(array_intersect($act, array_keys($all))),
-	'plugins_updates' => (is_object($up) && !empty($up->response)) ? count($up->response) : 0,
+	'plugins_updates' => $n_up,
 	'disable_wp_cron' => defined('DISABLE_WP_CRON') && DISABLE_WP_CRON,
 	'file_edit_off'   => defined('DISALLOW_FILE_EDIT') && DISALLOW_FILE_EDIT,
 	'concat_off'      => defined('CONCATENATE_SCRIPTS') && !CONCATENATE_SCRIPTS,
@@ -3371,26 +3649,43 @@ echo "\n##REQAD##".json_encode(array(
 	'maintenance'     => is_file((defined('WPMU_PLUGIN_DIR') ? WPMU_PLUGIN_DIR : WP_CONTENT_DIR.'/mu-plugins').'/reqad-maintenance.php'),
 	'hide_version'    => is_file((defined('WPMU_PLUGIN_DIR') ? WPMU_PLUGIN_DIR : WP_CONTENT_DIR.'/mu-plugins').'/reqad-hide-version.php'),
 	'mu_dir'          => defined('WPMU_PLUGIN_DIR') ? WPMU_PLUGIN_DIR : WP_CONTENT_DIR.'/mu-plugins',
-));
+))."##REQAD-END##\n";
 EOT;
-	// --skip-plugins: everything read here is options, constants and plugin
-	// headers, none of which needs plugin code — halves the time on busy sites
-	$r = wp_cli_run($user, 'eval '.escapeshellarg($code).' --skip-themes --skip-plugins --path='.escapeshellarg($docroot));
-	$pos = strrpos($r['out'], '##REQAD##');
-	$d = ($pos !== false) ? json_decode(substr($r['out'], $pos + 9), true) : null;
+	/* the answer between the markers: plugins may print before it and after it (shutdown) */
+	$parse = function ($r) {
+		$a = strrpos($r['out'], '##REQAD##');
+		$b = $a !== false ? strpos($r['out'], '##REQAD-END##', $a) : false;
+		$d = $b !== false ? json_decode(substr($r['out'], $a + 9, $b - $a - 9), true) : null;
+		return is_array($d) ? $d : null;
+	};
+	$path = ' --path='.escapeshellarg($docroot);
+	$d = null;
+	if(is_array($row) && function_exists('wordpress_cli')) {
+		$r = wordpress_cli($row, 'eval '.escapeshellarg($code).$path, 60);
+		$d = $parse($r);
+		if($d === null) {
+			$r = wordpress_cli($row, 'eval '.escapeshellarg($code).' --skip-themes --skip-plugins'.$path, 60);
+			$d = $parse($r);
+		}
+	} else {
+		// everything else read here is options, constants and plugin headers;
+		// without the site's row: plugins off, as before
+		$r = wp_cli_run($user, 'eval '.escapeshellarg($code).' --skip-themes --skip-plugins'.$path);
+		$d = $parse($r);
+	}
 	if(!is_array($d))
 		return array('error' => wp_cli_error($r) ?: 'Could not read the WordPress site.');
 	$d['error'] = '';
 	// last good probe, so the site page can render its switches at once and
 	// refresh them afterwards (wp-cli needs ~1s just to start)
-	$cache = wp_site_probe_file($user);
+	$cache = wp_site_probe_file($key ?? $user);
 	@mkdir(dirname($cache), 0775, true);
 	@file_put_contents($cache, json_encode($d));
 	return $d;
 }
 
-function wp_site_probe_file($user) {
-	return _PATH.'/wptoolkit/cache/probe-'.wp_cache_zone($user).'.json';
+function wp_site_probe_file($key) {
+	return _PATH.'/wptoolkit/cache/probe-'.wp_site_file_key($key).'.json';
 }
 
 /* Last good wp_site_probe() result, or a placeholder whose error keeps every
@@ -3416,8 +3711,8 @@ function wp_nginx_cache_purge_all($zone) {
    user with the sandbox on — the page is tenant-controlled content and the
    panel user has passwordless sudo — and only the finished PNG crosses back. */
 
-function wp_screenshot_file($user) {
-	return _PATH.'/wptoolkit/screenshots/'.wp_cache_zone($user).'.jpg';
+function wp_screenshot_file($key) {
+	return _PATH.'/wptoolkit/screenshots/'.wp_site_file_key($key).'.jpg';
 }
 
 function wp_chromium_bin() {
@@ -3426,28 +3721,28 @@ function wp_chromium_bin() {
 	return '';
 }
 
-function wp_screenshot_make($user, $url) {
+function wp_screenshot_make($user, $url, $key = null) {
 	$bin = wp_chromium_bin();
 	if($bin === '')
 		return 'Chromium is not installed on this server (dnf install chromium-headless or chromium).';
-	$work = '/home/'.$user.'/tmp/.reqad-shot';
+	$work = '/home/'.$user.'/tmp/.reqad-shot'.($key !== null && $key !== $user ? '-'.wp_site_file_key($key) : '');
 	$asuser = 'sudo -u '.escapeshellarg($user).' ';
-	shell_exec('sudo rm -rf '.escapeshellarg($work));
+	shell_exec($asuser.'rm -rf '.escapeshellarg($work));
 	shell_exec($asuser.'mkdir -p '.escapeshellarg($work));
 	shell_exec($asuser.'timeout 45 '.$bin.' --headless --disable-gpu --hide-scrollbars --no-first-run'
 		.' --user-data-dir='.escapeshellarg($work.'/profile').' --window-size=1280,800 --virtual-time-budget=4000'
 		.' --screenshot='.escapeshellarg($work.'/shot.png').' '.escapeshellarg($url).' >/dev/null 2>&1');
-	$png = (string)shell_exec('sudo cat '.escapeshellarg($work.'/shot.png').' 2>/dev/null');
-	shell_exec('sudo rm -rf '.escapeshellarg($work));
+	$png = (string)shell_exec($asuser.'cat '.escapeshellarg($work.'/shot.png').' 2>/dev/null');
+	shell_exec($asuser.'rm -rf '.escapeshellarg($work));
 	if($png === '')
 		return 'Chromium could not render '.$url.'.';
-	return wp_screenshot_save($user, $png);
+	return wp_screenshot_save($key ?? $user, $png);
 }
 
 /* Store image bytes (PNG/JPEG/WebP) as the site's 640px-wide JPEG thumbnail.
    Returns '' or an error. */
-function wp_screenshot_save($user, $bytes) {
-	$dst = wp_screenshot_file($user);
+function wp_screenshot_save($key, $bytes) {
+	$dst = wp_screenshot_file($key);
 	@mkdir(dirname($dst), 0775, true);
 	$im = function_exists('imagecreatefromstring') ? @imagecreatefromstring($bytes) : false;
 	if($im === false)
@@ -3455,7 +3750,8 @@ function wp_screenshot_save($user, $bytes) {
 	$w = 640; $hgt = (int)round(imagesy($im) * $w / max(1, imagesx($im)));
 	$th = imagecreatetruecolor($w, $hgt);
 	imagecopyresampled($th, $im, 0, 0, 0, 0, $w, $hgt, imagesx($im), imagesy($im));
-	imagejpeg($th, $dst, 82);
+	if(!@imagejpeg($th, $dst, 82))
+		return 'Could not save the screenshot in '.dirname($dst).' (check that the panel user can write there).';
 	return '';
 }
 
@@ -3473,8 +3769,8 @@ function wp_pagespeed_key() {
 	return trim((string)setting_get('pagespeed-api-key'));
 }
 
-function wp_pagespeed_file($user) {
-	return _PATH.'/wptoolkit/pagespeed/'.wp_cache_zone($user).'.json';
+function wp_pagespeed_file($key) {
+	return _PATH.'/wptoolkit/pagespeed/'.wp_site_file_key($key).'.json';
 }
 
 /* Cached result from the last run, or null. */
@@ -3518,15 +3814,15 @@ function wp_pagespeed_parse($body, $http) {
 
 /* Run mobile + desktop in parallel (each takes 15-40s at Google), cache the
    result, save the desktop screenshot as the thumbnail. Returns array(error, data). */
-function wp_pagespeed_run($user, $url) {
-	$key = wp_pagespeed_key();
-	if($key === '')
+function wp_pagespeed_run($key, $url) {
+	$api_key = wp_pagespeed_key();
+	if($api_key === '')
 		return array('No Google PageSpeed Insights API key is set (Settings).', null);
 
 	$mh = curl_multi_init();
 	$ch = array();
 	foreach(array('mobile', 'desktop') as $strategy) {
-		$q = 'url='.rawurlencode($url).'&strategy='.$strategy.'&key='.rawurlencode($key)
+		$q = 'url='.rawurlencode($url).'&strategy='.$strategy.'&key='.rawurlencode($api_key)
 		   . '&category=performance&category=accessibility&category=best-practices&category=seo';
 		$c = curl_init(WP_PSI_ENDPOINT.'?'.$q);
 		curl_setopt_array($c, array(CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 150, CURLOPT_CONNECTTIMEOUT => 15));
@@ -3550,8 +3846,10 @@ function wp_pagespeed_run($user, $url) {
 			if($err !== '') $errors[] = ucfirst($strategy).': '.$err;
 			else {
 				$out[$strategy] = $res;
-				if($strategy === 'desktop' && $shot !== '')
-					wp_screenshot_save($user, $shot);
+				if($strategy === 'desktop') {
+					$serr = ($shot === '') ? 'Google sent no screenshot.' : wp_screenshot_save($key, $shot);
+					if($serr !== '') $errors[] = 'Screenshot: '.$serr;
+				}
 			}
 		}
 		curl_multi_remove_handle($mh, $c);
@@ -3561,7 +3859,7 @@ function wp_pagespeed_run($user, $url) {
 
 	if(!isset($out['mobile']) && !isset($out['desktop']))
 		return array(implode(' ', array_unique($errors)), null);
-	$file = wp_pagespeed_file($user);
+	$file = wp_pagespeed_file($key);
 	@mkdir(dirname($file), 0775, true);
 	file_put_contents($file, json_encode($out));
 	return array(implode(' ', $errors), $out);
@@ -3572,10 +3870,11 @@ function wp_pagespeed_run($user, $url) {
    never hold the browser's request open: slow requests queued behind them and
    the page's switches stopped answering. The AJAX call records the job,
    answers at once, then keeps working after fastcgi_finish_request(); the
-   page polls wp_bg_job_get(). State: wptoolkit/jobs/<kind>-<user>.json. */
+   page polls wp_bg_job_get(). State: wptoolkit/jobs/<kind>-<site key>.json
+   ($user below = wp_site_key()). */
 
 function wp_bg_job_file($kind, $user) {
-	return _PATH.'/wptoolkit/jobs/'.$kind.'-'.wp_cache_zone($user).'.json';
+	return _PATH.'/wptoolkit/jobs/'.$kind.'-'.wp_site_file_key($user).'.json';
 }
 
 function wp_bg_job_get($kind, $user) {
@@ -4344,6 +4643,18 @@ function sieve_user_folders($email) {
 			$list[$line] = true;
 	}
 	$list = array_keys($list);
+	/* a mailbox with its folders under INBOX lists "INBOX.Sent": offered as
+	   "Sent", what its mail apps show (Sieve reaches the same folder by both
+	   names, and the plain name also suits a filter for all mailboxes);
+	   "INBOX.INBOX.X" (a real folder named INBOX.X) keeps its full name */
+	if ($list && mailbox_layout($email) === 'inbox') {
+		$plain = array();
+		foreach ($list as $n) {
+			$p = strncmp($n, 'INBOX.', 6) === 0 ? substr($n, 6) : $n;
+			$plain[($p === '' || strcasecmp($p, 'INBOX') === 0 || stripos($p, 'INBOX.') === 0) ? $n : $p] = true;
+		}
+		$list = array_keys($plain);
+	}
 	sort($list, SORT_NATURAL | SORT_FLAG_CASE);
 	if (($i = array_search('INBOX', $list, true)) !== false) {
 		unset($list[$i]);
@@ -4363,8 +4674,17 @@ function sieve_user_folders($email) {
  * The helper's stream is length-prefixed ("<email> <bytes>\n<script>") because a
  * Sieve script can contain any line at all, so no marker line would be safe.
  */
-function sieve_user_get_all() {
-	$out = (string)shell_exec('sudo -n ' . EF_HELPER . ' user-get-all 2>/dev/null');
+function sieve_user_get_all($emails = null) {
+	$args = '';
+	if ($emails !== null) {
+		/* only these mailboxes; the helper refuses the whole call over one bad address */
+		$emails = array_values(array_unique(array_filter(array_map('strtolower', (array)$emails),
+			function ($e) { return preg_match('/^[a-z0-9][a-z0-9._+-]*@[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/', $e); })));
+		if (!$emails)
+			return array();
+		$args = ' ' . implode(' ', array_map('escapeshellarg', $emails));
+	}
+	$out = (string)shell_exec('sudo -n ' . EF_HELPER . ' user-get-all' . $args . ' 2>/dev/null');
 	$res = array();
 	$p   = 0;
 	$len = strlen($out);
@@ -4455,6 +4775,357 @@ function autoresponder_placeholders() {
 	);
 }
 
+/* ---- Autoresponder formatting -------------------------------------------------
+   An autoresponder may also have a formatted message (autoresponders.html, db
+   1057; '' = plain text only). Kept is only what the account panels' editor
+   makes (reqad-account rte.js, which cleans pasted text by the same rules):
+   b, i, u, line breaks, div / p, lists, links (http, https, mailto) and <font>
+   with color (#rrggbb), face (one of autoresponder_fonts()) and size (2-5).
+   Never a style attribute: the panels' CSP refuses them in the editor, and
+   <font> shows the same in every mail program. Pasted or imported HTML (cPanel's
+   "HTML message") is brought down to that: bold / italic / underline / color /
+   font / size of a style attribute become those tags, everything else leaves
+   only its text. The plain text (autoresponders.message) is made from it and
+   goes out beside it (multipart/alternative, sieve_render_autoresponder()). */
+
+/* The fonts the editor offers: a name + what a mail program without it uses. */
+function autoresponder_fonts() {
+	return array('Calibri, Carlito, Arial, sans-serif', 'Helvetica, Arial, sans-serif', 'Times New Roman, Times, serif',
+		'Courier New, Courier, monospace');
+}
+
+/* A face="" / font-family value -> one of autoresponder_fonts(), or '' (by its
+   first name; other fonts of the same kind become the nearest of the list). */
+function ar_html_face($v) {
+	$first = strtolower(trim(explode(',', (string)$v)[0], " \t\"'"));
+	$alias = array('carlito' => 'calibri', 'aptos' => 'calibri', 'arial' => 'helvetica', 'arial black' => 'helvetica',
+		'helvetica neue' => 'helvetica', 'sans-serif' => 'helvetica', 'verdana' => 'helvetica', 'tahoma' => 'helvetica',
+		'trebuchet ms' => 'helvetica', 'segoe ui' => 'helvetica', 'geneva' => 'helvetica', 'liberation sans' => 'helvetica',
+		'times' => 'times new roman', 'serif' => 'times new roman', 'georgia' => 'times new roman', 'cambria' => 'times new roman',
+		'garamond' => 'times new roman', 'liberation serif' => 'times new roman', 'courier' => 'courier new',
+		'monospace' => 'courier new', 'consolas' => 'courier new', 'lucida console' => 'courier new', 'liberation mono' => 'courier new');
+	$first = $alias[$first] ?? $first;
+	foreach (autoresponder_fonts() as $f)
+		if (strtolower(explode(',', $f)[0]) === $first)
+			return $f;
+	return '';
+}
+
+/* A color="" / CSS color -> #rrggbb, or ''. Black is what mail programs use
+   anyway (and dark mode turns it light), so it is no color. */
+function ar_html_color($v) {
+	$c = ar_html_color6($v);
+	return $c === '#000000' ? '' : $c;
+}
+
+function ar_html_color6($v) {
+	$c = strtolower(trim((string)$v));
+	if (preg_match('/^#[0-9a-f]{6}$/', $c))
+		return $c;
+	if (preg_match('/^#([0-9a-f])([0-9a-f])([0-9a-f])$/', $c, $m))
+		return '#'.$m[1].$m[1].$m[2].$m[2].$m[3].$m[3];
+	if (preg_match('/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*([0-9.]+%?)\s*)?\)$/', $c, $m)) {
+		if (isset($m[4]) && (float)$m[4] == 0)
+			return '';
+		return sprintf('#%02x%02x%02x', min(255, (int)$m[1]), min(255, (int)$m[2]), min(255, (int)$m[3]));
+	}
+	$names = array('black' => '#000000', 'white' => '#ffffff', 'red' => '#ff0000', 'green' => '#008000', 'blue' => '#0000ff',
+		'navy' => '#000080', 'gray' => '#808080', 'grey' => '#808080', 'maroon' => '#800000', 'purple' => '#800080',
+		'olive' => '#808000', 'teal' => '#008080', 'orange' => '#ffa500', 'silver' => '#c0c0c0', 'lime' => '#00ff00',
+		'yellow' => '#ffff00', 'fuchsia' => '#ff00ff', 'aqua' => '#00ffff');
+	return $names[$c] ?? '';
+}
+
+/* A size="" (1-7, +n / -n) or a CSS font-size -> 2..5 (3 = normal), or 0. */
+function ar_html_size($v, $css) {
+	$v = strtolower(trim((string)$v));
+	if (!$css) {
+		if (!preg_match('/^([+-]?)(\d)$/', $v, $m))
+			return 0;
+		$n = $m[1] === '' ? (int)$m[2] : 3 + ($m[1] === '+' ? 1 : -1) * (int)$m[2];
+	} else {
+		$kw = array('xx-small' => 2, 'x-small' => 2, 'small' => 2, 'medium' => 3, 'large' => 4, 'x-large' => 5, 'xx-large' => 5, 'xxx-large' => 5);
+		if (isset($kw[$v]))
+			return $kw[$v];
+		if (!preg_match('/^([0-9.]+)(px|pt|em|rem)$/', $v, $m))
+			return 0;
+		$px = (float)$m[1] * ($m[2] === 'pt' ? 4 / 3 : ($m[2] === 'px' ? 1 : 16));
+		$n = $px < 13 ? 2 : ($px < 16.5 ? 3 : ($px < 21 ? 4 : 5));
+	}
+	return max(2, min(5, $n));
+}
+
+/* An HTML fragment (or a whole document: its body) parsed; returns its <body>. */
+function ar_html_load($html) {
+	$html = (string)$html;
+	if (preg_match('#<body[^>]*>(.*?)(?:</body\s*>|$)#is', $html, $m))
+		$html = $m[1];
+	elseif (($p = stripos($html, '</head>')) !== false)
+		$html = substr($html, $p + 7);
+	$doc = new DOMDocument();
+	$prev = libxml_use_internal_errors(true);
+	$doc->loadHTML('<!DOCTYPE html><html><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"></head><body>'
+		.$html.'</body></html>', LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+	libxml_clear_errors();
+	libxml_use_internal_errors($prev);
+	$body = $doc->getElementsByTagName('body')->item(0);
+	return $body ?: $doc->createElement('body');
+}
+
+/* $from's children copied into $to (of $out), kept to the allowed tags. */
+function ar_html_copy(DOMNode $from, DOMNode $to, DOMDocument $out, $depth) {
+	static $drop = array('script', 'style', 'head', 'title', 'meta', 'link', 'template', 'noscript', 'iframe', 'frame', 'frameset',
+		'object', 'embed', 'applet', 'svg', 'math', 'img', 'picture', 'video', 'audio', 'canvas', 'map', 'form', 'input',
+		'button', 'select', 'textarea', 'option', 'base', 'xml');
+	static $same = array('b' => 'b', 'strong' => 'b', 'i' => 'i', 'em' => 'i', 'cite' => 'i', 'var' => 'i', 'u' => 'u', 'ins' => 'u',
+		's' => 's', 'strike' => 's', 'del' => 's',
+		'p' => 'p', 'ul' => 'ul', 'ol' => 'ol', 'li' => 'li',
+		'div' => 'div', 'blockquote' => 'div', 'section' => 'div', 'article' => 'div', 'header' => 'div', 'footer' => 'div',
+		'center' => 'div', 'address' => 'div', 'pre' => 'div', 'tr' => 'div', 'dt' => 'div', 'dd' => 'div', 'figure' => 'div',
+		'h1' => 'div', 'h2' => 'div', 'h3' => 'div', 'h4' => 'div', 'h5' => 'div', 'h6' => 'div', 'table' => 'div');
+	foreach ($from->childNodes as $n) {
+		if ($n->nodeType === XML_TEXT_NODE || $n->nodeType === XML_CDATA_SECTION_NODE) {
+			$t = str_replace("\u{200B}", '', $n->nodeValue);     /* the editor's caret holder */
+			if ($t !== '')
+				$to->appendChild($out->createTextNode($t));
+			continue;
+		}
+		if ($n->nodeType !== XML_ELEMENT_NODE)
+			continue;
+		$tag = strtolower($n->nodeName);
+		if (in_array($tag, $drop, true))
+			continue;
+		if ($tag === 'br') {
+			$to->appendChild($out->createElement('br'));
+			continue;
+		}
+		if ($depth > 40) {             /* nested beyond reason: the text only */
+			$to->appendChild($out->createTextNode($n->textContent));
+			continue;
+		}
+		$el = $same[$tag] ?? '';
+		$wrap = array();
+		$font = array();
+		if ($tag === 'h1' || $tag === 'h2' || $tag === 'h3') {
+			$wrap['b'] = true;
+			$font['size'] = $tag === 'h3' ? 4 : 5;
+		} elseif (preg_match('/^h[4-6]$/', $tag))
+			$wrap['b'] = true;
+		$href = '';
+		if ($tag === 'a') {
+			$href = trim((string)$n->getAttribute('href'));
+			if (preg_match('#^(https?://[^\s<>"]+|mailto:[^\s<>"]+)$#i', $href))
+				$el = 'a';
+		}
+		if ($tag === 'font') {
+			if (($c = ar_html_color($n->getAttribute('color'))) !== '')
+				$font['color'] = $c;
+			if (($f = ar_html_face($n->getAttribute('face'))) !== '')
+				$font['face'] = $f;
+			if (($s = ar_html_size($n->getAttribute('size'), false)) > 0)
+				$font['size'] = $s;
+		}
+		foreach (explode(';', (string)$n->getAttribute('style')) as $decl) {
+			$kv = explode(':', $decl, 2);
+			if (count($kv) !== 2)
+				continue;
+			$k = strtolower(trim($kv[0]));
+			$v = strtolower(trim(preg_replace('/\s*!important\s*$/i', '', $kv[1])));
+			if ($k === 'font-weight' && ($v === 'bold' || $v === 'bolder' || (ctype_digit($v) && (int)$v >= 600)))
+				$wrap['b'] = true;
+			elseif ($k === 'font-style' && ($v === 'italic' || $v === 'oblique'))
+				$wrap['i'] = true;
+			elseif ($k === 'text-decoration' || $k === 'text-decoration-line') {
+				if (strpos($v, 'underline') !== false)
+					$wrap['u'] = true;
+				if (strpos($v, 'line-through') !== false)
+					$wrap['s'] = true;
+			}
+			elseif ($k === 'color' && ($c = ar_html_color($v)) !== '')
+				$font['color'] = $c;
+			elseif ($k === 'font-family' && ($f = ar_html_face($v)) !== '')
+				$font['face'] = $f;
+			elseif ($k === 'font-size' && ($s = ar_html_size($v, true)) > 0)
+				$font['size'] = $s;
+		}
+		if (isset($font['size']) && $font['size'] === 3)
+			unset($font['size']);
+		if ($el !== '' && isset($wrap[$el]))
+			unset($wrap[$el]);
+
+		$into = $to;
+		if ($el !== '') {
+			$e = $out->createElement($el);
+			if ($el === 'a')
+				$e->setAttribute('href', $href);
+			$into->appendChild($e);
+			$into = $e;
+		}
+		if ($font) {
+			$f = $out->createElement('font');
+			foreach (array('color', 'face', 'size') as $k)
+				if (isset($font[$k]))
+					$f->setAttribute($k, (string)$font[$k]);
+			$into->appendChild($f);
+			$into = $f;
+		}
+		foreach (array('b', 'i', 'u', 's') as $w)
+			if (isset($wrap[$w])) {
+				$e = $out->createElement($w);
+				$into->appendChild($e);
+				$into = $e;
+			}
+		ar_html_copy($n, $into, $out, $depth + 1);
+		if ($tag === 'td' || $tag === 'th')
+			$to->appendChild($out->createTextNode(' '));
+	}
+}
+
+/* Inline elements left with nothing in them go (inner first, so a <b> holding
+   only an empty <font> goes too). */
+function ar_html_prune(DOMNode $node) {
+	for ($c = $node->lastChild; $c; $c = $prev) {
+		$prev = $c->previousSibling;
+		if ($c->nodeType !== XML_ELEMENT_NODE)
+			continue;
+		ar_html_prune($c);
+		if (in_array($c->nodeName, array('b', 'i', 'u', 's', 'font', 'a'), true) && !$c->hasChildNodes())
+			$node->removeChild($c);
+	}
+}
+
+/* Pasted / imported / typed HTML -> the allowed form ('' when no text is left). */
+function autoresponder_html_clean($html) {
+	if (trim((string)$html) === '')
+		return '';
+	$out = new DOMDocument('1.0', 'UTF-8');
+	$root = $out->createElement('div');
+	$out->appendChild($root);
+	ar_html_copy(ar_html_load($html), $root, $out, 0);
+	ar_html_prune($root);
+	if (trim(str_replace("\xc2\xa0", ' ', $root->textContent)) === '')
+		return '';
+	$s = '';
+	foreach ($root->childNodes as $c)
+		$s .= $out->saveHTML($c);
+	/* saveHTML may write letters as numeric entities: back to UTF-8, except
+	   ASCII (&#60; must stay one) */
+	$s = preg_replace_callback('/&#(x[0-9a-f]+|\d+);/i', function ($m) {
+		$cp = strtolower($m[1][0]) === 'x' ? hexdec(substr($m[1], 1)) : (int)$m[1];
+		return ($cp < 0x80 || $cp > 0x10ffff || ($cp >= 0xd800 && $cp <= 0xdfff)) ? $m[0] : mb_convert_encoding(pack('N', $cp), 'UTF-8', 'UCS-4BE');
+	}, $s);
+	return trim($s);
+}
+
+/* Does cleaned HTML hold any formatting (else its text alone is the message)? */
+function autoresponder_html_formatted($html) {
+	return (bool)preg_match('/<(b|i|u|s|a|font|ul|ol)[\s>]/i', (string)$html);
+}
+
+/* The plain text of a formatted message: lines from br / blocks, "- " or "1. "
+   list items, a link's address after its text. */
+function autoresponder_html_text($html) {
+	$s = '';
+	ar_html_text_walk(ar_html_load($html), $s, '', 0);
+	$s = str_replace("\xc2\xa0", ' ', $s);
+	$s = preg_replace('/[ \t]+\n/', "\n", $s);
+	$s = preg_replace('/\n[ \t]+/', "\n", $s);
+	$s = preg_replace('/\n{3,}/', "\n\n", $s);
+	return trim($s);
+}
+
+/* $s ends with at least $n line breaks (nothing at the very start). */
+function ar_html_text_nl(&$s, $n) {
+	if ($s === '')
+		return;
+	$have = strlen($s) - strlen(rtrim($s, "\n"));
+	if ($have < $n)
+		$s .= str_repeat("\n", $n - $have);
+}
+
+function ar_html_text_walk(DOMNode $node, &$s, $list, $depth) {
+	static $blocks = array('div', 'blockquote', 'section', 'article', 'header', 'footer', 'center', 'address', 'pre',
+		'tr', 'table', 'dt', 'dd', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6');
+	$num = 0;
+	foreach ($node->childNodes as $c) {
+		if ($c->nodeType === XML_TEXT_NODE || $c->nodeType === XML_CDATA_SECTION_NODE) {
+			$t = preg_replace('/[ \t\r\n]+/', ' ', $c->nodeValue);
+			if ($t === ' ' && ($s === '' || substr($s, -1) === "\n" || substr($s, -1) === ' '))
+				continue;
+			$s .= $t;
+			continue;
+		}
+		if ($c->nodeType !== XML_ELEMENT_NODE || $depth > 60)
+			continue;
+		$tag = strtolower($c->nodeName);
+		if ($tag === 'br') {
+			$s = rtrim($s, ' ')."\n";
+		} elseif ($tag === 'p') {
+			ar_html_text_nl($s, 2);
+			ar_html_text_walk($c, $s, $list, $depth + 1);
+			ar_html_text_nl($s, 2);
+		} elseif ($tag === 'ul' || $tag === 'ol') {
+			ar_html_text_nl($s, 1);
+			ar_html_text_walk($c, $s, $tag, $depth + 1);
+			ar_html_text_nl($s, 1);
+		} elseif ($tag === 'li') {
+			ar_html_text_nl($s, 1);
+			$s .= $list === 'ol' ? (++$num).'. ' : '- ';
+			ar_html_text_walk($c, $s, $list, $depth + 1);
+			ar_html_text_nl($s, 1);
+		} elseif ($tag === 'a') {
+			$start = strlen($s);
+			ar_html_text_walk($c, $s, $list, $depth + 1);
+			$href = trim((string)$c->getAttribute('href'));
+			$shown = trim(substr($s, $start));
+			$addr = preg_replace('/^mailto:/i', '', $href);
+			if ($href !== '' && strcasecmp($shown, $addr) !== 0 && strcasecmp($shown, $href) !== 0)
+				$s .= ($shown === '' ? '' : ' ').'('.$addr.')';
+		} else {
+			$block = in_array($tag, $blocks, true);
+			if ($block)
+				ar_html_text_nl($s, 1);
+			ar_html_text_walk($c, $s, $list, $depth + 1);
+			if ($block)
+				ar_html_text_nl($s, 1);
+		}
+	}
+}
+
+/* Lines of at most ~900 bytes for the mail (SMTP allows 998): a line break
+   after each block's end, then a long line broken at a space between words
+   (never inside a tag: a font name has spaces) or else before a tag. */
+function ar_html_lines($html) {
+	$html = preg_replace('#(<br>|</div>|</p>|</li>|</ul>|</ol>)(?!\n)#i', "$1\n", (string)$html);
+	$out = array();
+	foreach (explode("\n", $html) as $line) {
+		while (strlen($line) > 900) {
+			$space = $tag = -1;
+			$in = false;
+			for ($i = 0; $i < 900; $i++) {
+				$ch = $line[$i];
+				if ($ch === '<') {
+					$in = true;
+					if ($i > 0)
+						$tag = $i;
+				} elseif ($ch === '>')
+					$in = false;
+				elseif ($ch === ' ' && !$in)
+					$space = $i;
+			}
+			/* a space between words keeps the text as it was; a break before
+			   a tag may show as a space, so only when there is none */
+			$cut = $space > 0 ? $space : $tag;
+			if ($cut <= 0)
+				break;
+			$out[] = substr($line, 0, $cut);
+			$line = $line[$cut] === ' ' ? substr($line, $cut + 1) : substr($line, $cut);
+		}
+		$out[] = $line;
+	}
+	return implode("\n", $out);
+}
+
 /* Render one mailbox's vacation script.
  *
  * Two string forms are in play and they escape differently (RFC 5228 §8.1):
@@ -4464,12 +5135,14 @@ function autoresponder_placeholders() {
  * placeholder is actually present. Without it a literal "${x}" typed by the
  * user stays literal, exactly as it did under the old backend.
  */
-function sieve_render_autoresponder($user, $domain, $subject, $message) {
+function sieve_render_autoresponder($user, $domain, $subject, $message, $html = '') {
 	$message = str_replace("\r\n", "\n", (string)$message);
 	$subject = str_replace(array("\r", "\n"), '', (string)$subject);   // header: one line
+	$html    = str_replace(array("\r\n", "\r"), "\n", (string)$html);
 
 	$want_vars = (stripos($subject, '%subject%') !== false)
-	          || (stripos($message, '%subject%') !== false);
+	          || (stripos($message, '%subject%') !== false)
+	          || (stripos($html, '%subject%') !== false);
 
 	$subj = str_replace(array('\\', '"'), array('\\\\', '\\"'), $subject);
 
@@ -4485,12 +5158,33 @@ function sieve_render_autoresponder($user, $domain, $subject, $message) {
 		$src .= "if header :matches \"Subject\" \"*\" {\n\tset \"subject\" \"\${1}\";\n}\n";
 		$subj    = str_ireplace('%subject%', '${subject}', $subj);
 		$message = str_ireplace('%subject%', '${subject}', $message);
+		if (stripos($html, '%subject%') !== false) {
+			/* The sender writes the subject (and may forge From): in the HTML
+			   part it must not make tags or leave an attribute, so a subject
+			   with < or " is left out there. */
+			$src .= "set \"hsubject\" \"\${subject}\";\nif header :contains \"Subject\" [\"<\", \"\\\"\"] {\n\tset \"hsubject\" \"\";\n}\n";
+			$html = str_ireplace('%subject%', '${hsubject}', $html);
+		}
+	}
+
+	/* A formatted message: the whole MIME body is the reason (:mime), the
+	   text and the HTML side by side; Pigeonhole adds MIME-Version itself. */
+	$mime = '';
+	if ($html !== '') {
+		$b = 'reqad-ar-' . substr(sha1($message . "\0" . $html), 0, 20);
+		$message = "Content-Type: multipart/alternative; boundary=\"$b\"\n\n"
+			. "--$b\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n"
+			. $message . "\n"
+			. "--$b\nContent-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n"
+			. "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"></head><body>\n" . ar_html_lines($html) . "\n</body></html>\n"
+			. "--$b--";
+		$mime = ':mime ';
 	}
 
 	/* An explicit :handle pins the dedup key. Without it the handle is derived
 	   from the reason text, so editing the message would re-notify everyone who
 	   had already been answered. */
-	$src .= 'vacation :days 1 :handle "reqad-autoresponder" :subject "' . $subj . "\" text:\n";
+	$src .= 'vacation :days 1 :handle "reqad-autoresponder" ' . $mime . ':subject "' . $subj . "\" text:\n";
 	foreach (explode("\n", $message) as $line)
 		$src .= ((substr($line, 0, 1) === '.') ? '.' . $line : $line) . "\n";
 	$src .= ".\n;\n";
@@ -4516,11 +5210,11 @@ function autoresponder_is_active($user, $domain) {
 
 /* Install or refresh the live autoresponder. Returns '' on success, else the
    error text (a Sieve compile error is reported verbatim). */
-function autoresponder_apply($user, $domain, $subject, $message) {
+function autoresponder_apply($user, $domain, $subject, $message, $html = '') {
 	if (autoresponder_backend() !== 'sieve')
-		return autoresponder_exim_apply($user, $domain, $subject, $message);
+		return autoresponder_exim_apply($user, $domain, $subject, $message);   /* text only */
 
-	$src = sieve_render_autoresponder($user, $domain, $subject, $message);
+	$src = sieve_render_autoresponder($user, $domain, $subject, $message, $html);
 	$rc  = 0;
 	$out = ef_helper(array('system-put', 'autoresponder', strtolower($user . '@' . $domain)), $src, $rc);
 	if ($rc !== 0)
@@ -5215,11 +5909,57 @@ function ef_pipe_programs() {
 			continue;
 		if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/', $f))
 			continue;
+		// reqad-* are Reqad's own (reqad-sa-learn: setup_spam_learning.sh's
+		// IMAPSieve scripts), never a filter's program
+		if (strncmp($f, 'reqad-', 6) === 0)
+			continue;
 		if (is_file($dir . '/' . $f) && is_executable($dir . '/' . $f))
 			$out[] = $f;
 	}
 	sort($out);
 	return $out;
+}
+
+/* Pigeonhole's limits for one message, as this server's Dovecot config sets
+ * them: 'redirects' = sieve_max_redirects (how many addresses the filters may
+ * forward it to; Pigeonhole's own default 4, Reqad's 10 - setup_sieve_limits.sh),
+ * 'actions' = sieve_max_actions (32; 0 = no limit). Past either, the script fails
+ * on every message it matches: nothing is forwarded, the mail only stays in the
+ * mailbox. Read from the files (doveconf is slow and the panel cannot run it):
+ * dovecot.conf includes conf.d/*.conf in name order, so the last line wins.
+ */
+function sieve_limits() {
+	static $lim = null;
+	if ($lim !== null)
+		return $lim;
+	$lim = array('redirects' => 4, 'actions' => 32);
+	$files = glob('/etc/dovecot/conf.d/*.conf') ?: array();
+	sort($files);
+	array_unshift($files, '/etc/dovecot/dovecot.conf');
+	foreach ($files as $f) {
+		$t = @file_get_contents($f);
+		if ($t !== false && preg_match_all('/^[ \t]*sieve_max_(redirects|actions)[ \t]*=[ \t]*(\d+)[ \t]*$/m', $t, $m, PREG_SET_ORDER))
+			foreach ($m as $x)
+				$lim[$x[1]] = (int)$x[2];
+	}
+	return $lim;
+}
+
+/* Why a rule with these actions cannot work on this server ('' = it can):
+ * more redirects or actions than sieve_limits() lets one message have. */
+function sieve_rule_limit_error(array $actions) {
+	$lim = sieve_limits();
+	$n = 0;
+	foreach ($actions as $a)
+		if (($a['type'] ?? '') === 'redirect')
+			$n++;
+	if ($n > $lim['redirects'])
+		return 'A filter can forward a message to at most '.$lim['redirects'].' addresses on this server (this one has '.$n
+			.'). Use a forwarder for a bigger group, or ask the server\'s administrator to raise the limit (sieve_max_redirects).';
+	if ($lim['actions'] > 0 && count($actions) > $lim['actions'])
+		return 'A filter can have at most '.$lim['actions'].' actions on this server (this one has '.count($actions)
+			.'). Ask the server\'s administrator to raise the limit (sieve_max_actions).';
+	return '';
 }
 
 /* ─────────────────────────────────────────────────────────────────────────────
@@ -5333,10 +6073,14 @@ function exim_filter_parse($src, $ctx = array()) {
 		   path, and Pigeonhole discards instead — so the whole nested block is
 		   exactly one `reject "TEXT"`.
 		   This is not an exotic shape: it was 12 of the 13 blocks the first real
-		   /etc/vfilters file could not convert, i.e. nearly every rule in it. */
+		   /etc/vfilters file could not convert, i.e. nearly every rule in it.
+		   Newer cPanel versions write it as
+		     if error_message and $sender_host_address is not "" then save "/dev/null" 660
+		     elif not error_message then fail "TEXT" endif
+		   (a bounce made on the server itself is left alone): the same rule. */
 		$fail_text = null;
-		if (preg_match('/^if\s+error_message\s+then\s+save\s+"?\/dev\/null"?'
-		             . '(?:\s+0?[0-7]{3,4})?\s*;?\s+else\s+fail\s+(.*?)\s*;?\s*endif$/is',
+		if (preg_match('/^if\s+error_message(?:\s+and\s+\$sender_host_address\s+is\s+not\s+""\s*)?\s+then\s+save\s+"?\/dev\/null"?'
+		             . '(?:\s+0?[0-7]{3,4})?\s*;?\s+(?:else|elif\s+not\s+error_message\s+then)\s+fail\s+(.*?)\s*;?\s*endif$/is',
 		               trim($body), $fm)) {
 			$fail_text = exim_filter_unquote(trim($fm[1]));
 		}
@@ -6050,12 +6794,11 @@ function sa_helper($args, $stdin = null, &$rc = null) {
 /* The hosting accounts SpamAssassin will actually be asked about, as
    account => array of domains. /etc/exim/userdomains is the same lookup the
    spam_check transport does, so this is the real set - an account with no mail
-   domain has nowhere for a list to take effect and is deliberately absent. */
+   domain has nowhere for a list to take effect and is deliberately absent.
+   Read fresh on every call: one process (the cPanel transfer) adds mail
+   domains between calls, and a cached copy refused every account after the
+   first ("has no mail domain"). */
 function sa_accounts() {
-	static $map = null;
-	if ($map !== null)
-		return $map;
-
 	$out = shell_exec('sudo cat /etc/exim/userdomains 2>/dev/null');
 	$map = array();
 	foreach (explode("\n", (string)$out) as $line) {
@@ -6263,21 +7006,24 @@ function mailbox_usage_cached($db) {
 	                      AND updated_at > datetime("now", "-' . (int)MAILBOX_USAGE_TTL . ' seconds")');
 	if ($res)
 		while ($row = $res->fetchArray(SQLITE3_ASSOC))
-			$fresh[strtolower($row['email'])] = (int)$row['disk_usage'];
+			$fresh[strtolower($row['email'])] = (float)$row['disk_usage'];
 	return $fresh;
 }
 
 /* Measure one maildir and store the result. $path comes from /etc/dovecot/users
    (field 6), never from user input. */
 function mailbox_usage_measure($db, $email, $path) {
-	$mb = (int)trim((string)shell_exec('sudo du -skm ' . escapeshellarg($path) . ' 2>/dev/null | awk \'{print $1}\''));
+	/* in KB, stored as MB with 3 decimals: `du -m` rounded every small mailbox
+	   up to 1 MB, so they all looked (and sorted) the same */
+	$kb = (int)trim((string)shell_exec('sudo du -sk ' . escapeshellarg($path) . ' 2>/dev/null | awk \'{print $1}\''));
+	$mb = round($kb / 1024, 3);
 
 	$stmt = $db->prepare('INSERT INTO emails (email, disk_usage, updated_at)
 	                      VALUES (:e, :u, datetime("now"))
 	     ON CONFLICT(email) DO UPDATE SET disk_usage = :u, updated_at = datetime("now")');
 	if ($stmt) {
 		$stmt->bindValue(':e', strtolower($email), SQLITE3_TEXT);
-		$stmt->bindValue(':u', $mb, SQLITE3_INTEGER);
+		$stmt->bindValue(':u', $mb, SQLITE3_FLOAT);
 		$stmt->execute();
 	}
 	return $mb;
@@ -6297,11 +7043,14 @@ function mailbox_login_disabled($hash) {
 
 /* Current password field for $email from /etc/dovecot/users, '' if not found. */
 function mailbox_hash($email) {
-	$line = trim(shell_exec('sudo grep -m1 -F -- '.escapeshellarg(strtolower($email).':').' /etc/dovecot/users 2>/dev/null'));
-	if ($line === '')
-		return '';
-	$f = explode(':', $line);
-	return isset($f[1]) ? $f[1] : '';
+	/* the exact address: a plain grep for "bob@x.com:" also matched "jbob@x.com:" */
+	$email = strtolower(trim((string)$email));
+	foreach (explode("\n", (string)shell_exec('sudo cat /etc/dovecot/users 2>/dev/null')) as $line) {
+		$f = explode(':', trim($line));
+		if (isset($f[1]) && strtolower($f[0]) === $email)
+			return $f[1];
+	}
+	return '';
 }
 
 /* The extra fields of $email's line in /etc/dovecot/users (field 8 onward:
@@ -6317,10 +7066,20 @@ function mailbox_extra_fields($email) {
 	return '';
 }
 
-function mailbox_usage_list($db) {
+/* How a mailbox names its IMAP folders (setup_dovecot_inbox_compat.sh --layout):
+   'inbox' = every folder under INBOX ("INBOX.Sent", "INBOX.spam"), as on the
+   server it was moved from, so its mail apps kept their copies; 'top' = at the
+   top level ("Sent"). Same files on disk; plain names ("spam") work in both. */
+function mailbox_layout($email) {
+	return preg_match('~(^|\s)userdb_namespace/inbox/prefix=INBOX\.(\s|$)~', mailbox_extra_fields($email)) ? 'inbox' : 'top';
+}
+
+/* $only: array of addresses = just those mailboxes (only they are measured). */
+function mailbox_usage_list($db, $only = null) {
 	$out    = shell_exec('sudo cat /etc/dovecot/users 2>/dev/null');
 	$fresh  = mailbox_usage_cached($db);
 	$rows   = array();
+	$want   = $only === null ? null : array_flip(array_map('strtolower', (array)$only));
 
 	foreach (explode("\n", (string)$out) as $line) {
 		$line = trim($line);
@@ -6332,6 +7091,8 @@ function mailbox_usage_list($db) {
 			continue;
 		$email = strtolower($f[0]);
 		$path  = $f[5];
+		if ($want !== null && !isset($want[$email]))
+			continue;
 
 		$rows[] = array(
 			'email'      => $email,
@@ -6372,6 +7133,65 @@ function mailbox_usage_refresh_all($db) {
 		$db->query('DELETE FROM emails WHERE email NOT IN (' . implode(',', $seen) . ')');
 
 	return $n;
+}
+
+/* The Usage, Filters and add-on cells of the email accounts list
+   (templates/email-accounts.php) for $emails only. The page draws its rows at
+   once and asks for these (ajax-email-rows) for the rows on screen: they cost
+   a du for each mailbox not measured lately, its Sieve script and the add-ons'
+   reads (Hosting Pro: Dovecot's quota report), which on a server with many
+   mailboxes made the first view take seconds.
+   email => array('usage' => HTML, 'filters' => HTML, 'cols' => array(HTML...), 'kb' => int). */
+function email_accounts_cells($db, array $emails) {
+	$out = array();
+	$rows = $emails ? mailbox_usage_list($db, $emails) : array();
+	if (!$rows)
+		return $out;
+	$rows = (array)plugin_filter('emails.rows', $rows);
+
+	/* the Usage column shows a mailbox as a share of its own account's total */
+	$acct_usage = array();
+	$res = $db->query("SELECT domain, disk_usage FROM accounts WHERE has_email=1");
+	while ($res && ($d = $res->fetchArray(SQLITE3_ASSOC)))
+		$acct_usage[strtolower($d['domain'])] = (float)$d['disk_usage'];
+
+	/* null = a script that cannot be shown as a list of rules (raw editor) */
+	$filter_counts = array();
+	foreach (sieve_user_get_all(array_column($rows, 'email')) as $mb => $src) {
+		$parsed = sieve_parse_script($src, false);
+		$filter_counts[$mb] = ($parsed === false) ? null : count($parsed);
+	}
+
+	$plugin_cols = array_values(array_filter((array)plugin_filter('emails.columns', array()),
+		function ($c) { return is_array($c) && isset($c['title'], $c['cell']) && is_callable($c['cell']); }));
+
+	foreach ($rows as $email) {
+		$mb_used  = (float)$email['disk_usage'];
+		$dom      = strtolower(substr(strrchr($email['email'], '@'), 1));
+		$acct_tot = isset($acct_usage[$dom]) ? $acct_usage[$dom] : 0;
+		$pct      = $acct_tot > 0 ? round($mb_used * 100 / $acct_tot, 1) : 0;
+		$usage = '<div class="d-flex"><div><strong>'.($mb_used > 0 ? h(human_mb($mb_used)) : '-').'</strong>'
+		       .($acct_tot > 0 ? ' <span class="text-muted">('.$pct.'%)</span>' : '').'</div></div>'
+		       .'<div class="progress progress-xs"><div class="progress-bar" role="progressbar" style="width: '.min($pct, 100).'%"></div></div>';
+		/* plugins may show it against the mailbox's size (Hosting Pro) */
+		$usage = plugin_filter('emails.usage', $usage, $email);
+
+		$fc = array_key_exists($email['email'], $filter_counts) ? $filter_counts[$email['email']] : 0;
+		$badge = $fc === null ? '<span class="badge bg-yellow text-yellow-fg ms-2">!</span>'
+		       : ($fc > 0 ? '<span class="badge bg-blue text-blue-fg ms-2">'.(int)$fc.'</span>'
+		                  : '<span class="badge bg-default text-default-fg ms-2">0</span>');
+		$filters = '<a href="/email-filters/?scope=account&amp;target='.urlencode($email['email']).'" class="btn btn-white btn-md" title="'
+		         .($fc === null ? 'This mailbox has a Sieve script Reqad cannot show as a list of rules' : 'Edit this mailbox&#039;s own filters')
+		         .'">Filters '.$badge.'</a>';
+
+		$cols = array();
+		foreach ($plugin_cols as $pc)
+			$cols[] = (string)call_user_func($pc['cell'], $email);
+
+		/* kb: the plain size, which the page's Usage sort uses from then on */
+		$out[$email['email']] = array('usage' => $usage, 'filters' => $filters, 'cols' => $cols, 'kb' => (int)round($mb_used * 1024));
+	}
+	return $out;
 }
 
 /* Return the certificate file configured in the domain's live vhost, or ''
@@ -6469,6 +7289,88 @@ function ssl_domain_exists($db, $ini, $domain) {
 function ssl_is_self_signed($certinfo) {
 	if(isset($certinfo['issuer']['O']) && $certinfo['issuer']['O'] == 'Org') return true;
 	return isset($certinfo['issuer'], $certinfo['subject']) && $certinfo['issuer'] == $certinfo['subject'];
+}
+
+/* SSL page > Generate CSR: a new RSA 2048 private key + a certificate signing
+   request for $name (any domain, not only one hosted here: a CSR is often made
+   before the site moves; "*.example.com" for a wildcard), to send to the CA a
+   certificate is bought from. By default the request names only $name (the CA
+   adds www. itself where it does); $extra = more names for a SAN certificate
+   (Advanced in the dialog: www.<name>, other domains, wildcards), up to 100.
+   Every name goes in the subjectAltName, $name also as the CN. Both are saved in /etc/pki/tls/certs as
+   <name>_<YYYYMMDD>[-N].key (root 0600) and .csr (0644) - never overwriting one
+   already there - so the key is still on the server when the certificate comes
+   back and is installed with Add / Replace SSL Certificate.
+   Returns array('key', 'csr', 'key_file', 'csr_file') or array('error'). */
+function ssl_csr_generate($name, $extra = array()) {
+	$name = strtolower(trim((string)$name));
+	$wild = substr($name, 0, 2) === '*.';
+	$base = $wild ? substr($name, 2) : $name;
+	if(!valid_domain($base))
+		return array('error' => 'The domain name is not valid, please check what you typed.');
+
+	$names = array($name => true);
+	foreach((array)$extra as $x) {
+		$x = strtolower(trim((string)$x));
+		if($x === '')
+			continue;
+		if(!valid_domain(substr($x, 0, 2) === '*.' ? substr($x, 2) : $x))
+			return array('error' => 'Additional domain "'.$x.'" is not a valid domain name.');
+		$names[$x] = true;
+	}
+	if(count($names) > 100)
+		return array('error' => 'A CSR can name at most 100 domains.');
+	$sans = array();
+	foreach(array_keys($names) as $x)
+		$sans[] = 'DNS:'.$x;
+
+	/* openssl_csr_new() reads the extensions from a config section; the file
+	   holds no secret (the key is made in memory) */
+	$cfg = tempnam(sys_get_temp_dir(), 'reqad-csr');
+	if($cfg === false)
+		return array('error' => 'Could not make a temporary file.');
+	file_put_contents($cfg, "[req]\ndistinguished_name = dn\nreq_extensions = v3_req\n[dn]\n[v3_req]\nsubjectAltName = ".implode(', ', $sans)."\n");
+	$opt = array('config' => $cfg, 'private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA,
+		'digest_alg' => 'sha256', 'req_extensions' => 'v3_req');
+	$key = $csr = '';
+	$pkey = openssl_pkey_new($opt);
+	$req = $pkey ? openssl_csr_new(array('commonName' => $name), $pkey, $opt) : false;
+	if($req) {
+		openssl_csr_export($req, $csr);
+		openssl_pkey_export($pkey, $key, null, $opt);
+	}
+	@unlink($cfg);
+	if($key === '' || $csr === '')
+		return array('error' => 'OpenSSL could not generate the key and the CSR.');
+
+	/* noclobber: the key is written only to a name not taken yet, so two CSRs
+	   made the same day never replace each other's key */
+	$stem = '/etc/pki/tls/certs/'.($wild ? 'wildcard.'.$base : $base).'_'.date('Ymd');
+	$write = function($file, $data, $umask) {
+		$p = proc_open(array('sudo', '-n', 'bash', '-c', 'umask '.$umask.'; set -C; cat > "$1"', 'bash', $file),
+			array(0 => array('pipe', 'r'), 1 => array('pipe', 'w'), 2 => array('pipe', 'w')), $pipes);
+		if(!is_resource($p))
+			return false;
+		fwrite($pipes[0], $data);
+		fclose($pipes[0]);
+		stream_get_contents($pipes[1]); stream_get_contents($pipes[2]);
+		fclose($pipes[1]); fclose($pipes[2]);
+		return proc_close($p) === 0;
+	};
+	for($n = 1; $n <= 50; $n++) {
+		$f = $stem.($n > 1 ? '-'.$n : '');
+		exec('sudo -n test -e '.escapeshellarg($f.'.key').' -o -e '.escapeshellarg($f.'.csr'), $o, $rc);
+		if($rc === 0)
+			continue;
+		if(!$write($f.'.key', $key, '077'))
+			continue;
+		if(!$write($f.'.csr', $csr, '022')) {
+			exec('sudo -n rm -f '.escapeshellarg($f.'.key'));
+			return array('error' => 'Could not save the CSR in /etc/pki/tls/certs.');
+		}
+		return array('key' => $key, 'csr' => $csr, 'key_file' => $f.'.key', 'csr_file' => $f.'.csr');
+	}
+	return array('error' => 'Could not save the private key in /etc/pki/tls/certs.');
 }
 
 /* ==========================================================================
@@ -6643,7 +7545,7 @@ function mail_stack_info($which) {
 		$label    = 'SpamAssassin';
 		$delivery = '';
 	} elseif ($which === 'clamav') {
-		/* `clamd --version` prints "ClamAV 1.5.4/28112/Thu Sep  3 09:22:22 2026"
+		/* `clamd --version` prints "ClamAV 1.5.5/28112/Thu Sep  3 09:22:22 2026"
 		   -- engine version, then the signature database version, then its build
 		   date. Only the engine version belongs in the Version row; the database
 		   freshness is reported separately by clamav_summary(). */
@@ -7130,6 +8032,11 @@ function apply_mail_config($which, $content, $user = 'mail') {
 		$verb = 'restart';
 		exec('sudo systemctl restart '.escapeshellarg($t['service']).' >> '._PATH.'/log/debug_log 2>&1', $ignored, $rc);
 	}
+	/* The Subject tag (rewrite_header Subject) is applied by exim, not by
+	   SpamAssassin: copy it to exim's tag file. Here, so the raw editor's
+	   saves count too. */
+	if ($which === 'spamassassin')
+		shell_exec('sudo bash '._PATH.'/scripts/update/setup_spam_subject_tag.sh --quiet >> '._PATH.'/log/debug_log 2>&1');
 	mail_stack_cache_clear();
 	log_debug('[mailconfig] '.$which.' saved + '.$verb.' '.$t['service'].' rc='.$rc);
 	if ($rc !== 0)
@@ -7342,6 +8249,45 @@ function mail_login_limit_set($limit) {
 	return array('error' => '', 'success' => 'Mail apps connected at most: '.h($limit).' (dovecot reloaded, open connections kept).');
 }
 
+/* Old MD5/DES password hashes: setup_dovecot_weak_schemes.sh owns the setting
+   (its own weak-schemes.conf, takes over a hand-written local.conf line), so
+   the panel's switch reads and changes it only through the script. */
+if (!defined('WEAK_SCHEMES_HELPER'))
+	define('WEAK_SCHEMES_HELPER', _PATH.'/scripts/update/setup_dovecot_weak_schemes.sh');
+
+function mail_weak_schemes_status($refresh = false) {
+	static $cache = null;
+	if ($cache !== null && !$refresh) return $cache;
+	$out = array(); $rc = 0;
+	exec('sudo -n /usr/bin/bash '.escapeshellarg(WEAK_SCHEMES_HELPER).' --status 2>&1', $out, $rc);
+	$st = array('on' => false, 'old' => 0, 'ok' => ($rc === 0));
+	foreach ($out as $line) {
+		$line = trim($line);
+		if (strpos($line, 'weak=') === 0) $st['on']  = (substr($line, 5) === 'yes');
+		if (strpos($line, 'old=') === 0)  $st['old'] = (int)substr($line, 4);
+	}
+	$cache = $st;
+	return $st;
+}
+
+function mail_weak_schemes_note() {
+	$st = mail_weak_schemes_status();
+	if (!$st['ok']) return '';
+	return '<br><span class="'.($st['old'] > 0 ? 'text-warning' : 'text-muted').'">Mailboxes with an old hash now: '.(int)$st['old'].'.</span>';
+}
+
+function mail_weak_schemes_set($on) {
+	$out = array(); $rc = 0;
+	exec('sudo -n /usr/bin/bash '.escapeshellarg(WEAK_SCHEMES_HELPER).' '.($on ? '--on' : '--off').' 2>&1', $out, $rc);
+	mail_weak_schemes_status(true);
+	$msg = trim(implode(' ', array_slice($out, -3)));
+	if ($rc !== 0)
+		return array('error' => 'Old password hashes: '.h($msg !== '' ? $msg : 'the change failed.'), 'success' => '');
+	return array('error' => '', 'success' => $on
+		? 'Old MD5/DES password hashes are accepted (dovecot reloaded).'
+		: 'Old MD5/DES password hashes are refused again (dovecot reloaded).');
+}
+
 function mail_setting_defs($which) {
 	if ($which === 'exim') return array(
 		'identity' => array('title' => 'Identity &amp; logging', 'keys' => array(
@@ -7424,15 +8370,51 @@ function mail_setting_defs($which) {
 				'pattern' => '#^[A-Za-z0-9\.\-\*\?\+\@ :_/]{0,1024}$#', 'maxlen' => 1024, 'oneline' => true,
 				'help'  => 'Colon-separated list of domains that no limit applies to, e.g. <code>example.com : mail.example.net</code>. Leave empty for none.'),
 		)),
-		/* A macro read by the forwards router's condition, installed by
+		/* The stolen-password guard (app/functions/mail_guard.php): macros of
+		   the same managed block, read by its rules in acl_check_rcpt. Shown
+		   only once setup_mail_limits.sh wrote them (mail_guard_settings()). */
+		'sendguard' => array('title' => 'Stolen passwords', 'keys' => array(
+			'REQAD_MAX_IPS' => array(
+				'label' => 'Maximum networks one mailbox sends from', 'type' => 'number', 'macro' => true,
+				'min' => 0, 'max' => 999, 'default' => '4',
+				'help'  => 'Different networks (the /24 of an IPv4 address, the /64 of an IPv6 one) that may send mail with the same mailbox login in the time below. From the next one on, its messages are frozen and the mailbox is put on hold. A phone moving between Wi-Fi and mobile data, a laptop and the office are 3 or 4; the server\'s own addresses (webmail, sites sending through SMTP) never count. <code>0</code> turns this check off.'),
+			'REQAD_IPS_PERIOD' => array(
+				'label' => 'In', 'type' => 'select', 'macro' => true, 'default' => '1h',
+				'choices' => array('15m' => '15 minutes', '30m' => '30 minutes', '1h' => '1 hour', '2h' => '2 hours',
+				                   '6h' => '6 hours', '12h' => '12 hours', '1d' => '1 day')),
+			'REQAD_NEWIP_MAX' => array(
+				'label' => 'Maximum recipients from a network the mailbox never used', 'type' => 'number', 'macro' => true,
+				'min' => 0, 'max' => 100000, 'default' => '30',
+				'help'  => 'A network is new for a mailbox until a day after it first sent or read mail from it (learned from the mail logs, last 90 days). A mailbox with no history yet is not checked. Over this number its messages are frozen and the mailbox is put on hold. <code>0</code> turns this check off.'),
+			'REQAD_NEWIP_PERIOD' => array(
+				'label' => 'In', 'type' => 'select', 'macro' => true, 'default' => '15m',
+				'choices' => array('5m' => '5 minutes', '10m' => '10 minutes', '15m' => '15 minutes', '30m' => '30 minutes',
+				                   '1h' => '1 hour', '2h' => '2 hours')),
+			'reqad_nohold' => array(
+				'label' => 'Mailboxes never put on hold', 'type' => 'textarea', 'rows' => 2,
+				'line_key' => 'addresslist reqad_nohold', 'macro' => true, 'default' => '',
+				'pattern' => '#^[A-Za-z0-9\.\-\*\?\+\@ :_/=%]{0,1024}$#', 'maxlen' => 1024, 'oneline' => true,
+				'help'  => 'Colon-separated, e.g. <code>newsletter@example.com : *@example.net</code>. Exempt sending domains above are never checked either.'),
+		)),
+		/* A macro read by the spam deny rule in acl_check_data, installed by
+		   scripts/update/setup_spam_refuse.sh (whole points; the rule
+		   multiplies by 10 for $spam_score_int). Never empty: an empty macro
+		   makes the rule's `>` an expansion error, which defers all mail. */
+		'spam' => array('title' => 'Spam', 'keys' => array(
+			'REQAD_SPAM_REFUSE' => array(
+				'label' => 'Refuse incoming mail scoring over', 'type' => 'number', 'macro' => true,
+				'min' => 0, 'max' => 100, 'default' => '15',
+				'help'  => 'SpamAssassin points, for every account. Mail over this score is refused while it is being received (550), so the sending server keeps it and tells its sender; nothing is deleted after it arrived and nothing bounces to a forged sender. Mail between an account\'s own spam threshold (Spam Filters, usually 5) and this limit is accepted and goes to the spam folder. Senders on an account\'s allow list are never refused. <code>0</code> never refuses. Refusals are in the log: <code>grep "rejected after DATA: Your message scored" /var/log/exim/main.log</code>.'),
+		)),
+		/* A macro read by the forwards router's data line, installed by
 		   scripts/update/setup_forward_spam_gate.sh. A toggle rather than a
 		   select: the script always writes the line, and a missing line means
 		   the router sees the bare macro name, never "yes" -- i.e. off, which
 		   is what the toggle then shows. */
 		'forwarding' => array('title' => 'Forwarding', 'keys' => array(
 			'REQAD_NO_FORWARD_SPAM' => array(
-				'label' => 'Don\'t forward mails marked as spam', 'type' => 'toggle', 'macro' => true,
-				'help'  => 'Mail that SpamAssassin tags as spam (<code>X-Spam-Flag: YES</code>) is not passed on by email forwarders. It is still delivered to the address\'s own mailbox if it has one; for a forward-only address it is discarded without a bounce. Forwarding spam to Gmail or Outlook gets this server\'s IP marked as a spam source, which hurts delivery of all mail sent from it. Nothing is scanned twice — the forwarder reads the verdict given when the message arrived.'),
+				'label' => 'Don\'t forward spam to other mail servers', 'type' => 'toggle', 'macro' => true,
+				'help'  => 'Mail that SpamAssassin tags as spam (<code>X-Spam-Flag: YES</code>) is forwarded only to mailboxes on this server, which file it in their spam folder; forwards to addresses elsewhere are skipped. The address\'s own mailbox still gets it if it has one, and when nothing is left (a forward-only address pointing elsewhere) it is discarded without a bounce. Forwarding spam to Gmail or Outlook gets this server\'s IP marked as a spam source, which hurts delivery of all mail sent from it. Nothing is scanned twice — the forwarder reads the verdict given when the message arrived.'),
 		)),
 		'queue' => array('title' => 'Queue behaviour', 'keys' => array(
 			'queue_run_max' => array('label' => 'Parallel queue runners', 'type' => 'number', 'min' => 0, 'max' => 1000),
@@ -7480,6 +8462,10 @@ function mail_setting_defs($which) {
 			'webmail_autologin' => array('label' => 'Enable webmail auto-login', 'type' => 'toggle', 'special' => 'webmail',
 				'help' => 'Adds a <strong>Webmail</strong> button to every row on the Email Accounts page that opens Roundcube already logged in as that mailbox. Works by giving dovecot a <em>master user</em> — a generated password that can authenticate as any mailbox on this server. The password is stored by the panel and never sent to the browser; the button hands out single-use links that expire in 30 seconds.'),
 		)),
+		'passwords' => array('title' => 'Passwords', 'keys' => array(
+			'auth_allow_weak_schemes' => array('label' => 'Accept old MD5/DES password hashes', 'type' => 'toggle', 'special' => 'weak',
+				'help' => 'Dovecot 2.4 refuses logins whose stored password hash is an old <code>MD5-CRYPT</code> (<code>$1$</code>) or DES-CRYPT one and logs <code>Weak password scheme ... used and refused</code>. Mailboxes brought over from another server often still have such hashes. This switch turns on <code>auth_allow_weak_schemes</code> (file <code>/etc/dovecot/weak-schemes.conf</code>); updates and the account transfers turn it on by themselves while a mailbox needs it. A mailbox gets a strong hash (SHA512-CRYPT) as soon as its password is changed, and turning the switch off is refused while any mailbox still has an old one. Saving reloads dovecot; open connections stay.'.mail_weak_schemes_note()),
+		)),
 		'debug' => array('title' => 'Auth troubleshooting', 'warn' => 'These write a great deal to the mail log and are meant to be switched on briefly while diagnosing a login problem. Turn them all off again when you are done.', 'keys' => array(
 			'auth_verbose' => array('label' => 'Log failed authentication attempts', 'type' => 'toggle',
 				'help' => 'Logs the username and reason for every failed login. The usual first step.'),
@@ -7506,8 +8492,8 @@ function mail_setting_defs($which) {
 				'help' => 'Score at or above which a message is called spam. Lower catches more spam and more legitimate mail; 5 is the SpamAssassin default and what most hosts run.'),
 			'rewrite_subject' => array(
 				'label' => 'Subject tag', 'type' => 'text', 'line_key' => 'rewrite_header Subject',
-				'pattern' => '#^[^\r\n]{1,100}$#',
-				'help' => 'Prefixed to the subject of anything scoring above the threshold, e.g. <code>[SPAM]</code>. Written as <code>rewrite_header Subject</code>. Clear it to leave subjects untouched.'),
+				'pattern' => '#^[\x20-\x7E]{1,100}$#',
+				'help' => 'Put in front of the subject of incoming mail scored as spam, e.g. <code>[SPAM]</code> or <code>***SPAM***</code>; <code>_SCORE_</code> is replaced by the score. Helps people whose mail app does not read the X-Spam headers (rules on the subject). Exim applies it; the X-Spam-* headers are added either way. Clear it to leave subjects untouched.'),
 			'report_safe' => array(
 				'label' => 'How spam is delivered', 'type' => 'select', 'default' => '1',
 				'choices' => array(
@@ -7656,6 +8642,8 @@ function mail_settings_current($which) {
 		if (!empty($d['special']) && $d['special'] === 'compress') { $out[$k] = mail_compress_enabled() ? 'yes' : 'no'; continue; }
 		/* limits.conf, via doveconf -- what dovecot is actually enforcing */
 		if (!empty($d['special']) && $d['special'] === 'vsz')      { $st = mail_vsz_status(); $out[$k] = $st['vsz']; continue; }
+		/* weak-schemes.conf, via its script */
+		if (!empty($d['special']) && $d['special'] === 'weak')     { $st = mail_weak_schemes_status(); $out[$k] = $st['on'] ? 'yes' : 'no'; continue; }
 		/* login-limits.conf, via doveconf */
 		if (!empty($d['special']) && $d['special'] === 'login')    { $st = mail_login_limit_status(); $out[$k] = $st['limit']; continue; }
 		$v = mail_setting_read($content, mail_setting_line_key($k, $d), $which);
@@ -7860,6 +8848,16 @@ function mail_settings_apply($which, $posted) {
 			continue;
 		}
 
+		/* its own file, written by setup_dovecot_weak_schemes.sh (a reload) */
+		if (!empty($def['special']) && $def['special'] === 'weak') {
+			$want = ($value === 'yes');
+			if ($want === mail_weak_schemes_status()['on']) continue;
+			$r = mail_weak_schemes_set($want);
+			if ($r['error'] !== '') return $r;
+			$special_msgs[] = $r['success'];
+			continue;
+		}
+
 		/* not a local.conf key: it owns a generated credential and a passdb
 		   block, so it has its own enable/disable path */
 		if (!empty($def['special']) && $def['special'] === 'webmail') {
@@ -7868,6 +8866,12 @@ function mail_settings_apply($which, $posted) {
 			$r = $want ? webmail_autologin_enable() : webmail_autologin_disable();
 			if ($r['error'] !== '') return $r;
 			$special_msgs[] = $r['success'];
+			/* that wrote its passdb block into local.conf itself; $content was
+			   read before, so a later write of it in this same save (another
+			   dovecot key changed too) dropped the block again and every
+			   webmail auto-login failed with the master file still in place */
+			if ($which === 'dovecot')
+				$content = webmail_passdb_strip($content).($want ? webmail_passdb_block() : '');
 			continue;
 		}
 
@@ -8838,7 +9842,7 @@ php_admin_value[upload_tmp_dir] = "/home/'.$user.'/tmp"
 php_admin_value[memory_limit] = 2048M
 php_value[session.save_handler] = files
 php_value[session.save_path] = "/home/'.$user.'/tmp"
-php_value[soap.wsdl_cache_dir]  = /var/lib/php/wsdlcache
+php_value[soap.wsdl_cache_dir] = "/home/'.$user.'/tmp"
 ';
 }
 
@@ -9116,7 +10120,14 @@ function route_log($message) {
 		$pw     = function_exists('posix_getpwuid') ? posix_getpwuid(posix_geteuid()) : false;
 		$who    = $pw ? $pw['name'] : (string)getenv('USER');
 	}
-	error_log(date("Y-m-d H:i:s").substr((string)microtime(), 1, 8)." ".$remote." ".$who." ".$message."\n", 3, _PATH.'/log/route_log');
+	$file = _PATH.'/log/route_log';
+	error_log(date("Y-m-d H:i:s").substr((string)microtime(), 1, 8)." ".$remote." ".$who." ".$message."\n", 3, $file);
+	/* a root CLI run that made the file (a new server's first `reqad` call)
+	   left it root's, and the panel (reqad) could never write it again */
+	if (function_exists('posix_geteuid') && posix_geteuid() === 0 && @fileowner($file) === 0) {
+		@chown($file, 'reqad');
+		@chgrp($file, 'reqad');
+	}
 }
 
 /* Load the configured DNS provider (api_<provider>.php), once per process.
@@ -9309,6 +10320,15 @@ function transfer_ssh($server, $port, $ruser, &$error) {
 		$error = 'Invalid SSH port.';
 	if ($error !== '')
 		return '';
+	/* csf rejects outgoing traffic to ports missing from TCP_OUT (a source
+	   server's custom ssh port: "Connection refused"), so open it here, as the
+	   remote backup does; the helper changes nothing when it is already open */
+	static $fw_done = array();
+	if ((int)$port !== 22 && !isset($fw_done[(int)$port])) {
+		$fw_done[(int)$port] = true;
+		if (csf_open_tcp_out((int)$port) === 'updated')
+			route_log('transfer: outgoing port '.(int)$port.' opened in the csf firewall');
+	}
 	return 'ssh -o ConnectTimeout=10 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -p '.(int)$port.' '
 	     .escapeshellarg($ruser.'@'.$server);
 }
@@ -9705,6 +10725,121 @@ function transfer_php_exts(array $lines) {
 	return $out;
 }
 
+/* The pre-check items for extensions of the old server that PHP $lv here
+   does not load: each one with the package that gives it here (or none), plus
+   the command that installs the ones there are packages for. $label: "PHP 8.1
+   (PHP 8.2 here)", $from: "the cPanel server", $note: added to the detail. */
+function transfer_php_missing_items($label, $lv, array $missing, $from, $note = '') {
+	$pkgs = php_ext_packages($lv);
+	$want = array();
+	foreach ($missing as $e)
+		if (isset($pkgs[$e]))
+			$want[$pkgs[$e]] = true;
+	$have = array();
+	if ($want)
+		foreach (explode("\n", (string)shell_exec('rpm -q --qf '.escapeshellarg('%{NAME}\n').' '.implode(' ', array_map('escapeshellarg', array_keys($want))).' 2>/dev/null')) as $l)
+			if (isset($want[trim($l)]))
+				$have[trim($l)] = true;
+	$list = $install = array();
+	$none = 0;
+	foreach ($missing as $e) {
+		$p = $pkgs[$e] ?? '';
+		if ($p === '') {
+			$list[] = $e.': no package for PHP '.$lv.' in this server\'s repositories';
+			$none++;
+		} elseif (isset($have[$p]))
+			$list[] = $e.': '.$p.' is installed, but the extension is not loaded (its .ini file in php.d may be switched off)';
+		else {
+			$list[] = $e.': can be installed (package '.$p.')';
+			$install[$p] = true;
+		}
+	}
+	$n = count($missing);
+	$items = array(transfer_item('PHP', 'warn', $label.': '.$n.' extension'.($n === 1 ? '' : 's').' of '.$from.' '.($n === 1 ? 'is' : 'are').' not loaded here',
+		'Extensions a site uses must be loaded here or the site breaks; not every site needs all of them.'
+		.($install ? ' '.count($install).' can be installed now: PHP Settings > PHP Modules (PHP '.$lv.'), or the command below.' : '')
+		.($none ? ' '.$none.' cannot be installed from a package here: a site that needs '.($none === 1 ? 'it' : 'them').' must do without, or the extension must be built by hand.' : '')
+		.($note !== '' ? ' '.$note : ''), $list));
+	if ($install) {
+		$fpm = rtrim(php_ext_prefix($lv), '-').'-fpm';
+		$items[] = transfer_item('PHP', 'info', 'Command to install the missing extensions of PHP '.$lv.' here',
+			'Run it as root on this server, then run the pre-transfer check again.',
+			array('dnf install -y '.implode(' ', array_keys($install)).' && systemctl restart '.$fpm), true);
+	}
+	return $items;
+}
+
+/* How a site's PHP code shows that it uses an extension (grep -E and PCRE,
+   case-insensitive). Only for extensions a site cannot do without and whose
+   use is easy to spot; WordPress's own folders are not searched. ionCube /
+   SourceGuardian have their own search (encoded files). */
+function transfer_php_ext_signs() {
+	$new = 'new[[:space:]]+[\\\\]?';   // "new Foo" / "new \Foo"
+	$fn = '[[:space:]]*\(';
+	return array(
+		'imagick'   => '\bImagick(Draw|Pixel)?[[:space:]]*(\(|::)',
+		'gmagick'   => '\bGmagick[[:space:]]*(\(|::)',
+		'redis'     => $new.'Redis(Cluster|Array)?'.$fn,
+		'memcached' => $new.'Memcached'.$fn,
+		'memcache'  => $new.'Memcache'.$fn.'|\bmemcache_connect'.$fn,
+		'apcu'      => '\bapcu_(fetch|store|add|delete|exists)'.$fn,
+		'intl'      => $new.'(NumberFormatter|Collator|IntlDateFormatter|MessageFormatter|Transliterator|IntlCalendar)\b|\bgrapheme_[a-z_]+'.$fn.'|\bnormalizer_normalize'.$fn,
+		'soap'      => $new.'Soap(Client|Server)\b',
+		'gmp'       => '\bgmp_[a-z_]+'.$fn,
+		'bcmath'    => '\bbc(add|sub|mul|div|mod|pow|powmod|sqrt|comp|scale)'.$fn,
+		'ldap'      => '\bldap_(connect|bind)'.$fn,
+		'imap'      => '\bimap_(open|search|fetchbody|fetchstructure)'.$fn,
+		'xsl'       => '\bXSLTProcessor\b',
+		'tidy'      => '\btidy_[a-z_]+'.$fn.'|'.$new.'tidy\b',
+		'zip'       => '\bZipArchive\b',
+		'gd'        => '\bimagecreate(truecolor|fromjpeg|frompng|fromgif|fromstring|fromwebp)?'.$fn,
+		'exif'      => '\bexif_read_data'.$fn,
+		'pgsql'     => '\bpg_(connect|pconnect|query)'.$fn,
+		'pdo_pgsql' => '[\'"]pgsql:',
+		'pdo_sqlite'=> '[\'"]sqlite:',
+		'sqlite3'   => $new.'SQLite3\b',
+		'mysqli'    => '\bmysqli_(connect|query|real_connect)'.$fn.'|'.$new.'mysqli\b',
+		'pdo_mysql' => '[\'"]mysql:(host|dbname|unix_socket)=',
+		'mongodb'   => '\bMongoDB.Driver.Manager\b',
+		'mailparse' => '\bmailparse_[a-z_]+'.$fn,
+		'yaml'      => '\byaml_(parse|emit)[a-z_]*'.$fn,
+		'igbinary'  => '\bigbinary_(un)?serialize'.$fn,
+		'ssh2'      => '\bssh2_(connect|auth_[a-z_]+|sftp)'.$fn,
+		'xmlrpc'    => '\bxmlrpc_(encode|decode)[a-z_]*'.$fn,
+		'mcrypt'    => '\bmcrypt_[a-z_]+'.$fn,
+		'calendar'  => '\b(cal_days_in_month|easter_date|easter_days|jdtogregorian|gregoriantojd|cal_to_jd)'.$fn,
+		'pspell'    => '\bpspell_[a-z_]+'.$fn,
+		'odbc'      => '\bodbc_(connect|exec)'.$fn,
+		'pcntl'     => '\bpcntl_(fork|signal|wait)[a-z_]*'.$fn,
+		'sockets'   => '\bsocket_create[a-z_]*'.$fn,
+		'ftp'       => '\bftp_(connect|ssl_connect|login)'.$fn,
+		'gettext'   => '\b(bindtextdomain|textdomain)'.$fn,
+		'mbstring'  => '\bmb_(strlen|substr|strtolower|strtoupper|strpos|convert_encoding|internal_encoding)'.$fn,
+		'curl'      => '\bcurl_(init|exec)'.$fn,
+		'iconv'     => '\biconv'.$fn,
+		'bz2'       => '\bbz(compress|decompress|open)'.$fn,
+		'posix'     => '\bposix_[a-z_]+'.$fn,
+		'fileinfo'  => '\bfinfo_open'.$fn.'|'.$new.'finfo\b',
+		'xmlwriter' => '\bXMLWriter\b',
+		'xmlreader' => '\bXMLReader\b',
+		'simplexml' => '\bsimplexml_load_(string|file)'.$fn.'|'.$new.'SimpleXMLElement\b',
+		'dom'       => $new.'DOM(Document|XPath)\b',
+		'brotli'    => '\bbrotli_(compress|uncompress)'.$fn,
+		'zstd'      => '\bzstd_(compress|uncompress)'.$fn,
+		'ctype'     => '\bctype_[a-z]+'.$fn,
+		'tokenizer' => '\btoken_get_all'.$fn,
+		'shmop'     => '\bshmop_open'.$fn,
+		'sysvsem'   => '\bsem_get'.$fn,
+		'sysvshm'   => '\bshm_attach'.$fn,
+		'sysvmsg'   => '\bmsg_get_queue'.$fn,
+		'geoip'     => '\bgeoip_[a-z_]+'.$fn,
+		'amqp'      => '\bAMQPConnection\b',
+		'gnupg'     => '\bgnupg_[a-z]+'.$fn.'|'.$new.'gnupg\b',
+		'oauth'     => $new.'OAuth'.$fn,
+		'snmp'      => '\bsnmp[23]?_?(get|walk|set)[a-z]*'.$fn,
+	);
+}
+
 /* Dovecot's pop3_uidl_format as the pop3 service sees it (a protocol pop3 { }
    block may set it). The shell part also runs on the cPanel server: Dovecot
    2.4 filters with protocol=, 2.3 with service=. */
@@ -9759,6 +10894,24 @@ while read -r p; do
   esac
   echo "@@RQ phpm $p"; [ -x "$b" ] && "$b" -m 2>/dev/null
 done
+# programs started by systemd that are not part of cPanel or of a package
+echo "@@RQ services"
+listen=$(ss -ltnup 2>/dev/null)
+for f in /etc/systemd/system/*.service; do
+  [ -f "$f" ] && [ ! -L "$f" ] || continue
+  n=${f##*/}
+  case "$n" in cpanel*) continue ;; esac
+  rpm -qf "$f" >/dev/null 2>&1 && continue
+  grep -qsE '^[[:space:]]*PartOf=cpanel\.service' "$f" && continue
+  [ "$(systemctl is-active "$n" 2>/dev/null)" = active ] || continue
+  x=$(grep -h -m1 -E '^[[:space:]]*ExecStart=' "$f" | sed 's/^[[:space:]]*ExecStart=[-@+!:]*//' | cut -c1-200)
+  case "$x" in /usr/local/cpanel/*|/var/cpanel/*|/scripts/*) continue ;; esac
+  usr=$(systemctl show -p User "$n" 2>/dev/null | cut -d= -f2); [ -n "$usr" ] || usr=root
+  pid=$(systemctl show -p MainPID "$n" 2>/dev/null | cut -d= -f2)
+  pt=""
+  [ -n "$pid" ] && [ "$pid" != 0 ] && pt=$(printf '%s\n' "$listen" | grep -F "pid=$pid," | awk '{print $1"/"$5}' | sort -u | tr '\n' ' ')
+  printf '%s\t%s\t%s\t%s\n' "$n" "$usr" "$x" "$pt"
+done
 SH;
 	$script = str_replace('@@UIDL@@', transfer_uidl_cmd(), $script);
 	$pk = array();
@@ -9770,7 +10923,7 @@ SH;
 		return array(array(transfer_item('Server', 'block', 'The cPanel server did not answer the check.')), array());
 
 	$sec = array('mysql' => array(), 'ns' => array(), 'ips' => array(), 'cpconf' => array(), 'localopts' => array(), 'mailipsall' => array(), 'hostname' => array(),
-	             'dovecot' => array(), 'pop3uidl' => array());
+	             'dovecot' => array(), 'pop3uidl' => array(), 'services' => array());
 	$phpm = array();
 	foreach (transfer_sections($out) as $s) {
 		if ($s[0] === 'phpm')
@@ -9787,8 +10940,8 @@ SH;
 	$items[] = transfer_item('Databases', $remote_mysql8 ? 'warn' : 'ok', 'Database server: '.($rv ?: 'unknown').' there, '.($lv ?: 'unknown').' here',
 		$remote_mysql8 ? 'MySQL 8 databases can use collations (utf8mb4_0900_*) and password types (caching_sha2_password) that MariaDB does not have. Each account\'s check below looks at its own databases.' : '');
 
-	// PHP extensions per version
-	$scan = array();
+	// PHP extensions per version (keyed by the cPanel version, for the account checks)
+	$scan = $php_missing = array();
 	foreach ($phpm as $pkg => $exts) {
 		$v = transfer_php_version($pkg);
 		if (!$exts) {
@@ -9815,11 +10968,11 @@ SH;
 		foreach (array('ioncube', 'sourceguardian') as $enc)
 			if (in_array($enc, $missing, true))
 				$scan[$v][] = $enc;
-		if ($missing)
-			$items[] = transfer_item('PHP', 'warn', $label.': '.count($missing).' extension'.(count($missing) === 1 ? '' : 's').' of the cPanel server '.(count($missing) === 1 ? 'is' : 'are').' not loaded here',
-				'Extensions a site uses must be installed here (PHP Settings > PHP Modules) or the site breaks. Not every site needs all of them.'
-				.(isset($scan[$v]) ? ' Each account\'s check looks for encoded files ('.implode(', ', $scan[$v]).').' : ''), $missing);
-		else
+		if ($missing) {
+			$items = array_merge($items, transfer_php_missing_items($label, $lv, $missing, 'the cPanel server',
+				'Each account\'s check searches its sites\' code for them'.(isset($scan[$v]) ? ' and for encoded files ('.implode(', ', $scan[$v]).')' : '').'.'));
+			$php_missing[$v] = $missing;
+		} else
 			$items[] = transfer_item('PHP', 'ok', $label.': every extension of the cPanel server is loaded here too.');
 	}
 
@@ -9866,6 +11019,19 @@ SH;
 			.'but mailboxes already on this server then get new ids, so their POP3 programs download everything once.',
 			array('pop3_uidl_format = '.$ru), true);
 
+	// programs of the server's own (gateways, relays, workers): not part of any account
+	$svc = array();
+	foreach ($sec['services'] as $l) {
+		$p = explode("\t", $l);
+		if (count($p) >= 3)
+			$svc[] = $p[0].' (runs as '.$p[1].'): '.$p[2].(trim($p[3] ?? '') !== '' ? ' - listens on '.trim($p[3]) : '');
+	}
+	if ($svc)
+		$items[] = transfer_item('Server', 'warn', 'Programs on the cPanel server that are not part of cPanel: '.count($svc),
+			'The transfer copies accounts, not programs installed on the server. Move the ones still needed by hand: the program\'s folder, its unit file in /etc/systemd/system '
+			.'(with its .d folder and the files it reads), and open its public ports in the firewall here. Start a program after the account whose files or databases it uses is here. '
+			.'Each account\'s check shows the ones its sites use.', $svc);
+
 	// space here
 	$free = (float)@disk_free_space('/home');
 	$items[] = transfer_item('Size', 'info', 'Free space here: '.transfer_bytes($free).' in /home');
@@ -9880,14 +11046,129 @@ SH;
 			$ns[] = strtolower(rtrim($n, '.'));
 	return array($items, array('ips' => array_values(array_unique($ips)), 'ns' => $ns, 'free' => $free, 'scan' => $scan ? 1 : 0,
 	                           'maxemail' => preg_match('/^\d+$/', $mx) ? $mx : '',
-	                           'scan_for' => $scan, 'hostname' => $sec['hostname'][0] ?? ''));
+	                           'scan_for' => $scan, 'php_missing' => $php_missing, 'hostname' => $sec['hostname'][0] ?? ''));
+}
+
+/* Account check items for what cPanel keeps outside the site folders: the
+   password files of Directory Privacy (~/.htpasswds), Apache settings in
+   /etc/apache2/conf.d/userdata/<std|ssl>/<version>/<user>[/<vhost>]/*.conf
+   (never copied), the local programs those or a site's .htaccess pass requests
+   to, and systemd services that run as the account or from its home.
+   $sec = the sections of transfer_account_script(). */
+function transfer_precheck_web_extras(array $sec, array $sites) {
+	$items = array();
+	$front = web_front();
+	$behind = web_backend() !== 'none';
+	// cPanel names an addon domain's vhost after its twin subdomain
+	$names = array();
+	foreach ($sites as $s)
+		if (($s['twin'] ?? '') !== '')
+			$names[$s['twin']] = $s['domain'];
+
+	/* Directory Privacy: cPanel makes a folder in ~/.htpasswds for every folder
+	   opened on that page, so only password files an .htaccess names count */
+	$used = $unused = array();
+	foreach ($sec['htpasswds'] ?? array() as $l) {
+		$p = explode(' ', trim($l), 2);
+		if (count($p) !== 2)
+			continue;
+		if ($p[0] === 'used')
+			$used[] = $p[1];
+		else
+			$unused[] = $p[1];
+	}
+	if ($used) {
+		if ($front === 'httpd')
+			$items[] = transfer_item('Web', 'ok', 'Password-protected folders: '.count($used),
+				'They keep working: Apache reads the .htaccess files, and ~/.htpasswds is copied with the home folder.', $used);
+		elseif ($behind)
+			$items[] = transfer_item('Web', 'warn', 'Password-protected folders: '.count($used),
+				'Apache behind nginx asks for the password for pages and PHP, but nginx serves images, PDFs, archives and other files itself without asking. '
+				.'Protect these folders in the site\'s nginx vhost too (auth_basic, with a password file nginx can read).', $used);
+		else
+			$items[] = transfer_item('Web', 'warn', 'Password-protected folders: '.count($used),
+				'nginx does not read .htaccess: these folders are open here until they are protected in the site\'s nginx vhost (auth_basic, with a password file nginx can read).', $used);
+	}
+	if ($unused)
+		$items[] = transfer_item('Web', 'info', 'Password files no .htaccess uses: '.count($unused),
+			'Left over from cPanel\'s Directory Privacy page: protection was switched off or the .htaccess changed. Nothing to do.', $unused);
+
+	/* Apache settings outside .htaccess, per vhost + file name; the http and
+	   https copies are shown once when they are the same */
+	$raw = array();
+	$cur = null;
+	foreach ($sec['vhostinc'] ?? array() as $l) {
+		if (strncmp($l, 'file ', 5) === 0) {
+			$parts = explode('/', substr($l, 5));
+			$vh = count($parts) >= 5 ? strtolower($parts[3]) : '';
+			$where = $vh === '' ? 'Every site of the account' : ($names[$vh] ?? $vh);
+			$cur = array($where."\n".end($parts), $parts[0] === 'ssl' ? 'https' : 'http');
+			$raw[$cur[0]][$cur[1]] = array();
+		} elseif ($cur !== null && strncmp($l, 'line ', 5) === 0)
+			$raw[$cur[0]][$cur[1]][] = substr($l, 5);
+	}
+	if ($front === 'httpd')
+		$how = 'Put the ones still needed in the site\'s Advanced Config here.';
+	elseif ($behind)
+		$how = 'Put the ones still needed in the site\'s Advanced Config > apache vhost here. Requests passed to other programs (ProxyPass) go in the nginx vhost '
+		      .'instead: nginx answers first, and a WebSocket does not get through Apache behind nginx.';
+	else
+		$how = 'This server runs nginx without Apache: write the ones still needed as nginx rules in the site\'s Advanced Config (ProxyPass = a location with proxy_pass).';
+	$wpt = array();
+	foreach ($raw as $k => $by) {
+		list($where, $file) = explode("\n", $k, 2);
+		if (stripos($file, 'wp-toolkit') === 0) {
+			$wpt[$where] = true;
+			continue;
+		}
+		$sets = (isset($by['http'], $by['https']) && $by['http'] === $by['https']) ? array('http and https' => $by['http']) : $by;
+		foreach ($sets as $proto => $lines) {
+			$items[] = transfer_item('Web', 'warn', $where.': Apache settings outside .htaccess ('.$file.', '.$proto.')',
+				'cPanel keeps them in /etc/apache2/conf.d/userdata/, which the transfer does not copy. '.$how, $lines ?: array('(empty file)'), true);
+		}
+	}
+	if ($wpt)
+		$items[] = transfer_item('Web', 'info', 'Security rules of cPanel\'s WP Toolkit',
+			'They are Apache settings outside the site\'s folder, so they are not copied. Turn the same measures on in WP Toolkit > Security here after the transfer.', array_keys($wpt));
+
+	/* the programs behind those proxies (or a .htaccess RewriteRule [P]) */
+	$ports = array();
+	foreach ($sec['proxyports'] ?? array() as $l) {
+		$p = preg_split('/\s+/', trim($l), 4);
+		if (count($p) < 4 || !ctype_digit($p[0]))
+			continue;
+		if ($p[1] === '-' && $p[2] === '-')
+			$ports[] = 'port '.$p[0].': nothing listens there now (an old setting?)';
+		elseif ($p[1] === '-')
+			$ports[] = 'port '.$p[0].': '.$p[3].' (as '.$p[2].') - not a service: started by hand, so it does not start by itself after a reboot';
+		else
+			$ports[] = 'port '.$p[0].': '.$p[1].' (as '.$p[2].') - '.$p[3];
+	}
+	if ($ports)
+		$items[] = transfer_item('Web', 'warn', 'Local programs the sites pass requests to: '.count($ports),
+			'The transfer does not copy programs (the server check lists them). Move each one still in use and start it here before the DNS switch.', $ports);
+
+	/* services of the account itself */
+	$svc = array();
+	foreach ($sec['services'] ?? array() as $l) {
+		$p = preg_split('/\s+/', trim($l));
+		if ($p[0] !== '')
+			$svc[] = $p[0].(isset($p[1]) ? ' ('.$p[1].')' : '');
+	}
+	if ($svc)
+		$items[] = transfer_item('Features', 'warn', 'Services that run as this account or from its home: '.count($svc),
+			'Their files come with the home folder, but the services do not. After the transfer copy each unit file (and its .d folder) to /etc/systemd/system here, '
+			.'change paths that belong to cPanel (/opt/cpanel/ea-nodejs*, ea-php*) and run systemctl enable --now.', $svc);
+	return $items;
 }
 
 /* Everything the account check reads on the cPanel server, in one ssh call.
-   $1 = the account (checked before), $2 = 1 to look for encoded PHP files. */
+   $1 = the account (checked before), $2 = 1 to look for encoded PHP files,
+   $3 = signs of PHP extensions missing here (grep -E), $4 = the sites (vhost
+   names) to search for them, at most 150 seconds for all of them. */
 function transfer_account_script() {
 	return <<<'SH'
-u="$1"; scan="$2"
+u="$1"; scan="$2"; extre="$3"; extsites=" $4 "; extend=$(( $(date +%s) + 150 ))
 h=$(getent passwd "$u" | cut -d: -f6)
 if [ -z "$h" ] || [ ! -d "$h" ]; then echo "@@RQ nouser"; exit 0; fi
 doms=$(awk -F': ' -v u="$u" '$2==u{print $1}' /etc/userdomains 2>/dev/null)
@@ -9897,7 +11178,9 @@ if [ -d "$h/.caldav" ]; then
   find "$h/.caldav" -type f \( -name '*.ics' -o -name '*.vcf' \) 2>/dev/null | sed "s#^$h/.caldav/##" | awk -F/ '{n=$NF; sub(/.*\./,"",n); c[$1" "n]++} END{for(k in c) print k" "c[k]}'
 fi
 echo "@@RQ webdisk"; [ -f "$h/etc/webdav/passwd" ] && cut -d: -f1 "$h/etc/webdav/passwd"
-echo "@@RQ htpasswds"; [ -d "$h/.htpasswds" ] && find "$h/.htpasswds" -type f -name passwd -size +0 2>/dev/null | sed "s#^$h/.htpasswds/##; s#/passwd\$##" | head -50
+echo "@@RQ htpasswds"; [ -d "$h/.htpasswds" ] && find "$h/.htpasswds" -type f -name passwd -size +0 2>/dev/null | sed "s#^$h/.htpasswds/##; s#/passwd\$##" | head -50 | while read -r p; do
+  if grep -is 'AuthUserFile' "$h/$p/.htaccess" 2>/dev/null | grep -qF ".htpasswds/$p/passwd"; then echo "used $p"; else echo "unused $p"; fi
+done
 echo "@@RQ boxtrapper"; find "$h/etc" -maxdepth 3 -name '.boxtrapperenable' 2>/dev/null | sed "s#^$h/etc/##; s#\.boxtrapperenable\$##; s#/\$##" | awk -F/ -v u="$u" '{ if ($0 == "") print u " (main account)"; else if (NF == 2) print $2 "@" $1; else print $0 }' | head -50
 echo "@@RQ apps"; [ -s "/var/cpanel/userdata/$u/applications.json" ] && cat "/var/cpanel/userdata/$u/applications.json"; echo
 echo "@@RQ clsel"; for d in nodevenv virtualenv rubyvenv .cl.selector; do [ -d "$h/$d" ] && echo "$d"; done
@@ -9910,10 +11193,48 @@ echo "@@RQ outgoing"; grep -qxF "$u" /etc/outgoing_mail_suspended_users 2>/dev/n
 echo "@@RQ limits"; grep -E '^MAX_(EMAIL_PER_HOUR|DEFER_FAIL_PERCENTAGE)' "/var/cpanel/users/$u" 2>/dev/null
 echo "@@RQ quotas"; for f in "$h"/etc/*/quota; do [ -s "$f" ] && awk -v d="$(basename "$(dirname "$f")")" -F: 'NF>=2{print d" "$1" "$2}' "$f"; done
 echo "@@RQ mailboxes"; for f in "$h"/etc/*/passwd; do [ -s "$f" ] && awk -v d="$(basename "$(dirname "$f")")" -F: 'NF>1{print d" "$1}' "$f"; done
+echo "@@RQ parkedmail"
+for d in $(awk -F': ' -v u="$u" '{ split($2, f, "=="); if (f[1] == u && f[3] == "parked") print $1 }' /etc/userdatadomains 2>/dev/null); do
+  case "$d" in ''|*[!a-z0-9.-]*) continue ;; esac
+  b=0; [ -s "$h/etc/$d/passwd" ] && b=$(grep -c . "$h/etc/$d/passwd")
+  fw=0; [ -s "/etc/valiases/$d" ] && fw=$(grep -v '^\*:' "/etc/valiases/$d" | grep -c ':')
+  ca=$(grep -m1 '^\*:' "/etc/valiases/$d" 2>/dev/null | cut -d: -f2- | tr -d '"' | sed 's/^ *//; s/ .*//')
+  vf=0; [ -s "/etc/vfilters/$d" ] && vf=1
+  ar=0; [ -d "$h/.autorespond" ] && ar=$(ls "$h/.autorespond" 2>/dev/null | grep -cF "@$d")
+  echo "$d $b $fw $vf $ar ${ca:--}"
+done
 echo "@@RQ spam"; [ -e "$h/.spamassassinenable" ] && echo enabled; [ -e "$h/.spamassassinboxenable" ] && echo spambox; grep -iE '^[[:space:]]*required_score' "$h/.spamassassin/user_prefs" 2>/dev/null | head -1
 echo "@@RQ dbs"; whmapi1 --output=json list_mysql_databases_and_users user="$u" 2>/dev/null; echo
 echo "@@RQ disk"; whmapi1 --output=json get_disk_usage 2>/dev/null; echo
 echo "@@RQ maildu"; [ -d "$h/mail" ] && timeout 90 nice du -sb "$h/mail" 2>/dev/null | cut -f1
+echo "@@RQ vhostinc"
+for f in /etc/apache2/conf.d/userdata/*/*/"$u"/*.conf /etc/apache2/conf.d/userdata/*/*/"$u"/*/*.conf; do
+  [ -f "$f" ] && [ ! -L "$f" ] || continue
+  echo "file ${f#/etc/apache2/conf.d/userdata/}"
+  grep -vE '^[[:space:]]*(#|$)' "$f" | head -60 | cut -c1-300 | sed 's/^[[:space:]]*/line /'
+done
+echo "@@RQ proxyports"
+pp=$( { cat /etc/apache2/conf.d/userdata/*/*/"$u"/*.conf /etc/apache2/conf.d/userdata/*/*/"$u"/*/*.conf 2>/dev/null
+        for f in /var/cpanel/userdata/"$u"/*; do
+          case "${f##*/}" in main|cache|*.cache|*.json|*.yaml|*_SSL|*.db|*.stor) continue ;; esac
+          [ -f "$f" ] || continue
+          dr=$(awk '/^documentroot:/{print $2; exit}' "$f"); [ -n "$dr" ] && [ -f "$dr/.htaccess" ] && cat "$dr/.htaccess"
+        done; } 2>/dev/null \
+      | grep -iE '^[[:space:]]*(ProxyPass|ProxyPassMatch|RewriteRule)[[:space:]]' | grep -oiE '(127\.0\.0\.1|localhost|\[::1\]):[0-9]+' | sed 's/.*://' | sort -un | head -20)
+listen=$(ss -ltnp 2>/dev/null)
+for p in $pp; do
+  pid=$(printf '%s\n' "$listen" | awk -v p=":$p" 'substr($4, length($4) - length(p) + 1) == p' | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
+  if [ -z "$pid" ]; then echo "$p - - -"; continue; fi
+  unit=$(grep -m1 -oE '[^/]+\.service' "/proc/$pid/cgroup" 2>/dev/null)
+  echo "$p ${unit:--} $(ps -o user= -p "$pid" | tr -d ' ') $(ps -o args= -p "$pid" | cut -c1-200)"
+done
+echo "@@RQ services"
+for f in /etc/systemd/system/*.service; do
+  [ -f "$f" ] && [ ! -L "$f" ] || continue
+  if grep -qsE "^[[:space:]]*User=$u[[:space:]]*\$" "$f" "$f.d"/*.conf || grep -qsF "$h/" "$f" "$f.d"/*.conf; then
+    echo "${f##*/} $(systemctl is-active "${f##*/}" 2>/dev/null)"
+  fi
+done
 for f in /var/cpanel/userdata/"$u"/*; do
   n=${f##*/}
   case "$n" in main|cache|*.cache|*.json|*.yaml|*_SSL|*.db|*.stor) continue ;; esac
@@ -9933,6 +11254,16 @@ for f in /var/cpanel/userdata/"$u"/*; do
   if [ "$scan" = 1 ] && [ -n "$dr" ] && [ -d "$dr" ]; then
     timeout 60 nice grep -rlsE --include='*.php' 'ionCube Loader|sg_load\(' "$dr" 2>/dev/null | head -3 | sed 's/^/encoded /'
   fi
+  case "$extsites" in *" $n "*)
+    left=$(( extend - $(date +%s) )); [ "$left" -gt 60 ] && left=60
+    if [ -z "$extre" ] || [ -z "$dr" ] || [ ! -d "$dr" ]; then :
+    elif [ "$left" -lt 5 ]; then echo "usesskip"
+    else
+      timeout "$left" nice grep -rsoiEZ --include='*.php' --exclude-dir=wp-admin --exclude-dir=wp-includes --exclude-dir=node_modules --exclude-dir=.git -e "$extre" "$dr" 2>/dev/null \
+        | tr '\000' '\t' | awk -F'\t' '{ k = tolower($2); gsub(/[[:space:]]+/, " ", k); if (c[k]++ < 3) print "uses " k "\t" $1 }' | head -150
+      [ "${PIPESTATUS[0]}" = 124 ] && echo "usesskip" || echo "usesdone"
+    fi ;;
+  esac
 done
 SH;
 }
@@ -9953,40 +11284,13 @@ function transfer_ini_line($kind, $l) {
 	return null;
 }
 
-/*
- * The check of one account. $sites: from the PHP step (domain, type, version,
- * package, docroot); $ctx: from transfer_precheck_server() plus the account's
- * IP. Assumes the account keeps its user name here (the transfer can change it).
- */
-function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
-	global $db;
+/* The domains and DNS part of an account's check: each registered domain
+   (registry state, expiry, whose name servers, TTL), where each site points
+   now and where its mail goes. $sites: domain + type (main | addon | sub |
+   parked); $rips / $rns: the old server's addresses and name servers; $old:
+   how the texts name the old server. */
+function transfer_precheck_dns(array $sites, array $rips, array $rns, $old) {
 	$items = array();
-	$rips = (array)($ctx['ips'] ?? array());
-	$rns = (array)($ctx['ns'] ?? array());
-	$scan = !empty($ctx['scan']) ? '1' : '0';
-	$out = transfer_remote($ssh, 'bash -s -- '.escapeshellarg($user).' '.$scan, transfer_account_script(), 300);
-	$sec = array();
-	$site_sec = array();
-	foreach (transfer_sections($out) as $s) {
-		if ($s[0] === 'site') {
-			$p = explode(' ', $s[1], 2);
-			$site_sec[strtolower($p[0])] = array('docroot' => $p[1] ?? '', 'lines' => $s[2]);
-		} else
-			$sec[$s[0]] = array_values(array_filter($s[2], function ($l) { return trim($l) !== ''; }));
-	}
-	if (isset($sec['nouser']) || trim($out) === '')
-		return array(transfer_item('Account', 'block', trim($out) === '' ? 'The cPanel server did not answer the check.' : 'There is no such account on the cPanel server.'));
-
-	/* ---- name here ---- */
-	if (!valid_username($user))
-		$items[] = transfer_item('Account', 'warn', 'The user name '.$user.' is not allowed here',
-			'Here a user name is a letter followed by 1 to 15 letters or digits. Give the account another name when it is created; paths in its files and cron jobs then change with it.');
-	elseif (account_get($db, $user))
-		$items[] = transfer_item('Account', 'warn', 'An account named '.$user.' exists here already', 'Transfer into it, or give the new one another name.');
-	else
-		$items[] = transfer_item('Account', 'ok', 'The user name '.$user.' is free here');
-
-	/* ---- domains and DNS ---- */
 	$here_ips = domain_server_ips('');
 	$names = array();
 	$mail_names = array();
@@ -9999,7 +11303,7 @@ function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
 	}
 	$where = function (array $ips) use ($rips, $here_ips) {
 		if (!$ips) return 'none';
-		if (array_intersect($ips, $rips)) return 'cpanel';
+		if (array_intersect($ips, $rips)) return 'old';
 		if (array_intersect($ips, $here_ips)) return 'here';
 		foreach ($ips as $ip)
 			if (transfer_is_cloudflare($ip)) return 'cloudflare';
@@ -10039,7 +11343,7 @@ function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
 		if (array_intersect($nsnames, $local_ns))
 			$items[] = transfer_item('DNS', 'ok', $reg.': name servers are this server\'s', '', $nsnames);
 		elseif (array_intersect($nsnames, $rns) || array_intersect($ns_ips, $rips))
-			$items[] = transfer_item('DNS', 'warn', $reg.': name servers are the cPanel server\'s',
+			$items[] = transfer_item('DNS', 'warn', $reg.': name servers are '.$old.'\'s',
 				'The zone has to be made here (or at another DNS provider) before the switch, then the name servers changed at the registrar.', $nsnames);
 		elseif (preg_grep('/\.ns\.cloudflare\.com$/', $nsnames))
 			$items[] = transfer_item('DNS', 'info', $reg.': DNS is at Cloudflare', 'At the switch, change the records there.', $nsnames);
@@ -10064,7 +11368,7 @@ function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
 	$pts = domain_points($names);
 	$list = array();
 	$worst = 'ok';
-	$labels = array('cpanel' => 'the cPanel server', 'here' => 'this server', 'cloudflare' => 'Cloudflare (proxied)', 'other' => 'another server', 'none' => 'no address');
+	$labels = array('old' => $old, 'here' => 'this server', 'cloudflare' => 'Cloudflare (proxied)', 'other' => 'another server', 'none' => 'no address');
 	foreach ($names as $n) {
 		$ips = $pts[$n]['ips'] ?? array();
 		$w = $where($ips);
@@ -10094,7 +11398,7 @@ function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
 		}
 		$top = (array)@gethostbynamel($mx[0]['host'].'.');
 		$prov = array_intersect($top, $rips) ? 'local' : mail_provider_detect($mx, false);
-		$pname = $prov === 'local' ? 'the cPanel server' : (mail_providers()[$prov]['name'] ?? $prov);
+		$pname = $prov === 'local' ? $old : (mail_providers()[$prov]['name'] ?? $prov);
 		$line = $d.': mail goes to '.$pname.' ('.$mx[0]['host'].')';
 		if ($prov !== 'local') {
 			$line .= ' - set it as the site\'s mail provider here; mailboxes are not needed';
@@ -10105,7 +11409,7 @@ function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
 		else
 			foreach ($rips as $ip)
 				if (stripos($spf, 'ip4:'.$ip) !== false || stripos($spf, 'ip6:'.$ip) !== false) {
-					$line .= '; SPF names the cPanel server\'s address '.$ip.': add this server\'s at the switch';
+					$line .= '; SPF names '.$old.'\'s address '.$ip.': add this server\'s at the switch';
 					$mworst = 'warn';
 					break;
 				}
@@ -10113,6 +11417,243 @@ function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
 	}
 	if ($mlist)
 		$items[] = transfer_item('DNS', $mworst, 'Where mail goes now', '', $mlist);
+	return $items;
+}
+
+/* The databases part of an account's check: sizes, collations and table
+   types this server lacks, owners of views / triggers / routines, password
+   types MariaDB cannot read, names too long. Read with mysql on the old
+   server. array(items, bytes) */
+function transfer_precheck_databases($ssh, array $dbs, array $dbusers) {
+	$items = array();
+	$db_bytes = 0;
+	if ($dbs) {
+		$in = "'".implode("','", $dbs)."'";
+		$uin = $dbusers ? "'".implode("','", $dbusers)."'" : "''";
+		$sql = "SELECT 'size', TABLE_SCHEMA, COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0), COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA IN ($in) GROUP BY TABLE_SCHEMA;\n"
+		     . "SELECT 'coll', TABLE_SCHEMA, TABLE_COLLATION, COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA IN ($in) AND TABLE_COLLATION IS NOT NULL GROUP BY TABLE_SCHEMA, TABLE_COLLATION;\n"
+		     . "SELECT 'coll', TABLE_SCHEMA, COLLATION_NAME, COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA IN ($in) AND COLLATION_NAME IS NOT NULL GROUP BY TABLE_SCHEMA, COLLATION_NAME;\n"
+		     . "SELECT 'coll', SCHEMA_NAME, DEFAULT_COLLATION_NAME, 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME IN ($in);\n"
+		     . "SELECT 'engine', TABLE_SCHEMA, ENGINE, COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA IN ($in) AND ENGINE IS NOT NULL GROUP BY TABLE_SCHEMA, ENGINE;\n"
+		     . "SELECT 'definer', TABLE_SCHEMA, DEFINER, COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA IN ($in) GROUP BY TABLE_SCHEMA, DEFINER;\n"
+		     . "SELECT 'definer', TRIGGER_SCHEMA, DEFINER, COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA IN ($in) GROUP BY TRIGGER_SCHEMA, DEFINER;\n"
+		     . "SELECT 'definer', ROUTINE_SCHEMA, DEFINER, COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA IN ($in) GROUP BY ROUTINE_SCHEMA, DEFINER;\n"
+		     . "SELECT 'plugin', User, plugin, 1 FROM mysql.user WHERE User IN ($uin);\n";
+		$rows = array();
+		foreach (explode("\n", transfer_remote($ssh, 'mysql -N -B 2>/dev/null', $sql, 120)) as $l) {
+			$p = explode("\t", $l);
+			if (count($p) === 4)
+				$rows[$p[0]][] = $p;
+		}
+		$have_coll = array_flip(array_map(function ($l) { return explode("\t", $l)[0]; }, mysql_rows('SHOW COLLATION')));
+		$have_eng = array();
+		foreach (mysql_rows('SHOW ENGINES') as $l) {
+			$p = explode("\t", $l);
+			if (in_array(strtoupper($p[1] ?? ''), array('YES', 'DEFAULT'), true))
+				$have_eng[strtolower($p[0])] = true;
+		}
+		$sizes = array();
+		foreach ($rows['size'] ?? array() as $r) {
+			$sizes[$r[1]] = (float)$r[2];
+			$db_bytes += (float)$r[2];
+		}
+		$bad_coll = $bad_eng = $definers = array();
+		foreach ($rows['coll'] ?? array() as $r) {
+			$alt = strpos($r[2], 'utf8mb3_') === 0 ? 'utf8_'.substr($r[2], 8) : (strpos($r[2], 'utf8_') === 0 ? 'utf8mb3_'.substr($r[2], 5) : '');
+			if (!isset($have_coll[$r[2]]) && ($alt === '' || !isset($have_coll[$alt])))
+				$bad_coll[$r[2]][$r[1]] = true;
+		}
+		foreach ($rows['engine'] ?? array() as $r)
+			if (!isset($have_eng[strtolower($r[2])]))
+				$bad_eng[] = $r[1].': '.$r[2].' ('.$r[3].' tables)';
+		foreach ($rows['definer'] ?? array() as $r)
+			$definers[] = $r[1].': '.$r[3].' made by '.$r[2];
+		$dl = array();
+		foreach ($dbs as $d)
+			$dl[] = $d.': '.transfer_bytes($sizes[$d] ?? 0);
+		$items[] = transfer_item('Databases', 'info', 'Databases: '.count($dbs).', '.transfer_bytes($db_bytes), '', $dl);
+		if ($bad_coll) {
+			/* MySQL 8's utf8mb4_0900_* are changed on the way by the transfer's dump filter
+			   (scripts/transfer/common.php): _bin to utf8mb4_bin, the rest to utf8mb4_unicode_520_ci */
+			$bl = $conv = array();
+			foreach ($bad_coll as $c => $in_dbs)
+				if (strpos($c, 'utf8mb4_0900_') === 0)
+					$conv[] = $c.' -> '.($c === 'utf8mb4_0900_bin' ? 'utf8mb4_bin' : 'utf8mb4_unicode_520_ci').' (in '.implode(', ', array_keys($in_dbs)).')';
+				else
+					$bl[] = $c.' (in '.implode(', ', array_keys($in_dbs)).')';
+			if ($conv)
+				$items[] = transfer_item('Databases', 'info', 'MySQL 8 collations, changed on the way',
+					'MariaDB does not have them, so the transfer gives those tables the closest one it has. Sorting and comparing stay the same for nearly all text; a column that was case-sensitive (_as_cs) becomes case-insensitive.', $conv);
+			if ($bl)
+				$items[] = transfer_item('Databases', 'block', 'Collations this server\'s MariaDB does not have',
+					'The import stops at the first table that uses one.', $bl);
+		}
+		if ($bad_eng)
+			$items[] = transfer_item('Databases', 'block', 'Table types this server does not have', '', $bad_eng);
+		if ($definers)
+			$items[] = transfer_item('Databases', 'info', 'Views, triggers and routines with an owner',
+				'They keep their owner\'s name; if the database user is named differently here they stop working until the owner is changed.', $definers);
+		$sha2 = array();
+		foreach ($rows['plugin'] ?? array() as $r)
+			if (!in_array($r[2], array('mysql_native_password', ''), true))
+				$sha2[] = $r[1].' ('.$r[2].')';
+		if ($sha2)
+			$items[] = transfer_item('Databases', 'warn', 'Database users whose password cannot be moved',
+				'Their passwords are stored in a form MariaDB cannot read. Give them a new password here and put it in the site\'s configuration (wp-config.php and the like).', array_values(array_unique($sha2)));
+		$long = array();
+		foreach ($dbs as $d)
+			if (strlen($d) > 64)
+				$long[] = $d;
+		foreach ($dbusers as $u2)
+			if (strlen($u2) > database_user_max())
+				$long[] = $u2.' (users: at most '.database_user_max().' characters here)';
+		if ($long)
+			$items[] = transfer_item('Databases', 'warn', 'Names too long for this server', '', $long);
+	} else
+		$items[] = transfer_item('Databases', 'ok', 'No databases');
+	return array($items, $db_bytes);
+}
+
+/*
+ * The check of one account. $sites: from the PHP step (domain, type, version,
+ * package, docroot); $ctx: from transfer_precheck_server() plus the account's
+ * IP. Assumes the account keeps its user name here (the transfer can change it).
+ */
+/* The account check's items for PHP extensions missing here: per site whose
+   code uses one, then the other sites on those versions. $php_missing: cPanel
+   version => extensions (server check); $uses: domain => extension => files;
+   $state: domain => usesdone | usesskip (searched / ran out of time). */
+function transfer_precheck_php_uses(array $sites, array $php_missing, array $signs, array $uses, array $state) {
+	if (!$php_missing)
+		return array();
+	$have = array_column(php_versions(), 'version');
+	$items = $quiet = $unsearched = $plain = $nosign = array();
+	$touched = false;
+	foreach ($sites as $s) {
+		// the ionCube / SourceGuardian loaders: the search for encoded files
+		if ($s['type'] === 'parked' || empty($php_missing[$s['version']]))
+			continue;
+		$touched = true;
+		$miss = array_values(array_diff($php_missing[$s['version']], array('ioncube', 'sourceguardian')));
+		if (!$miss)
+			continue;
+		$v = $s['version'];
+		$lv = in_array($v, $have, true) ? $v : (transfer_php_map()[$v] ?? transfer_php_nearest($v));
+		$vl = 'PHP '.$v.($lv !== $v ? ', '.$lv.' here' : '');
+		foreach ($miss as $e)
+			if (!isset($signs[$e]))
+				$nosign[$e] = true;
+		$found = $uses[$s['domain']] ?? array();
+		if ($found) {
+			$list = array();
+			foreach ($found as $e => $files)
+				foreach ($files as $f)
+					$list[] = $e.': '.$f;
+			$n = count($found);
+			$items[] = transfer_item('PHP', 'warn', $s['domain'].': its code uses '.implode(', ', array_keys($found)).', not loaded in PHP '.$lv.' here',
+				'Install '.($n === 1 ? 'it' : 'them').' before the transfer (the server check above names the package'.($n === 1 ? '' : 's').'), or the pages that need '.($n === 1 ? 'it' : 'them').' fail. Found in:', $list);
+			continue;
+		}
+		$line = $s['domain'].' ('.$vl.'): '.implode(', ', $miss).' missing here';
+		if (!array_intersect($miss, array_keys($signs)))
+			$plain[] = $line;
+		elseif (($state[$s['domain']] ?? '') === 'usesdone')
+			$quiet[] = $line;
+		else
+			$unsearched[] = $line.(($state[$s['domain']] ?? '') === 'usesskip' ? ' - the search ran out of time' : ' - its folder could not be searched');
+	}
+	$note = $nosign ? ' Not searched for (no clear sign of them in code): '.implode(', ', array_keys($nosign)).'.' : '';
+	if ($quiet)
+		$items[] = transfer_item('PHP', 'info', 'Sites on a PHP version that lacks extensions here: no use of them found in their code',
+			'Their PHP files were searched (WordPress\'s own wp-admin and wp-includes left out). Open the sites after the transfer to be sure.'.$note, $quiet);
+	if ($unsearched)
+		$items[] = transfer_item('PHP', 'warn', 'Sites on a PHP version that lacks extensions here, not searched',
+			'Check by hand whether they need the missing extensions.'.$note, $unsearched);
+	if ($plain)
+		$items[] = transfer_item('PHP', 'info', 'Sites on a PHP version that lacks extensions here',
+			'Whether they use them cannot be told from their code: open the sites after the transfer.', $plain);
+	if (!$touched)
+		$items[] = transfer_item('PHP', 'ok', 'No site of this account uses a PHP version with extensions missing here');
+	return $items;
+}
+
+/* Parked domains that have mail on cPanel (lines "<domain> <mailboxes>
+   <forwarders> <filters 0|1> <autoresponders> <default address|->"). An
+   alias here has no mail, so the Transfer step offers to make each a site of
+   its own (same folder): ticked when it has something that comes along, not
+   when it has only a default address (a catch-all is not taken here).
+   The item carries 'parked' => [{domain, what, on}] for that step. */
+function transfer_precheck_parked_mail(array $lines, $user) {
+	$rows = $list = array();
+	foreach ($lines as $l) {
+		$p = preg_split('/\s+/', trim($l));
+		if (count($p) < 6 || !valid_domain($p[0]))
+			continue;
+		list($d, $b, $fw, $vf, $ar, $ca) = array($p[0], (int)$p[1], (int)$p[2], (int)$p[3], (int)$p[4], $p[5]);
+		$ca = ($ca === '-' || $ca[0] === ':') ? '' : $ca;
+		$what = array();
+		if ($b) $what[] = $b.' mailbox'.($b === 1 ? '' : 'es');
+		if ($fw) $what[] = $fw.' forwarder'.($fw === 1 ? '' : 's');
+		if ($ar) $what[] = $ar.' autoresponder'.($ar === 1 ? '' : 's');
+		if ($vf) $what[] = 'filters';
+		if ($ca !== '') $what[] = 'default address to '.($ca === $user ? 'the account\'s own mailbox' : $ca).' (not taken here)';
+		if (!$what)
+			continue;
+		$on = $b || $fw || $ar || $vf;
+		$rows[] = array('domain' => $d, 'what' => implode(', ', $what), 'on' => $on);
+		$list[] = $d.': '.implode(', ', $what);
+	}
+	if (!$rows)
+		return null;
+	$it = transfer_item('Mail', 'warn', 'Parked domain'.(count($rows) === 1 ? '' : 's').' with mail: '.count($rows),
+		'An alias here cannot have mail. On the Transfer step, a ticked one becomes a site of its own showing the same folder, with its mail.', $list);
+	$it['parked'] = $rows;
+	return $it;
+}
+
+function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
+	global $db;
+	$items = array();
+	$rips = (array)($ctx['ips'] ?? array());
+	$rns = (array)($ctx['ns'] ?? array());
+	$scan = !empty($ctx['scan']) ? '1' : '0';
+	/* extensions of the cPanel server not loaded here (the server check): the
+	   sites on those versions have their code searched for signs of them */
+	$php_missing = (array)($ctx['php_missing'] ?? array());
+	$signs = transfer_php_ext_signs();
+	$ext_re = $ext_sites = array();
+	foreach ($sites as $s)
+		if ($s['type'] !== 'parked' && !empty($php_missing[$s['version']])) {
+			$ext_sites[] = ($s['type'] === 'addon' && ($s['twin'] ?? '') !== '') ? $s['twin'] : $s['domain'];
+			foreach ($php_missing[$s['version']] as $e)
+				if (isset($signs[$e]))
+					$ext_re[$e] = '('.$signs[$e].')';
+		}
+	$out = transfer_remote($ssh, 'bash -s -- '.escapeshellarg($user).' '.$scan.' '.escapeshellarg(implode('|', $ext_re)).' '.escapeshellarg(implode(' ', $ext_sites)),
+	                       transfer_account_script(), 300);
+	$sec = array();
+	$site_sec = array();
+	foreach (transfer_sections($out) as $s) {
+		if ($s[0] === 'site') {
+			$p = explode(' ', $s[1], 2);
+			$site_sec[strtolower($p[0])] = array('docroot' => $p[1] ?? '', 'lines' => $s[2]);
+		} else
+			$sec[$s[0]] = array_values(array_filter($s[2], function ($l) { return trim($l) !== ''; }));
+	}
+	if (isset($sec['nouser']) || trim($out) === '')
+		return array(transfer_item('Account', 'block', trim($out) === '' ? 'The cPanel server did not answer the check.' : 'There is no such account on the cPanel server.'));
+
+	/* ---- name here ---- */
+	if (!valid_username($user))
+		$items[] = transfer_item('Account', 'warn', 'The user name '.$user.' is not allowed here',
+			'Here a user name is a letter followed by 1 to 15 letters or digits. Give the account another name when it is created; paths in its files and cron jobs then change with it.');
+	elseif (account_get($db, $user))
+		$items[] = transfer_item('Account', 'warn', 'An account named '.$user.' exists here already', 'Transfer into it, or give the new one another name.');
+	else
+		$items[] = transfer_item('Account', 'ok', 'The user name '.$user.' is free here');
+
+	/* ---- domains and DNS ---- */
+	$items = array_merge($items, transfer_precheck_dns($sites, $rips, $rns, 'the cPanel server'));
 
 	/* ---- cPanel features missing here ---- */
 	/* a mailbox's contacts go into its webmail address book (tr_webmail());
@@ -10137,9 +11678,9 @@ function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
 		$items[] = transfer_item('Features', 'warn', 'BoxTrapper is switched on', 'BoxTrapper (challenge mails to unknown senders) is not available here; spam filtering is.', $sec['boxtrapper']);
 	if (!empty($sec['fwddomain']))
 		$items[] = transfer_item('Features', 'warn', 'Domain forwarders', 'A whole domain\'s mail forwarded to another domain is not available here: make forwarders for the addresses that are used.', $sec['fwddomain']);
-	if (!empty($sec['htpasswds']))
-		$items[] = transfer_item('Features', 'info', 'Password-protected folders: '.count($sec['htpasswds']),
-			'With Apache they keep working, but their passwords are in ~/.htpasswds, outside the document root, so that folder has to be copied too (and the paths in .htaccess changed if the user name changes).', $sec['htpasswds']);
+	$items = array_merge($items, transfer_precheck_web_extras($sec, $sites));
+	if (($pm = transfer_precheck_parked_mail($sec['parkedmail'] ?? array(), $user)))
+		$items[] = $pm;
 	$apps = json_decode(implode("\n", $sec['apps'] ?? array()), true);
 	if (is_array($apps) && $apps) {
 		$al = array();
@@ -10152,10 +11693,19 @@ function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
 		$items[] = transfer_item('Features', 'warn', 'CloudLinux app selector folders', 'The account has Node.js / Python / Ruby environments of CloudLinux\'s selector. Node.js and Python apps are set up by hand here; Ruby is not available.', $sec['clsel']);
 	if (!empty($sec['repos']))
 		$items[] = transfer_item('Features', 'info', 'Git repositories: '.count($sec['repos']), 'They are files in the home folder. Here Git deployments can deploy a site from a repository.', $sec['repos']);
-	$ftp = array_values(array_filter($sec['ftp'] ?? array(), function ($f) use ($user) { return $f !== $user && $f !== 'ftp' && $f !== $user.'_logs' && strpos($f, '#') !== 0; }));
-	if ($ftp)
-		$items[] = transfer_item('Features', is_file(_PATH.'/public_html/plugins/pureftpd/plugin.php') ? 'info' : 'warn', 'FTP accounts: '.count($ftp),
-			is_file(_PATH.'/public_html/plugins/pureftpd/plugin.php') ? 'Make them again under Files > FTP accounts (passwords are not carried over).' : 'FTP accounts need the Pure-FTPd add-on here.', $ftp);
+	/* cPanel's FTP accounts are name@domain (the account's own login and <user>_logs are not) */
+	$ftp = array_values(array_filter($sec['ftp'] ?? array(), function ($f) { return strpos($f, '@') > 0; }));
+	if ($ftp) {
+		$caps = transfer_caps();
+		$upper = array_values(array_filter($ftp, function ($f) { return $f !== strtolower($f); }));
+		$lower = $upper ? ' Logins are lowercase here: '.implode(', ', $upper).' must then be typed in lowercase.' : '';
+		if (empty($caps['ftp']))
+			$items[] = transfer_item('Features', 'warn', 'FTP accounts: '.count($ftp), 'They are not transferred: this server has no FTP server add-on (Reqad Pure-FTPd). Make them again after installing it.', $ftp);
+		elseif (($caps['ftp_off'] ?? '') !== '')
+			$items[] = transfer_item('Features', 'warn', 'FTP accounts: '.count($ftp), 'They are not transferred as things are now: '.$caps['ftp_off'].' Do it before the transfer.'.$lower, $ftp);
+		else
+			$items[] = transfer_item('Features', 'info', 'FTP accounts: '.count($ftp), 'They are transferred with their passwords and folders ("FTP accounts"). One that is locked on cPanel, or whose folder is missing there, is left out.'.$lower, $ftp);
+	}
 	if (!$caldav && empty($sec['webdisk']) && empty($sec['boxtrapper']) && empty($sec['fwddomain']) && !(is_array($apps) && $apps) && empty($sec['clsel']))
 		$items[] = transfer_item('Features', 'ok', 'No cPanel feature this server lacks is in use', 'Looked for: calendars and contacts, Web Disk, BoxTrapper, domain forwarders, Application Manager and CloudLinux apps.');
 
@@ -10217,8 +11767,10 @@ function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
 	/* what cPanel writes into every customised PHP-FPM pool */
 	$fpm_defaults = array('allow_url_fopen' => 'on', 'log_errors' => 'on', 'short_open_tag' => 'on',
 	                      'disable_functions' => 'show_source,system,shell_exec,passthru,exec,popen,proc_open');
+	$ext_uses = $ext_state = array();
 	foreach ($sites as $s) {
-		$ss = $site_sec[$s['domain']] ?? null;
+		// an addon domain's settings are in the file of its cPanel twin subdomain
+		$ss = $site_sec[$s['domain']] ?? (($s['twin'] ?? '') !== '' ? ($site_sec[$s['twin']] ?? null) : null);
 		if (!$ss)
 			continue;
 		$by = array('userini' => array(), 'phpini' => array(), 'htaccess' => array(), 'htaccessg' => array(), 'fpm' => array());
@@ -10226,7 +11778,19 @@ function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
 		$enc = array();
 		foreach ($ss['lines'] as $l) {
 			$p = explode(' ', $l, 2);
-			if ($p[0] === 'cert')
+			if ($p[0] === 'usesdone' || $p[0] === 'usesskip')
+				$ext_state[$s['domain']] = $p[0];
+			elseif ($p[0] === 'uses') {
+				// "<what matched>\t<file>": which missing extension it is a sign of
+				$u2 = explode("\t", $p[1] ?? '', 2);
+				if (count($u2) === 2)
+					foreach ($php_missing[$s['version']] ?? array() as $e)
+						if (isset($signs[$e]) && preg_match('~'.$signs[$e].'~i', $u2[0])
+						    && count($ext_uses[$s['domain']][$e] ?? array()) < 3) {
+							$f = strpos($u2[1], $ss['docroot'].'/') === 0 ? substr($u2[1], strlen($ss['docroot']) + 1) : $u2[1];
+							$ext_uses[$s['domain']][$e][$f] = $f;
+						}
+			} elseif ($p[0] === 'cert')
 				$cert .= ($p[1] ?? '')."\n";
 			elseif ($p[0] === 'encoded')
 				$enc[] = substr($p[1] ?? '', strlen($ss['docroot']) + 1);
@@ -10284,95 +11848,22 @@ function transfer_precheck_account($ssh, $user, array $sites, array $ctx) {
 		}
 		$site_certs[$s['domain']] = $cert;
 	}
+	$items = array_merge($items, transfer_precheck_php_uses($sites, $php_missing, $signs, $ext_uses, $ext_state));
 
 	/* ---- databases ---- */
 	$dbj = json_decode(implode("\n", $sec['dbs'] ?? array()), true);
 	$dbs = array();
 	$dbusers = array();
 	foreach ((array)($dbj['data']['mysql_databases'] ?? array()) as $name => $us) {
-		if (!preg_match('/^[A-Za-z0-9_]{1,64}$/', $name))
+		if (!valid_mysql_db_name($name))
 			continue;
 		$dbs[] = $name;
 		foreach ((array)$us as $u2)
 			if (is_string($u2) && preg_match('/^[A-Za-z0-9_]{1,80}$/', $u2))
 				$dbusers[$u2] = true;
 	}
-	$db_bytes = 0;
-	if ($dbs) {
-		$in = "'".implode("','", $dbs)."'";
-		$uin = $dbusers ? "'".implode("','", array_keys($dbusers))."'" : "''";
-		$sql = "SELECT 'size', TABLE_SCHEMA, COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0), COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA IN ($in) GROUP BY TABLE_SCHEMA;\n"
-		     . "SELECT 'coll', TABLE_SCHEMA, TABLE_COLLATION, COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA IN ($in) AND TABLE_COLLATION IS NOT NULL GROUP BY TABLE_SCHEMA, TABLE_COLLATION;\n"
-		     . "SELECT 'coll', TABLE_SCHEMA, COLLATION_NAME, COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA IN ($in) AND COLLATION_NAME IS NOT NULL GROUP BY TABLE_SCHEMA, COLLATION_NAME;\n"
-		     . "SELECT 'coll', SCHEMA_NAME, DEFAULT_COLLATION_NAME, 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME IN ($in);\n"
-		     . "SELECT 'engine', TABLE_SCHEMA, ENGINE, COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA IN ($in) AND ENGINE IS NOT NULL GROUP BY TABLE_SCHEMA, ENGINE;\n"
-		     . "SELECT 'definer', TABLE_SCHEMA, DEFINER, COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA IN ($in) GROUP BY TABLE_SCHEMA, DEFINER;\n"
-		     . "SELECT 'definer', TRIGGER_SCHEMA, DEFINER, COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA IN ($in) GROUP BY TRIGGER_SCHEMA, DEFINER;\n"
-		     . "SELECT 'definer', ROUTINE_SCHEMA, DEFINER, COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA IN ($in) GROUP BY ROUTINE_SCHEMA, DEFINER;\n"
-		     . "SELECT 'plugin', User, plugin, 1 FROM mysql.user WHERE User IN ($uin);\n";
-		$rows = array();
-		foreach (explode("\n", transfer_remote($ssh, 'mysql -N -B 2>/dev/null', $sql, 120)) as $l) {
-			$p = explode("\t", $l);
-			if (count($p) === 4)
-				$rows[$p[0]][] = $p;
-		}
-		$have_coll = array_flip(array_map(function ($l) { return explode("\t", $l)[0]; }, mysql_rows('SHOW COLLATION')));
-		$have_eng = array();
-		foreach (mysql_rows('SHOW ENGINES') as $l) {
-			$p = explode("\t", $l);
-			if (in_array(strtoupper($p[1] ?? ''), array('YES', 'DEFAULT'), true))
-				$have_eng[strtolower($p[0])] = true;
-		}
-		$sizes = array();
-		foreach ($rows['size'] ?? array() as $r) {
-			$sizes[$r[1]] = (float)$r[2];
-			$db_bytes += (float)$r[2];
-		}
-		$bad_coll = $bad_eng = $definers = array();
-		foreach ($rows['coll'] ?? array() as $r) {
-			$alt = strpos($r[2], 'utf8mb3_') === 0 ? 'utf8_'.substr($r[2], 8) : (strpos($r[2], 'utf8_') === 0 ? 'utf8mb3_'.substr($r[2], 5) : '');
-			if (!isset($have_coll[$r[2]]) && ($alt === '' || !isset($have_coll[$alt])))
-				$bad_coll[$r[2]][$r[1]] = true;
-		}
-		foreach ($rows['engine'] ?? array() as $r)
-			if (!isset($have_eng[strtolower($r[2])]))
-				$bad_eng[] = $r[1].': '.$r[2].' ('.$r[3].' tables)';
-		foreach ($rows['definer'] ?? array() as $r)
-			$definers[] = $r[1].': '.$r[3].' made by '.$r[2];
-		$dl = array();
-		foreach ($dbs as $d)
-			$dl[] = $d.': '.transfer_bytes($sizes[$d] ?? 0);
-		$items[] = transfer_item('Databases', 'info', 'Databases: '.count($dbs).', '.transfer_bytes($db_bytes), '', $dl);
-		if ($bad_coll) {
-			$bl = array();
-			foreach ($bad_coll as $c => $in_dbs)
-				$bl[] = $c.' (in '.implode(', ', array_keys($in_dbs)).')';
-			$items[] = transfer_item('Databases', 'block', 'Collations this server\'s MariaDB does not have',
-				'The import stops at the first table that uses one. The dump has to be changed on the way (utf8mb4_0900_* to utf8mb4_unicode_520_ci, for example).', $bl);
-		}
-		if ($bad_eng)
-			$items[] = transfer_item('Databases', 'block', 'Table types this server does not have', '', $bad_eng);
-		if ($definers)
-			$items[] = transfer_item('Databases', 'info', 'Views, triggers and routines with an owner',
-				'They keep their owner\'s name; if the database user is named differently here they stop working until the owner is changed.', $definers);
-		$sha2 = array();
-		foreach ($rows['plugin'] ?? array() as $r)
-			if (!in_array($r[2], array('mysql_native_password', ''), true))
-				$sha2[] = $r[1].' ('.$r[2].')';
-		if ($sha2)
-			$items[] = transfer_item('Databases', 'warn', 'Database users whose password cannot be moved',
-				'Their passwords are stored in a form MariaDB cannot read. Give them a new password here and put it in the site\'s configuration (wp-config.php and the like).', array_values(array_unique($sha2)));
-		$long = array();
-		foreach ($dbs as $d)
-			if (strlen($d) > 64)
-				$long[] = $d;
-		foreach (array_keys($dbusers) as $u2)
-			if (strlen($u2) > database_user_max())
-				$long[] = $u2.' (users: at most '.database_user_max().' characters here)';
-		if ($long)
-			$items[] = transfer_item('Databases', 'warn', 'Names too long for this server', '', $long);
-	} else
-		$items[] = transfer_item('Databases', 'ok', 'No databases');
+	list($dbitems, $db_bytes) = transfer_precheck_databases($ssh, $dbs, array_keys($dbusers));
+	$items = array_merge($items, $dbitems);
 
 	/* ---- cron jobs ---- */
 	$main_php = '';
@@ -10532,7 +12023,7 @@ function transfer_sites($ssh, array $users) {
 		if(is_resource($p)) {
 			foreach(explode("\n", (string)stream_get_contents($pipes[1])) as $line) {
 				$i = strrpos($line, '|');
-				if($i !== false) $found[substr($line, 0, $i)] = transfer_php_version(substr($line, $i + 1));
+				if($i !== false) $found[substr($line, 0, $i)] = strtolower(substr($line, $i + 1));
 			}
 			fclose($pipes[1]);
 			proc_close($p);
@@ -10542,11 +12033,17 @@ function transfer_sites($ssh, array $users) {
 
 	$versions = [];
 	foreach($sites as &$s) {
-		$h = $found[$s['docroot']] ?? '';
+		$hp = $found[$s['docroot']] ?? '';   // x-httpd-ea-php81
+		$h = transfer_php_version($hp);
 		if($h !== '' && $h !== $s['version']) {
 			$s['htaccess'] = $h;
-			// PHP-FPM is chosen in the vhost, so there the .htaccess line does nothing
-			if(!$s['fpm']) $s['version'] = $h;
+			// PHP-FPM is chosen in the vhost, so there the .htaccess line does nothing;
+			// the package it names gets its extensions compared too (server check)
+			if(!$s['fpm']) {
+				$s['version'] = $h;
+				$pk = preg_replace('/^x-httpd-/', '', $hp);
+				$s['htaccess_pkg'] = preg_match('/^(ea|alt)-php\d{2,3}$/', $pk) ? $pk : 'ea-php'.str_replace('.', '', $h);
+			}
 		}
 		$v = $s['version'];
 		if($v === '') continue;
@@ -10576,6 +12073,373 @@ function transfer_sites($ssh, array $users) {
 		'system_default' => transfer_php_version($sys_default),
 		'local_versions' => array_column(php_versions(), 'version'),
 	];
+}
+
+/* ===================== Transfer tool: another Reqad server =====================
+   The old server can be another Reqad server: then it is read by
+   scripts/transfer/reqad_export.php, sent over ssh each time and run there by
+   that server's own PHP against its own code (so it needs no newer Reqad),
+   and the job runs scripts/transfer_reqad.php. Nothing is converted except
+   what belongs to the server (PHP versions, PHP binaries in cron jobs). */
+
+/* What the old server is: 'reqad', 'cpanel' or '' (neither). */
+function transfer_source($ssh) {
+	$out = trim(transfer_remote($ssh, 'if [ -f /usr/local/reqad/public_html/defines.php ] && [ -d /usr/local/reqad/app/functions ]; then echo reqad;'
+	                                 .' elif [ -d /usr/local/cpanel ] || command -v whmapi1 >/dev/null 2>&1; then echo cpanel; fi', '', 30));
+	return in_array($out, array('reqad', 'cpanel'), true) ? $out : '';
+}
+
+/* Run the exporter on the old server: its answer (array), or array(error). */
+function transfer_reqad_export($ssh, array $args, $timeout = 120) {
+	$code = @file_get_contents(_PATH.'/scripts/transfer/reqad_export.php');
+	if ($code === false)
+		return array('error' => _PATH.'/scripts/transfer/reqad_export.php is missing.');
+	foreach ($args as $a)
+		if (!preg_match('/^[A-Za-z0-9._-]{1,64}$/', (string)$a))
+			return array('error' => 'Invalid argument for the old server.');
+	$cmd = 'P=/opt/reqad/php-current/usr/bin/php; [ -x "$P" ] || P=$(command -v php); '
+	     . 'exec "$P" -c /etc/reqad/php-fpm/php.ini -d short_open_tag=1 -d memory_limit=1G -- '.implode(' ', array_map('escapeshellarg', $args));
+	$out = transfer_remote($ssh, $cmd, $code, $timeout);
+	$p = strrpos($out, "\n@@RQJSON ");
+	$j = $p !== false ? json_decode(trim(substr($out, $p + 10)), true) : null;
+	if (!is_array($j))
+		return array('error' => 'The old server did not answer'.(trim($out) !== '' ? ': '.mb_strimwidth(trim(preg_replace('/\s+/', ' ', strip_tags($out))), 0, 300, '...') : '.')
+		                        .' Is it a Reqad server, and is the SSH user root?');
+	return $j;
+}
+
+/* The accounts of the old server for the page's list (the same fields as
+   cPanel's), and what the server is. data: accounts, info. */
+function transfer_reqad_accounts($ssh) {
+	$info = transfer_reqad_export($ssh, array('info'), 120);
+	if (isset($info['error']))
+		return result_error($info['error']);
+	$ip4 = $ip6 = '';
+	foreach ((array)($info['ips'] ?? array()) as $ip) {
+		if ($ip4 === '' && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4))
+			$ip4 = $ip;
+		if ($ip6 === '' && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6))
+			$ip6 = $ip;
+	}
+	$out = array();
+	foreach ((array)($info['accounts'] ?? array()) as $a) {
+		$u = (string)($a['user'] ?? '');
+		$d = strtolower((string)($a['domain'] ?? ''));
+		if (!valid_username($u) || !valid_domain($d))
+			continue;
+		$mb = (float)($a['disk_mb'] ?? 0);
+		$out[] = array('user' => $u, 'domain' => $d, 'owner' => (string)($a['owner'] ?? ''), 'plan' => '',
+		               'ip' => $ip4, 'ipv6' => $ip6, 'suspended' => !empty($a['suspended']) ? 1 : 0,
+		               'diskused' => $mb >= 1024 ? round($mb / 1024, 1).'G' : (int)ceil($mb).'M',
+		               'is_reseller' => false, 'email' => filter_var((string)($a['contact'] ?? ''), FILTER_VALIDATE_EMAIL) ? (string)$a['contact'] : '');
+	}
+	unset($info['accounts']);
+	return result_ok('', array('accounts' => $out, 'info' => $info));
+}
+
+/* The sites of the old server's accounts $users with their PHP version, in
+   transfer_sites()'s form (aliases as 'parked'). */
+function transfer_reqad_sites($ssh, array $users) {
+	$r = transfer_reqad_export($ssh, array_merge(array('sites'), $users), 120);
+	if (isset($r['error']))
+		return array('error' => $r['error']);
+	$src_default = (string)($r['php'] ?? '');
+	$versions = $accounts = array();
+	foreach ((array)($r['accounts'] ?? array()) as $a) {
+		$u = (string)$a['user'];
+		if (!valid_username($u))
+			continue;
+		$sites = array();
+		$main_v = '';
+		foreach ((array)$a['sites'] as $s) {
+			$v = (string)$s['version'];
+			if ($s['type'] === 'main')
+				$main_v = $v;
+			$sites[] = array('user' => $u, 'domain' => (string)$s['domain'], 'type' => (string)$s['type'], 'docroot' => (string)$s['docroot'],
+			                 'package' => $v === 'off' ? 'no PHP' : ($v !== '' ? 'PHP '.$v : ''), 'version' => $v === 'off' ? '' : $v,
+			                 'source' => $s['handler'] === 'mod_php' ? 'mod_php' : '', 'fpm' => $s['handler'] === 'fpm', 'htaccess' => '');
+		}
+		foreach ((array)$a['aliases'] as $al)
+			$sites[] = array('user' => $u, 'domain' => (string)$al['alias'], 'type' => 'parked', 'docroot' => '/home/'.$u.'/public_html',
+			                 'package' => '', 'version' => '', 'source' => 'alias of '.$a['domain'], 'fpm' => false, 'htaccess' => '');
+		foreach ($sites as &$s) {
+			if ($s['version'] === '')
+				continue;
+			$v = $s['version'];
+			if (!isset($versions[$v])) {
+				$versions[$v] = transfer_php_local($v) + array('sites' => 0);
+				if ($versions[$v]['status'] !== 'installed')
+					$versions[$v]['instead'] = transfer_php_nearest($v);
+			}
+			$versions[$v]['sites']++;
+			$s['local'] = $versions[$v]['status'];
+		}
+		unset($s);
+		$accounts[] = array('user' => $u, 'domain' => (string)$a['domain'], 'sites' => $sites);
+	}
+	uksort($versions, function ($a, $b) { return version_compare($b, $a); });
+	return array('error' => '', 'accounts' => $accounts, 'versions' => $versions, 'system_default' => $src_default,
+	             'local_versions' => array_column(php_versions(), 'version'));
+}
+
+/* The check of the old Reqad server itself. $versions: the PHP versions its
+   sites use. array(items, ctx) - ctx goes back with each account's check. */
+function transfer_reqad_precheck_server($ssh, array $versions) {
+	global $ini;
+	$info = transfer_reqad_export($ssh, array('info'), 120);
+	if (isset($info['error']))
+		return array(array(transfer_item('Server', 'block', $info['error'])), array());
+	$items = array();
+	$items[] = transfer_item('Server', 'info', 'The old server: '.($info['hostname'] ?? '?').', Reqad '.(($info['reqad'] ?? '') !== '' ? $info['reqad'] : '(not from an rpm)'));
+
+	/* the web server sites face, there and here */
+	$there = (string)($info['front'] ?? '');
+	$here = web_front($ini);
+	$names = array('nginx' => 'nginx', 'httpd' => 'Apache');
+	if ($there === 'httpd' && $here !== 'httpd')
+		$items[] = transfer_item('Server', 'warn', 'The sites move from Apache to nginx',
+			'nginx does not read .htaccess files: their rewrite rules, access rules and php_value lines do nothing here. WordPress and most apps work without them; other rules have to be made again (redirects made in the panel come along).');
+	elseif ($there !== '' && $there !== $here)
+		$items[] = transfer_item('Server', 'info', 'The sites move from '.($names[$there] ?? $there).' to '.($names[$here] ?? $here),
+			'Apache reads the sites\' .htaccess files, which nginx did not: check the sites after the transfer.');
+	else
+		$items[] = transfer_item('Server', 'ok', 'The same web server on both: '.($names[$here] ?? $here).' ('.($info['template'] ?? '').' there, '.($ini['template'] ?? '').' here)');
+	if (($ini['email'] ?? '') != 1 && !empty($info['email']))
+		$items[] = transfer_item('Mail', 'warn', 'This server does not handle email', 'The accounts\' mailboxes, mail and mail settings are not taken.');
+
+	/* MySQL / MariaDB */
+	$rv = (string)($info['mysql'] ?? '');
+	$lv = trim((string)(mysql_rows('SELECT VERSION()')[0] ?? ''));
+	$items[] = transfer_item('Databases', 'ok', 'Database server: '.($rv ?: 'unknown').' there, '.($lv ?: 'unknown').' here');
+
+	/* PHP extensions of each version the sites use */
+	$want = array();
+	foreach ($versions as $v)
+		if (preg_match('/^\d\.\d{1,2}$/', (string)$v))
+			$want[$v] = true;
+	$mods = $want ? transfer_reqad_export($ssh, array_merge(array('phpm'), array_keys($want)), 120) : array('modules' => array());
+	foreach ((array)($mods['modules'] ?? array()) as $v => $list) {
+		$exts = transfer_php_exts((array)$list);
+		if (!$exts) {
+			$items[] = transfer_item('PHP', 'info', 'PHP '.$v.': could not list its extensions on the old server.');
+			continue;
+		}
+		$lv2 = $v;
+		$label = 'PHP '.$v;
+		if (!in_array($v, array_column(php_versions(), 'version'), true)) {
+			$lv2 = transfer_php_map()[$v] ?? '';
+			if ($lv2 === '') {
+				$items[] = transfer_item('PHP', 'warn', 'PHP '.$v.' is not installed here, so its extensions cannot be compared yet.',
+					'Install PHP '.$v.' in PHP Settings, or choose a version to use instead on the PHP versions step, then run the check again.');
+				continue;
+			}
+			$label = 'PHP '.$v.' (PHP '.$lv2.' here)';
+		}
+		$local = transfer_php_exts(explode("\n", (string)shell_exec('env -u PHP_INI_SCAN_DIR -u PHPRC '.escapeshellarg(cron_php_bin($lv2)).' -m 2>/dev/null')));
+		$missing = array_keys(array_diff_key($exts, $local));
+		sort($missing);
+		if ($missing)
+			$items = array_merge($items, transfer_php_missing_items($label, $lv2, $missing, 'the old server'));
+		else
+			$items[] = transfer_item('PHP', 'ok', $label.': every extension of the old server is loaded here too.');
+	}
+
+	/* POP3 message ids (see transfer_precheck_server()) */
+	$ru = transfer_uidl_norm((string)($info['pop3uidl'] ?? ''));
+	$lu = transfer_uidl_norm(shell_exec(transfer_uidl_cmd()));
+	if (!empty($info['email']) && ($ini['email'] ?? '') == 1) {
+		if ($ru === '' || $lu === '')
+			$items[] = transfer_item('Mail', 'warn', 'Could not compare the POP3 message ids (pop3_uidl_format) of the two servers',
+				'If they differ, POP3 programs that leave mail on the server download every message again after the move.');
+		elseif ($ru === $lu)
+			$items[] = transfer_item('Mail', 'ok', 'POP3 message ids: same format on both servers', 'pop3_uidl_format = '.$lu);
+		else
+			$items[] = transfer_item('Mail', 'warn', 'POP3 message ids are made differently here: POP3 programs would download every message again',
+				'The old server uses pop3_uidl_format = '.$info['pop3uidl'].', this server '.$lu.'. To keep the old ids, add the line below to /etc/dovecot/local.conf and reload Dovecot before the transfer.',
+				array('pop3_uidl_format = '.$info['pop3uidl']), true);
+	}
+
+	$free = (float)@disk_free_space('/home');
+	$items[] = transfer_item('Size', 'info', 'Free space here: '.transfer_bytes($free).' in /home');
+	$ips = array();
+	foreach ((array)($info['ips'] ?? array()) as $ip)
+		if (filter_var($ip, FILTER_VALIDATE_IP))
+			$ips[] = strtolower($ip);
+	$ns = array();
+	foreach ((array)($info['ns'] ?? array()) as $n)
+		if (valid_domain(strtolower(rtrim((string)$n, '.'))))
+			$ns[] = strtolower(rtrim((string)$n, '.'));
+	return array($items, array('ips' => $ips, 'ns' => $ns, 'free' => $free, 'scan' => 0, 'maxemail' => '', 'scan_for' => array(),
+	                           'hostname' => (string)($info['hostname'] ?? ''), 'php' => (string)($info['php'] ?? ''), 'front' => $there));
+}
+
+/* The check of one account of the old Reqad server ($ctx from
+   transfer_reqad_precheck_server()). Assumes it keeps its user name here. */
+function transfer_reqad_precheck_account($ssh, $user, array $ctx) {
+	global $db, $ini;
+	$f = transfer_reqad_export($ssh, array('account', $user), 300);
+	if (isset($f['error']))
+		return array(transfer_item('Account', 'block', $f['error']));
+	$items = array();
+
+	/* ---- name and domain here ---- */
+	$main = strtolower((string)$f['domain']);
+	if (!valid_username($user))
+		$items[] = transfer_item('Account', 'block', 'The user name '.$user.' is not allowed here');
+	elseif (account_get($db, $user))
+		$items[] = transfer_item('Account', 'warn', 'An account named '.$user.' exists here already', 'It is continued only when a transfer made it.');
+	else
+		$items[] = transfer_item('Account', 'ok', 'The user name '.$user.' is free here');
+	foreach ((array)$f['sites'] as $s) {
+		$o = account_get($db, '', $s['domain']);
+		$a = $o ? null : addon_domain_get($ini, $s['domain']);
+		$who = $o ? $o['user'] : ($a ? $a['user'] : '');
+		if ($who !== '' && $who !== $user)
+			$items[] = transfer_item('Account', $s['type'] === 'main' ? 'block' : 'warn', $s['domain'].' is already a site of the account '.$who.' here',
+				$s['type'] === 'main' ? 'The account cannot be made with it.' : 'That site is left out.');
+	}
+	if ($f['status'] !== 'active')
+		$items[] = transfer_item('Account', 'warn', 'The account is '.$f['status'].' on the old server', 'It is active here after the transfer.');
+	if ($f['shell'] === 'full' && !account_shell_full_allowed())
+		$items[] = transfer_item('Account', 'info', 'It has full shell access there; here it gets a jailed shell (root_access=0)');
+
+	/* ---- domains and DNS ---- */
+	$sites = array();
+	foreach ((array)$f['sites'] as $s)
+		$sites[] = array('domain' => $s['domain'], 'type' => $s['type']);
+	foreach ((array)$f['aliases'] as $al)
+		if (substr((string)$al['alias'], 0, 2) !== '*.')
+			$sites[] = array('domain' => (string)$al['alias'], 'type' => 'parked');
+	$items = array_merge($items, transfer_precheck_dns($sites, (array)($ctx['ips'] ?? array()), (array)($ctx['ns'] ?? array()), 'the old server'));
+
+	/* ---- what the transfer does not take ---- */
+	$nt = (array)($f['not_taken'] ?? array());
+	$l = array();
+	if (isset($nt['package']))
+		$l[] = 'Hosting package '.$nt['package'].' (Hosting Pro): the account gets this server\'s default'.(!empty(transfer_caps()['packages']) ? ' package' : ' limits');
+	if (isset($nt['deployments']))
+		$l[] = $nt['deployments'].' Git deployment(s): the files come along, set the deployment up again under Deployments';
+	if (isset($nt['apps']))
+		$l[] = $nt['apps'].' Node.js / Python app(s): set them up again under Deployments';
+	if (isset($nt['staging']))
+		$l[] = $nt['staging'].' WordPress staging copy / clone: it comes as an ordinary site';
+	if (isset($nt['ftp']))
+		$l[] = $nt['ftp'].' FTP account(s): make them again under Files > FTP accounts';
+	if (($f['owner'] ?? '') !== '' && $f['owner'] !== $user)
+		$l[] = 'It belongs to the reseller '.$f['owner'].' there; here it is the server admin\'s';
+	$items[] = $l ? transfer_item('Features', 'warn', 'Not taken by this transfer', 'Set these up by hand after the transfer if they are still needed.', $l)
+	              : transfer_item('Features', 'ok', 'Nothing the transfer leaves out is in use', 'Looked for: hosting package, Git deployments, apps, staging copies, FTP accounts, reseller.');
+
+	/* ---- mail ---- */
+	if ($f['mail']) {
+		$ml = array();
+		$nbox = $nfw = $nar = $nf = 0;
+		foreach ((array)$f['mail'] as $m) {
+			$nbox += count($m['mailboxes']);
+			$nfw += count($m['forwarders']);
+			$nar += count($m['autoresponders']);
+			$nf += count($m['filters']);
+			$ml[] = $m['domain'].': '.count($m['mailboxes']).' mailbox(es), '.transfer_bytes($m['bytes']).($m['remote'] ? ' - its mail is handled by another server' : '');
+			foreach ($m['forwarders'] as $fw)
+				if ($fw['pipes'] || $fw['other'])
+					$ml[] = $fw['email'].': forwards to a program or a hand-written target ('.implode(', ', array_merge(array_map(function ($p) { return '|'.$p; }, $fw['pipes']), $fw['other'])).') - only one program comes along, if it exists here';
+		}
+		if (($ini['email'] ?? '') != 1)
+			$items[] = transfer_item('Mail', 'warn', 'Mail is not taken: this server does not handle email', '', $ml);
+		else
+			$items[] = transfer_item('Mail', 'info', 'Mail: '.$nbox.' mailbox(es), '.$nfw.' forwarder(s), '.$nar.' autoresponder(s), '.$nf.' filter(s) for whole domains',
+				'Passwords, the mail, each mailbox\'s own filters, spam lists and DKIM keys come along.', $ml);
+	} else
+		$items[] = transfer_item('Mail', 'ok', 'No mail domains');
+	/* mailing lists: copied with the mail when they are on here and the old server can send them */
+	if (!empty($f['mailing_lists'])) {
+		$ll = array_map(function ($l) { return $l['address'].': '.$l['members'].' member(s)'.($l['held'] ? ', '.$l['held'].' held' : ''); }, (array)$f['mailing_lists']);
+		$why = function_exists('mailing_list_off_reason') ? mailing_list_off_reason() : 'this server has no mailing lists';
+		if (($ini['email'] ?? '') != 1)
+			$items[] = transfer_item('Mail', 'warn', 'Mailing lists are not taken: this server does not handle email', '', $ll);
+		elseif ($why !== '')
+			$items[] = transfer_item('Mail', 'warn', 'Mailing lists are not taken: they are off here', $why, $ll);
+		elseif (empty($f['mailing_list_export']))
+			$items[] = transfer_item('Mail', 'warn', 'Mailing lists are not taken: the old server\'s Reqad cannot send them yet', 'Update Reqad there first.', $ll);
+		else
+			$items[] = transfer_item('Mail', 'info', 'Mailing lists: '.count($ll), 'Settings, members, sender lists, held messages and the archive come along with the mail.', $ll);
+	}
+
+	/* ---- PHP ---- */
+	$pl = array();
+	$worst = 'ok';
+	$fpm_only = php_mode() !== 'modphp';
+	foreach ((array)$f['sites'] as $s) {
+		$v = (string)$s['version'];
+		if ($v === 'off') {
+			$pl[] = $s['domain'].': no PHP';
+			continue;
+		}
+		$line = $s['domain'].': PHP '.$v.($s['handler'] === 'mod_php' ? ' (mod_php)' : '');
+		if (transfer_php_local($v)['status'] !== 'installed') {
+			$line .= ' - not installed here, gets PHP '.transfer_php_nearest($v);
+			$worst = 'warn';
+		}
+		if ($s['handler'] === 'mod_php' && ($fpm_only || $v !== ($ini['php'] ?? ''))) {
+			$line .= ' - runs with PHP-FPM here: php_value / php_flag lines in its .htaccess do nothing'.(web_php_server() === 'httpd' ? ' and make Apache answer error 500' : '');
+			$worst = 'warn';
+		}
+		foreach ((array)($f['php_settings'][$s['domain']] ?? array()) as $k => $x)
+			$line .= "\n    $k = $x";
+		$pl[] = $line;
+	}
+	$items[] = transfer_item('PHP', $worst, 'PHP of the sites', $worst === 'warn' ? 'Choose the versions to use on the PHP versions step; check the sites after the transfer.' : 'Their PHP settings come along.', $pl, true);
+
+	/* ---- databases ---- */
+	$dbs = array_column((array)$f['databases'], 'name');
+	$dbusers = array_column((array)$f['dbusers'], 'user');
+	list($dbitems, $db_bytes) = transfer_precheck_databases($ssh, $dbs, $dbusers);
+	$items = array_merge($items, $dbitems);
+	$rl = array();
+	foreach ((array)$f['dbusers'] as $x)
+		foreach ((array)$x['remote'] as $rg)
+			$rl[] = $x['user'].' to '.$rg['database'].' from '.$rg['host'];
+	if ($rl)
+		$items[] = transfer_item('Databases', 'info', 'Remote access: '.count($rl), 'Given here too (the firewall is opened for these addresses).', $rl);
+
+	/* ---- cron jobs ---- */
+	$jobs = cron_parse((string)$f['cron'])[1];
+	if ($jobs) {
+		$cl = array();
+		$notes = array();
+		foreach ($jobs as $j) {
+			$cl[] = ($j['on'] ? '' : '[paused] ').$j['schedule'].' '.$j['command'];
+			if (preg_match_all('#/opt/remi/php(\d)(\d+)/root/usr/bin/php#', $j['command'], $m, PREG_SET_ORDER))
+				foreach ($m as $x)
+					if (transfer_php_local($x[1].'.'.$x[2])['status'] !== 'installed')
+						$notes[$x[1].'.'.$x[2]] = 'PHP '.$x[1].'.'.$x[2].' is not installed here: its jobs run with PHP '.transfer_php_nearest($x[1].'.'.$x[2]);
+		}
+		$items[] = transfer_item('Cron jobs', $notes ? 'warn' : 'ok', 'Cron jobs: '.count($jobs), trim('They come as they are, with this server\'s PHP binaries. '.implode('. ', $notes)), $cl, true);
+	} else
+		$items[] = transfer_item('Cron jobs', 'ok', 'No cron jobs');
+
+	/* ---- size ---- */
+	$b = (array)$f['bytes'];
+	$total = (float)($b['home'] ?? 0) + $db_bytes;
+	$free = (float)($ctx['free'] ?? 0);
+	$items[] = transfer_item('Size', $free && $total > $free * 0.8 ? 'block' : 'info',
+		'Size: '.transfer_bytes($total).($free && $total > $free * 0.8 ? ' - more than this server can take' : ''), '',
+		array('home folder: '.transfer_bytes($b['home'] ?? 0), 'of it mail: '.transfer_bytes($b['mail'] ?? 0), 'databases: '.transfer_bytes($db_bytes)));
+
+	/* ---- certificates ---- */
+	$cl = array();
+	$bought = 0;
+	$kinds = array('free' => 'free', 'bought' => 'BOUGHT', 'self' => 'self-signed (not taken)', 'expired' => 'expired (not taken)');
+	foreach ((array)$f['certs'] as $d => $c) {
+		$cl[] = $d.': '.($kinds[$c['kind']] ?? $c['kind']).($c['issuer'] !== '' ? ', '.$c['issuer'] : '').', until '.date('Y-m-d', (int)$c['until']);
+		if ($c['kind'] === 'bought')
+			$bought++;
+	}
+	if ($cl)
+		$items[] = transfer_item('Certificates', $bought ? 'warn' : 'ok', $bought ? $bought.' bought certificate'.($bought === 1 ? '' : 's') : 'Certificates',
+			'Valid ones are copied with the sites. Free ones are replaced with Let\'s Encrypt here when fewer than '.ssl_renew_days().' days are left and the site points here'
+			.($bought ? '; a bought one has to be renewed where it was bought.' : '.'), $cl);
+	return $items;
 }
 
 /* ---- Certificates brought from another server ---------------------------------
@@ -10650,14 +12514,17 @@ function ssl_custom_install($domain, $cert, $key, $reload = true) {
    cPanel's folders (session.save_path = /var/cpanel/php/sessions/ea-php74
    written by its MultiPHP INI Editor...) in every .user.ini and the php_*
    lines of every .htaccess, and .htaccess Options Apache refuses here
-   (FollowSymLinks -> SymLinksIfOwnerMatch...), read AS the account (fm-helper
-   verb cpini). $fix changes those lines, the
+   (FollowSymLinks -> SymLinksIfOwnerMatch...), and with PHP-FPM the bare
+   php_value / php_flag lines of a .htaccess (moved to .user.ini), read AS the
+   account (fm-helper verb cpini). $fix changes those lines, the
    file as it was kept beside it as <name>.from-cpanel. data: files = list of
    {path, lines, fixed, error}, complete = false when the home was too big to
    look at whole. Used by the transfer after the files and by
    `reqad transfer cpanel-files`. */
 function transfer_cpanel_paths($user, $fix = false) {
-	$r = files_run($user, array('verb' => 'cpini', 'roots' => array(''), 'fix' => (bool)$fix), null, null, 600);
+	/* PHP-FPM sites: no Apache here reads php_value, so a bare one in a
+	   .htaccess is error 500 - its setting moves to the folder's .user.ini */
+	$r = files_run($user, array('verb' => 'cpini', 'roots' => array(''), 'fix' => (bool)$fix, 'fpm' => php_mode() === 'fpm'), null, null, 600);
 	if (empty($r['ok']))
 		return result_error('Its PHP settings could not be checked: '.str_replace('{reason}', (string)($r['args']['reason'] ?? ''), (string)($r['error'] ?? 'no answer')));
 	return result_ok('', array('files' => (array)($r['files'] ?? array()), 'complete' => !empty($r['complete'])));
@@ -10675,13 +12542,16 @@ function transfer_job_valid_id($id) {
 	return preg_match('/^[a-f0-9]{16}$/', (string)$id) === 1;
 }
 
-/* What the transfer can bring, all on unless the page says otherwise */
-function transfer_job_parts() {
+/* What the transfer can bring, all on unless the page says otherwise.
+   $source: cpanel | reqad (a Reqad server's packages are not taken yet). */
+function transfer_job_parts($source = 'cpanel') {
 	$parts = array('files' => 'Files', 'databases' => 'Databases', 'mail' => 'Email (mailboxes, mail, forwarders, filters, autoresponders, spam lists, DKIM)',
 	               'cron' => 'Cron jobs', 'ssl' => 'Certificates');
 	$caps = transfer_caps();
-	if (!empty($caps['packages']) || !empty($caps['resellers']))
+	if ($source === 'cpanel' && (!empty($caps['packages']) || !empty($caps['resellers'])))
 		$parts['packages'] = !empty($caps['resellers']) ? 'Hosting packages and resellers (its privileges and packages, who owns which account)' : 'Hosting packages';
+	if ($source === 'cpanel' && !empty($caps['ftp']))
+		$parts['ftp'] = 'FTP accounts (with their passwords)';
 	return $parts;
 }
 
@@ -10718,14 +12588,18 @@ function transfer_job_latest() {
 }
 
 /*
- * Start a transfer. $conn: server, port, ruser. $accounts: rows from the
- * account list (user, domain, diskused); each keeps its user name here.
- * $parts: transfer_job_parts() keys to take. data: id.
+ * Start a transfer. $conn: server, port, ruser, source (cpanel | reqad: the
+ * kind of the old server). $accounts: rows from the account list (user,
+ * domain, diskused); each keeps its user name here. $parts:
+ * transfer_job_parts() keys to take. data: id.
  */
 function transfer_job_start(array $conn, array $accounts, array $parts, array $php_map = array()) {
 	$ssh = transfer_ssh((string)($conn['server'] ?? ''), (int)($conn['port'] ?? 22), (string)($conn['ruser'] ?? ''), $err);
 	if ($err !== '')
 		return result_error($err);
+	$source = (string)($conn['source'] ?? 'cpanel');
+	if (!in_array($source, array('cpanel', 'reqad'), true))
+		return result_error('Unknown kind of server.');
 	$list = array();
 	foreach ($accounts as $a) {
 		$u = (string)($a['user'] ?? '');
@@ -10733,6 +12607,13 @@ function transfer_job_start(array $conn, array $accounts, array $parts, array $p
 			return result_error("$u cannot be an account name here (2-16 lowercase letters and digits, starting with a letter).");
 		$list[$u] = array('user' => $u, 'domain' => strtolower((string)($a['domain'] ?? '')),
 		                  'diskused' => preg_match('/^[0-9.]+[KMGT]?$/i', (string)($a['diskused'] ?? '')) ? (string)$a['diskused'] : '');
+		/* its parked domains to make sites of their own (for their mail) */
+		$pa = array();
+		foreach ((array)($a['park_addon'] ?? array()) as $d)
+			if (is_string($d) && valid_domain(strtolower($d)))
+				$pa[] = strtolower($d);
+		if ($pa)
+			$list[$u]['park_addon'] = array_values(array_unique($pa));
 		/* a reseller on cPanel, and the address its sign-in codes go to here */
 		if (!empty($a['reseller'])) {
 			$e = strtolower(trim((string)($a['reseller_email'] ?? '')));
@@ -10744,8 +12625,19 @@ function transfer_job_start(array $conn, array $accounts, array $parts, array $p
 	}
 	if (!$list)
 		return result_error('Choose at least one account.');
+	/* cPanel's own list of resellers: they are transferred first (tr_run()),
+	   so their accounts can be given to them as they come - whatever the
+	   browser sent (its flag once got lost, and the accounts stayed the admin's) */
+	if ($source === 'cpanel') {
+		list($rsl) = transfer_whmapi($ssh, array('listresellers'));
+		foreach ((array)($rsl['reseller'] ?? array()) as $u)
+			if (is_string($u) && isset($list[$u]) && empty($list[$u]['reseller'])) {
+				$list[$u]['reseller'] = true;
+				$list[$u]['reseller_email'] = '';
+			}
+	}
 	$take = array();
-	foreach (transfer_job_parts() as $k => $label)
+	foreach (transfer_job_parts($source) as $k => $label)
 		$take[$k] = in_array($k, $parts, true);
 	if (!array_filter($take))
 		return result_error('Choose at least one thing to transfer.');
@@ -10761,7 +12653,8 @@ function transfer_job_launch(array $conn, array $accounts, array $take, array $p
 	$dir = transfer_job_dir();
 	if (!is_dir($dir))
 		@mkdir($dir, 0750, true);
-	$job = array('id' => $id, 'server' => (string)$conn['server'], 'port' => (int)$conn['port'], 'ruser' => (string)$conn['ruser'],
+	$source = ($conn['source'] ?? '') === 'reqad' ? 'reqad' : 'cpanel';
+	$job = array('id' => $id, 'server' => (string)$conn['server'], 'port' => (int)$conn['port'], 'ruser' => (string)$conn['ruser'], 'source' => $source,
 	             'accounts' => $accounts, 'parts' => $take, 'php_map' => $php_map, 'created' => time(), 'by' => function_exists('auth_user') ? (string)auth_user() : '');
 	if ($zones)
 		$job['zones'] = $zones;
@@ -10769,13 +12662,13 @@ function transfer_job_launch(array $conn, array $accounts, array $take, array $p
 		return result_error("Could not write the job file in $dir.");
 	@chmod(transfer_job_file($id), 0640);
 	$users = array_column($accounts, 'user');
-	$what = $accounts ? 'transfer of '.count($accounts).' cPanel account(s)' : 'copy of '.count($zones).' DNS zone(s)';
+	$what = $accounts ? 'transfer of '.count($accounts).($source === 'reqad' ? ' account(s)' : ' cPanel account(s)') : 'copy of '.count($zones).' DNS zone(s)';
 	$cmd = server_sudo().'systemd-run --quiet --collect --unit='.escapeshellarg('reqad-transfer-'.$id)
 	     .' --description='.escapeshellarg('Reqad '.$what.' from '.$job['server'])
 	     .' -p Nice=5 -p IOSchedulingClass=best-effort -p IOSchedulingPriority=6'
-	     .' -- /opt/reqad/php-current/usr/bin/php -c /etc/reqad/php-fpm/php.ini '._PATH.'/scripts/transfer_cpanel.php --job='.$id.' 2>&1';
+	     .' -- /opt/reqad/php-current/usr/bin/php -c /etc/reqad/php-fpm/php.ini '._PATH.'/scripts/'.($source === 'reqad' ? 'transfer_reqad.php' : 'transfer_cpanel.php').' --job='.$id.' 2>&1';
 	if ($accounts)
-		transfer_job_log($id, 'Transfer from '.$job['server'].' asked by '.transfer_actor().': '.implode(', ', $users)
+		transfer_job_log($id, 'Transfer from '.$job['server'].($source === 'reqad' ? ' (a Reqad server)' : '').' asked by '.transfer_actor().': '.implode(', ', $users)
 		                    .'. Parts: '.implode(', ', array_keys(array_filter($take))).($php_map ? '. PHP versions replaced: '
 		                    .implode(', ', array_map(function ($f, $t) { return "$f -> $t"; }, array_keys($php_map), $php_map)) : '').'.');
 	if ($zones)
@@ -10927,7 +12820,7 @@ function transfer_job_status($id, array $offsets = array()) {
 	$status = (string)($state['status'] ?? 'queued');
 	if (!$active && in_array($status, array('queued', 'running'), true))
 		$status = 'stopped';
-	return result_ok('', array('id' => $id, 'server' => $job['server'], 'parts' => $job['parts'], 'created' => $job['created'],
+	return result_ok('', array('id' => $id, 'server' => $job['server'], 'source' => (string)($job['source'] ?? 'cpanel'), 'parts' => $job['parts'], 'created' => $job['created'],
 	                           'by' => (string)($job['by'] ?? ''), 'ips' => is_file(transfer_job_file($id, 'ips')),
 	                           'joblog' => (string)@file_get_contents(transfer_job_file($id, 'log'), false, null, 0, 65536),
 	                           'status' => $status, 'active' => $active, 'accounts' => $accounts, 'zones' => count($job['zones'] ?? array())));
@@ -11005,7 +12898,7 @@ function transfer_job_list() {
 				$n[$s]++;
 			$n['warnings'] += (int)($a['warnings'] ?? 0);
 		}
-		$out[] = array('id' => $m[1], 'server' => (string)$job['server'], 'created' => (int)$job['created'],
+		$out[] = array('id' => $m[1], 'server' => (string)$job['server'], 'source' => (string)($job['source'] ?? 'cpanel'), 'created' => (int)$job['created'],
 		               'finished' => (int)($st['finished'] ?? 0), 'by' => (string)($job['by'] ?? ''), 'status' => $status, 'active' => $active,
 		               'accounts' => count($job['accounts']), 'users' => array_column($job['accounts'], 'user'),
 		               'done' => $n['done'], 'warn' => $n['warn'], 'failed' => $n['failed'], 'warnings' => $n['warnings'],
@@ -11334,4 +13227,213 @@ function transfer_ip_restore_log($bytes = 65536) {
 		return '';
 	$t = (string)@file_get_contents($f, false, null, max(0, $size - $bytes));
 	return $size > $bytes ? substr($t, strpos($t, "\n") + 1) : $t;
+}
+
+/* ===========================================================================
+   Server load in the page header + the Processes page (/processes/)
+   =========================================================================== */
+
+/* The load box next to the logo (setting header-load, on by default) */
+function header_load_on() {
+	/* ajax.php read every setting already; some pages reuse $db as a loop
+	   variable before the header is drawn */
+	if (isset($GLOBALS['settings']) && is_array($GLOBALS['settings']))
+		return ($GLOBALS['settings']['header-load'] ?? '1') !== '0';
+	return !(($GLOBALS['db'] ?? null) instanceof SQLite3) || setting_get('header-load', '1') !== '0';
+}
+
+/*
+ * Load averages (1, 5, 15 minutes) with the CPU count, how busy that is
+ * ('ok', 'busy' = at least one waiting task a CPU, 'high' = twice that) and
+ * which way it goes: 'up' / 'down' when the last minute differs clearly from
+ * the last 15, '' when it is about the same.
+ */
+function server_load() {
+	$l = @sys_getloadavg() ?: array(0, 0, 0);
+	$cores = resources_cores();
+	$d = $l[0] - $l[2];
+	$trend = abs($d) >= max(0.25, $l[2] * 0.25) ? ($d > 0 ? 'up' : 'down') : '';
+	$level = $l[0] >= 2 * $cores ? 'high' : ($l[0] >= $cores ? 'busy' : 'ok');
+	return array('load' => array(round($l[0], 2), round($l[1], 2), round($l[2], 2)),
+	             'cores' => $cores, 'trend' => $trend, 'level' => $level);
+}
+
+/* "0.31" - two decimals, like uptime prints them */
+function server_load_fmt($v) {
+	return number_format((float)$v, 2, '.', '');
+}
+
+/*
+ * Every process: pid, start (clock ticks after boot: with the pid it names
+ * one process, so a Stop never hits a new process that got the same pid),
+ * ticks (utime + stime), owner uid, nice, state, parent, threads, RSS kB,
+ * command. $full = false reads only what the CPU sample needs.
+ * The panel sees every process through /proc's hidepid group (reqadproc).
+ */
+function processes_scan($full = true) {
+	$out = array();
+	$dh = @opendir('/proc');
+	if (!$dh)
+		return $out;
+	while (($e = readdir($dh)) !== false) {
+		if (!ctype_digit($e))
+			continue;
+		$st = @file_get_contents("/proc/$e/stat");
+		if (!$st || ($p = strrpos($st, ')')) === false)
+			continue;
+		$f = explode(' ', substr($st, $p + 2));          // f[0] = field 3 (state)
+		$key = $e.':'.($f[19] ?? 0);
+		$ticks = (int)($f[11] ?? 0) + (int)($f[12] ?? 0);
+		if (!$full) {
+			$out[$key] = $ticks;
+			continue;
+		}
+		$comm = substr($st, strpos($st, '(') + 1, $p - strpos($st, '(') - 1);
+		$uid = 0;
+		$rss = 0;
+		foreach (explode("\n", (string)@file_get_contents("/proc/$e/status")) as $l) {
+			if (strncmp($l, 'Uid:', 4) === 0)
+				$uid = (int)(preg_split('/\s+/', trim(substr($l, 4)))[1] ?? 0);   // effective
+			elseif (strncmp($l, 'VmRSS:', 6) === 0)
+				$rss = (int)preg_replace('/\D/', '', $l);
+		}
+		$kthread = ((int)($f[6] ?? 0) & 0x00200000) !== 0;   // PF_KTHREAD
+		$cmd = $kthread ? '' : trim(str_replace("\0", ' ', (string)@file_get_contents("/proc/$e/cmdline", false, null, 0, 2048)));
+		$out[$key] = array('pid' => (int)$e, 'start' => (int)($f[19] ?? 0), 'ticks' => $ticks, 'uid' => $uid,
+			'state' => (string)($f[0] ?? ''), 'ppid' => (int)($f[1] ?? 0), 'ni' => (int)($f[16] ?? 0),
+			'threads' => (int)($f[17] ?? 1), 'rss' => $rss, 'kthread' => $kthread,
+			'cmd' => $cmd !== '' ? $cmd : '['.$comm.']');
+	}
+	closedir($dh);
+	return $out;
+}
+
+/* Memory and swap of the server in kB: total, in use (total - available) */
+function processes_meminfo() {
+	$m = array();
+	foreach (@file('/proc/meminfo') ?: array() as $l)
+		if (preg_match('/^(MemTotal|MemAvailable|SwapTotal|SwapFree):\s+(\d+)/', $l, $x))
+			$m[$x[1]] = (int)$x[2];
+	$tot = $m['MemTotal'] ?? 0;
+	return array('total' => $tot, 'used' => max(0, $tot - ($m['MemAvailable'] ?? 0)),
+	             'swap' => $m['SwapTotal'] ?? 0, 'swap_used' => max(0, ($m['SwapTotal'] ?? 0) - ($m['SwapFree'] ?? 0)));
+}
+
+/*
+ * What runs now, for the Processes page. CPU is measured over the time since
+ * the previous look (any panel tab: the counters are kept in
+ * log/processes.sample, 1-60 s old), else over half a second now, like top:
+ * 100% = one CPU. Memory % = resident memory of the server's RAM.
+ */
+function processes_list() {
+	$file = _PATH.'/log/processes.sample';
+	$prev = json_decode((string)@file_get_contents($file), true);
+	$now = microtime(true);
+	$age = is_array($prev) ? $now - (float)($prev['t'] ?? 0) : -1;
+	if ($age < 1 || $age > 60) {
+		$prev = array('t' => $now, 'cpu' => resources_cpu_jiffies(), 'p' => processes_scan(false));
+		usleep(500000);
+		$now = microtime(true);
+	}
+	$cpu = resources_cpu_jiffies();
+	$procs = processes_scan(true);
+	$dt = max(0.1, $now - (float)$prev['t']);
+
+	$sample = array('t' => $now, 'cpu' => $cpu, 'p' => array());
+	foreach ($procs as $k => $p)
+		$sample['p'][$k] = $p['ticks'];
+	$tmp = $file.'.'.getmypid();
+	if (@file_put_contents($tmp, json_encode($sample)) !== false)
+		@rename($tmp, $file);
+
+	$mem = processes_meminfo();
+	$accounts = resources_accounts();                     // uid => hosting account
+	$hz = defined('RES_HZ') ? RES_HZ : 100;
+	$up = resources_uptime();
+	$names = array();
+	$rows = array();
+	$running = 0;
+	$threads = 0;
+	foreach ($procs as $k => $p) {
+		$was = $prev['p'][$k] ?? null;
+		$started = $up - $p['start'] / $hz;
+		/* a process that started during the sample: its whole life */
+		$c = $was !== null ? max(0, $p['ticks'] - $was) / $hz / $dt * 100
+		                   : ($started > 0 ? $p['ticks'] / $hz / max($started, 0.01) * 100 : 0);
+		$threads += $p['threads'];
+		if ($p['state'] === 'R')
+			$running++;
+		/* idle kernel threads are hundreds of rows of noise */
+		if ($p['kthread'] && $c < 0.05)
+			continue;
+		if (!isset($names[$p['uid']])) {
+			$pw = function_exists('posix_getpwuid') ? posix_getpwuid($p['uid']) : false;
+			$names[$p['uid']] = $pw ? $pw['name'] : (string)$p['uid'];
+		}
+		$rows[] = array('pid' => $p['pid'], 'start' => (string)$p['start'], 'user' => $names[$p['uid']],
+			'acct' => isset($accounts[$p['uid']]), 'ni' => $p['ni'], 'state' => $p['state'], 'ppid' => $p['ppid'],
+			'threads' => $p['threads'], 'cpu' => round(min($c, 100 * resources_cores()), 1),
+			'mem' => $mem['total'] ? round($p['rss'] / $mem['total'] * 100, 2) : 0, 'rss' => $p['rss'],
+			'age' => (int)max(0, round($started)), 'kthread' => $p['kthread'], 'cmd' => mb_substr($p['cmd'], 0, 1000));
+	}
+	usort($rows, function ($a, $b) { return $b['cpu'] <=> $a['cpu'] ?: $b['mem'] <=> $a['mem']; });
+
+	$busy = $cpu[0] - (int)$prev['cpu'][0];
+	$tot = $cpu[1] - (int)$prev['cpu'][1];
+	return array('at' => time(), 'interval' => round($dt, 1), 'load' => server_load(),
+		'cpu' => $tot > 0 ? round(max(0, $busy) / $tot * 100, 1) : 0,
+		'mem' => $mem, 'count' => count($procs), 'running' => $running, 'threads' => $threads,
+		'uptime' => (int)$up, 'self' => array(getmypid(), (int)posix_getppid()), 'procs' => $rows);
+}
+
+/* Run scripts/process_stop.sh as root. "term N" / "kill N" / "gone 0". */
+function processes_stop_run(array $args) {
+	$cmd = 'sudo -n '.escapeshellarg(_PATH.'/scripts/process_stop.sh');
+	foreach ($args as $a)
+		$cmd .= ' '.escapeshellarg((string)$a);
+	$out = array();
+	exec($cmd.' 2>&1', $out, $rc);
+	return array($rc, trim(implode("\n", $out)));
+}
+
+/* Stop one process: TERM, then KILL when it is still there after 5 seconds.
+   Matched by pid + start time. Kernel threads and the panel's own PHP are
+   refused. */
+function process_stop($pid, $start) {
+	$pid = (int)$pid;
+	$start = (string)$start;
+	if ($pid < 2 || !ctype_digit($start))
+		return result_error('Give the process number and its start time.');
+	if ($pid === getmypid() || $pid === (int)posix_getppid())
+		return result_error('That is the panel itself, answering this page.');
+	$st = (string)@file_get_contents("/proc/$pid/stat");
+	if ($st === '' || ($p = strrpos($st, ')')) === false || (explode(' ', substr($st, $p + 2))[19] ?? '') !== $start)
+		return result_ok("Process $pid had already ended.", array('how' => 'gone'));
+	$cmd = trim(str_replace("\0", ' ', (string)@file_get_contents("/proc/$pid/cmdline", false, null, 0, 200)));
+	list($rc, $out) = processes_stop_run(array($pid, $start));
+	if ($rc !== 0)
+		return result_error($out !== '' ? $out : "Process $pid could not be stopped.");
+	$how = strtok($out, ' ');
+	route_log("processes: stopped process $pid".($cmd !== '' ? " ($cmd)" : '').", $how");
+	return result_ok($how === 'gone' ? "Process $pid had already ended."
+		: ($how === 'kill' ? "Process $pid was ended (it did not stop by itself within 5 seconds)." : "Process $pid stopped."),
+		array('how' => $how));
+}
+
+/* Stop every process of a hosting account (its sites' PHP workers come back
+   by themselves, started by the PHP-FPM master) */
+function processes_stop_user($user) {
+	$user = (string)$user;
+	if (!valid_username($user) || !in_array($user, resources_accounts(), true))
+		return result_error('Only the processes of a hosting account can be stopped all at once.');
+	list($rc, $out) = processes_stop_run(array('--user', $user));
+	if ($rc !== 0)
+		return result_error($out !== '' ? $out : "The processes of $user could not be stopped.");
+	list($how, $n) = array_pad(explode(' ', $out, 2), 2, '0');
+	$n = (int)$n;
+	route_log("processes: stopped all $n processes of $user, $how");
+	if ($how === 'gone' || $n === 0)
+		return result_ok("$user had no processes running.", array('how' => 'gone'));
+	return result_ok("$n process".($n === 1 ? '' : 'es')." of $user stopped".($how === 'kill' ? ' (some only with KILL, after 5 seconds).' : '.'),
+		array('how' => $how, 'n' => $n));
 }

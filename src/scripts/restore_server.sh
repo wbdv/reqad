@@ -477,7 +477,7 @@ if [ "${SYSMODE}" != none ] && [ "${DRY}" -eq 0 ]; then
 	systemctl daemon-reload 2>/dev/null
 	RESTARTED=()
 	for s in mariadb mysqld named pdns exim dovecot nginx httpd reqad-php-fpm \
-	         php-fpm php74-php-fpm php82-php-fpm php83-php-fpm php84-php-fpm php85-php-fpm; do
+	         php-fpm php74-php-fpm php82-php-fpm php83-php-fpm php84-php-fpm php85-php-fpm php86-php-fpm; do
 		systemctl list-unit-files "${s}.service" >/dev/null 2>&1 || continue
 		systemctl is-enabled "${s}" >/dev/null 2>&1 || continue
 		systemctl restart "${s}" >/dev/null 2>&1 && RESTARTED+=( "${s}" ) || log "note: ${s} did not restart"

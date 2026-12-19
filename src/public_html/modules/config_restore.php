@@ -1,11 +1,11 @@
 <?php
 /* Restore a previous version of an account's config from the version history.
-   POST: user, file ('nginx'|'fpm'), version (backup id — a bare basename).
+   POST: user, file ('nginx' | 'fpm' | an add-on's key), version (backup id — a bare basename).
    The backup content is validated and promoted through the same write path as a
    normal save, so restoring also snapshots the current version first. */
 
 $acct_user = preg_replace('/[^a-z0-9]/', '', trim($_POST['user'] ?? ''));
-$which     = (($_POST['file'] ?? '') === 'fpm') ? 'fpm' : 'nginx';   // enum whitelist
+$which     = account_config_which($_POST['file'] ?? '');   // nginx | fpm | an add-on's key
 $version   = (string)($_POST['version'] ?? '');
 
 $errmsg = '';
@@ -42,7 +42,7 @@ if($errmsg === '') {
 	else                   $successmsg = 'Restored: '.$r['success'];
 }
 
-$msg_base = $_SERVER['REQUEST_SCHEME'].'://'.$_SERVER['HTTP_HOST'].'/account/'.$acct_user.'/?tab=config';
+$msg_base = $_SERVER['REQUEST_SCHEME'].'://'.$_SERVER['HTTP_HOST'].'/account/'.$acct_user.'/?tab=config'.($which !== 'nginx' ? '&cfg='.$which : '');   // back on the file saved
 if($errmsg !== '')
 	msg_redirect($msg_base, $errmsg, 'error');
 else

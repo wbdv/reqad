@@ -89,12 +89,36 @@ function auth_setting($name, $default = '') {
     return ($row && $row['value'] !== null) ? (string)$row['value'] : $default;
 }
 
-/* The tables exist (migration 1037 applied). */
+/*
+ * The tables exist (migration 1037 applied). A query that FAILS (database
+ * locked past the busy timeout, I/O error - e.g. while a VM backup freezes
+ * the filesystem) is not "missing": it returns false without caching, and
+ * auth_db_busy() then says so, so the login page can tell the two apart.
+ * querySingle() answers NULL for no row and false only on an error.
+ */
 function auth_ready() {
     static $ok = null;
-    if ($ok === null)
-        $ok = (bool)auth_db()->querySingle("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_sessions'");
+    if ($ok === null) {
+        $r = auth_db()->querySingle("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_sessions'");
+        if ($r === false) {
+            $GLOBALS['auth_db_busy'] = true;
+            return false;
+        }
+        $GLOBALS['auth_db_busy'] = false;
+        $ok = (bool)$r;
+    }
     return $ok;
+}
+
+/* The last auth_ready() check failed on a database error, not on missing tables. */
+function auth_db_busy() {
+    return !empty($GLOBALS['auth_db_busy']);
+}
+
+function auth_not_ready_message() {
+    return auth_db_busy()
+        ? 'The panel database is busy or cannot be read right now (a server backup or snapshot may be running). Please try again in a minute.'
+        : 'The login tables are missing - run the Reqad update (database 1037).';
 }
 
 function auth_web_enabled() {
@@ -590,7 +614,44 @@ function auth_email_code_state(array $p) {
     return 'active';
 }
 
-/* Email the admin after each login from a new device. */
+/*
+ * Each admin has its own address (auth_principals.email) and its own
+ * confirmation: email_verified (db 1058) is the address a code sent to it was
+ * entered for, so the address is confirmed while the two are equal.
+ * auth_email_confirmed($p) = that confirmed address, '' = none.
+ */
+function auth_email_confirmed(array $p) {
+    if (array_key_exists('email_verified', $p))
+        return (string)$p['email_verified'];
+    return auth_setting('auth-email-verified', '');     // before db 1058: one for all
+}
+
+function auth_email_is_confirmed(array $p) {
+    return $p['email'] !== '' && auth_email_confirmed($p) === $p['email'];
+}
+
+function auth_email_has_column() {
+    static $has = null;
+    if ($has === null)
+        $has = (int)auth_db()->querySingle("SELECT COUNT(*) FROM pragma_table_info('auth_principals') WHERE name = 'email_verified'") > 0;
+    return $has;
+}
+
+/* Set the address of principal $id; $confirmed: a code sent there was entered. */
+function auth_email_set($id, $email, $confirmed = false) {
+    auth_q('UPDATE auth_principals SET email = :e WHERE id = :id', array('e' => (string)$email, 'id' => (int)$id));
+    if ($confirmed)
+        auth_email_confirm($id, $email);
+}
+
+function auth_email_confirm($id, $email) {
+    if (auth_email_has_column())
+        auth_q('UPDATE auth_principals SET email_verified = :e WHERE id = :id', array('e' => (string)$email, 'id' => (int)$id));
+    else
+        auth_setting_put('auth-email-verified', (string)$email);
+}
+
+/* Email the admin after each login from a new device (each at its own address). */
 function auth_login_alert_on() {
     return auth_setting('auth-login-alert', '0') === '1';
 }

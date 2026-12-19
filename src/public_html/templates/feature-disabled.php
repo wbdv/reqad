@@ -4,6 +4,7 @@
 	$feature_labels = array(
 		'email'       => 'Email',
 		'wptoolkit'   => 'WordPress Toolkit',
+		'app_installer' => 'App Installer',
 		'backup'      => 'Backup',
 		'backupdb'    => 'Database Backup',
 		'terminal'    => 'Terminal',

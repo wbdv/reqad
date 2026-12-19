@@ -12,12 +12,20 @@ if(!is_file(__DIR__.'/../db/reqad.db')) {
 	exit;
 }
 
-if(isset($argv) && count($argv)>1) {
-	$argp = explode('=', $argv[1]);
+$only_user = '';
+foreach (array_slice(isset($argv) ? $argv : array(), 1) as $arg) {
+	$argp = explode('=', $arg, 2);
 	if($argp[0]=='--help') {
 		echo "Update users disk usage\n";
-		echo "Usage: ".$argv[0]." [--help]\n";
-		exit;	
+		echo "Usage: ".$argv[0]." [--user=<account>] [--help]\n";
+		echo "  --user=<account>  measure only this account (mailbox cache not refreshed)\n";
+		echo "Accounts with a disk quota are read from the quota (instant); the others with du.\n";
+		exit;
+	} elseif($argp[0]=='--user' && isset($argp[1]) && $argp[1] !== '') {
+		$only_user = $argp[1];
+	} else {
+		echo "Unknown option: $arg (see --help)\n";
+		exit(1);
 	}
 }
 
@@ -28,15 +36,39 @@ $db->busyTimeout(15000);   /* the panel and transfers write too: wait, do not fa
    kept the database locked for minutes, and other writers (a transfer
    giving an account its package) failed with "database is locked". */
 $rows = array();
-$results = $db->query('SELECT * FROM accounts');
+if ($only_user !== '') {
+	$sel = $db->prepare('SELECT * FROM accounts WHERE user = :user');
+	$sel->bindValue(':user', $only_user, SQLITE3_TEXT);
+	$results = $sel->execute();
+} else
+	$results = $db->query('SELECT * FROM accounts');
 while ($results && ($row = $results->fetchArray(SQLITE3_ASSOC)))
 	$rows[] = $row;
 if ($results)
 	$results->finalize();
 if(count($rows) == 0) {
-	echo "There are no accounts created on this server.\n";
+	echo $only_user !== '' ? "No account named '$only_user'.\n" : "There are no accounts created on this server.\n";
  	exit;
 } else {
+	/* User quotas: the kernel already counts what each user owns, so an
+	   account with a quota limit is read from one repquota call instead of a
+	   du of its home. Accounts without a limit (quota says "none") and homes
+	   on another filesystem still get du. Quota counts the user's files on
+	   the whole filesystem, du everything under the home whoever owns it. */
+	$quota_kb = array();
+	$home_mnt = trim((string)shell_exec('findmnt -no TARGET --target /home 2>/dev/null'));
+	$home_dev = $home_mnt !== '' ? @stat($home_mnt) : false;
+	if($home_dev !== false) {
+		$csv = (string)shell_exec('repquota -u -O csv '.escapeshellarg($home_mnt).' 2>/dev/null');
+		foreach(explode("\n", $csv) as $n => $line) {
+			$f = str_getcsv($line);
+			if($n == 0 || count($f) < 6 || $f[0] === '')
+				continue;
+			if((int)$f[4] > 0 || (int)$f[5] > 0)   /* soft or hard block limit set */
+				$quota_kb[$f[0]] = (int)$f[3];
+		}
+	}
+
 	$upd = $db->prepare('UPDATE accounts SET disk_usage = :u WHERE user = :user');
 	$i=0;
 	echo "┌──────────────────────────────────────────────────────────────────────────────────────────────────────┐\n";
@@ -50,8 +82,15 @@ if(count($rows) == 0) {
 		echo '│ '.substr(str_pad($row["id"].' ', 5, ' ', STR_PAD_LEFT), 0, 5);
 		echo '│ '.substr(str_pad($row["domain"], 31), 0, 31);
 		echo '│ '.substr(str_pad($row["user"], 18), 0, 18);
-		$disk_usage = shell_exec('du -sm '.escapeshellarg('/home/'.$row["user"]));
-		$disk_usage = (int)($disk_usage);
+		$home = '/home/'.$row["user"];
+		$hs = isset($quota_kb[$row["user"]]) ? @stat($home) : false;
+		if($hs !== false && $hs['dev'] == $home_dev['dev']) {
+			$src = 'quota';
+			$disk_usage = (int)ceil($quota_kb[$row["user"]] / 1024);   /* du -m rounds up too */
+		} else {
+			$src = 'du';
+			$disk_usage = (int)shell_exec('du -sm '.escapeshellarg($home));
+		}
 
 /*
 			if($row["disk_quota"]>1023)
@@ -64,9 +103,10 @@ if(count($rows) == 0) {
 		}
 */
 		if($disk_usage>=1024)
-			echo '│ '.substr(str_pad(number_format((int)($disk_usage/1024),0,'.',"'").' GB ', 30, ' ', STR_PAD_LEFT), 0, 30);
+			$size = number_format((int)($disk_usage/1024),0,'.',"'").' GB ';
 		else
-			echo '│ '.substr(str_pad(number_format($disk_usage,0,'.',"'").' MB ', 30, ' ', STR_PAD_LEFT), 0, 30);
+			$size = number_format($disk_usage,0,'.',"'").' MB ';
+		echo '│ '.substr(str_pad($src, 6).str_pad($size, 24, ' ', STR_PAD_LEFT), 0, 30);
 
 		$upd->bindValue(':u', $disk_usage, SQLITE3_INTEGER);
 		$upd->bindValue(':user', $row["user"], SQLITE3_TEXT);
@@ -88,7 +128,7 @@ if(count($rows) == 0) {
    du -skm per mailbox while someone waits for the page. The table is only a
    cache — mailbox_usage_refresh_all() rebuilds it from /etc/dovecot/users and
    drops rows for mailboxes that no longer exist. */
-if(is_file('/etc/dovecot/users')) {
+if($only_user === '' && is_file('/etc/dovecot/users')) {
 	$n = mailbox_usage_refresh_all($db);
 	echo "Refreshed disk usage for $n mailbox".($n==1?'':'es').".\n";
 }

@@ -65,9 +65,15 @@
 	/* Advanced Config tab: load the editable files (only when that tab is active). */
 	$cfg_nginx = null; $cfg_nginx_content = '';
 	$cfg_fpm   = null; $cfg_fpm_content   = '';
+	$cfg_extra = array();   // add-on files (account_config_files()): key => target + 'content'
 	if($tab === 'config') {
 		$cfg_nginx = account_config_target($ini, $domain, 'nginx');
 		$cfg_nginx_content = (string)shell_exec('sudo cat '.escapeshellarg($cfg_nginx['path']).' 2>/dev/null');
+		/* e.g. Hosting Pro's Apache behind nginx: the site's Apache vhost */
+		foreach(account_config_files($ini, $domain) as $cx_key => $cx) {
+			$cx['content'] = (string)shell_exec('sudo cat '.escapeshellarg($cx['path']).' 2>/dev/null');
+			if(trim($cx['content']) !== '') $cfg_extra[$cx_key] = $cx;   // no file -> no switch
+		}
 		/* php-fpm pool exists when account_php() says fpm: nginx (unless PHP is off) and apache accounts on fpm */
 		$has_fpm = ($phphandler === 'fpm');
 		if($has_fpm) {
@@ -105,6 +111,7 @@
 		$cfg_want  = (string)($_GET['cfg'] ?? '');
 		if($cfg_want === 'limits' && $limits)       $cfg_sel = 'cfg-limits';
 		else if($cfg_want === 'fpm' && $cfg_fpm)    $cfg_sel = 'cfg-fpm';
+		else if(isset($cfg_extra[$cfg_want]))       $cfg_sel = 'cfg-'.$cfg_want;
 		else                                        $cfg_sel = 'cfg-nginx';
 
 	/* ---- Step 7: Advanced Config snippets & version history --------------------
@@ -145,6 +152,8 @@
 		'cfg-nginx' => list_config_backups($acct['user'], 'nginx', $cfg_nginx['path']),
 		'cfg-fpm'   => $cfg_fpm ? list_config_backups($acct['user'], 'fpm', $cfg_fpm['path']) : array(),
 	);
+	foreach($cfg_extra as $cx_key => $cx)
+		$cfg_versions['cfg-'.$cx_key] = list_config_backups($acct['user'], $cx_key, $cx['path']);
 
 	/* Snippets dropdown for a panel. Items carry the snippet text in data-snippet;
 	   JS inserts it at the editor cursor. */
@@ -397,6 +406,22 @@
                             <span style="font-size:15px;color:#354052;font-weight:500;"><?=$front_httpd?'apache vhost':'nginx vhost';?></span>
                           </div>
                         </label>
+                        <?php foreach($cfg_extra as $cx_key => $cx): ?>
+                        <label class="form-selectgroup-item" style="min-width:210px;">
+                          <input type="radio" name="config-file" value="cfg-<?=$cx_key;?>" data-cfg="cfg-<?=$cx_key;?>" class="form-selectgroup-input" <?=$cfg_sel==='cfg-'.$cx_key?'checked=""':'';?>>
+                          <div class="form-selectgroup-label d-flex align-items-center p-3" style="height:72px;">
+                            <div class="me-3"><span class="form-selectgroup-check"></span></div>
+                            <span class="me-2 d-inline-flex align-items-center">
+                            <?php if($cx['bin'] === 'httpd'): ?>
+                              <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#d22128" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20 L20 4"/><path d="M20 4 C20 12 14 18 6 18 L4 20"/><path d="M9 15 L14 15"/><path d="M12 11 L16 11"/></svg>
+                            <?php else: ?>
+                              <svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#6c757d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2z"/></svg>
+                            <?php endif; ?>
+                            </span>
+                            <span style="font-size:15px;color:#354052;font-weight:500;"><?=h($cx['title']);?></span>
+                          </div>
+                        </label>
+                        <?php endforeach; ?>
                         <?php if($cfg_fpm): ?>
                         <label class="form-selectgroup-item" style="min-width:210px;">
                           <input type="radio" name="config-file" value="cfg-fpm" data-cfg="cfg-fpm" class="form-selectgroup-input" <?=$cfg_sel==='cfg-fpm'?'checked=""':'';?>>
@@ -450,6 +475,36 @@
                         </form>
                         <?php endif; ?>
                       </div>
+
+                      <?php foreach($cfg_extra as $cx_key => $cx): ?>
+                      <div class="config-panel" id="cfg-<?=$cx_key;?>" <?=$cfg_sel==='cfg-'.$cx_key?'':'style="display:none;"';?>>
+                        <div class="d-flex align-items-center mb-2" style="gap:10px;">
+                          <div class="text-muted" style="font-size:.85rem;">File: <code><?=h($cx['path']);?></code><?php if(!$cfg_edit): ?> <span class="badge ms-1" style="background:#f1f3f5;color:#6c757d;">Read-only</span><?php endif; ?></div>
+                          <div class="ms-auto btn-list">
+                            <?php if($cfg_edit): ?>
+                            <?php if($cx['snippets']) cfg_snippet_menu('cfg-'.$cx_key, $cx['snippets']); ?>
+                            <?php cfg_version_menu('cfg-'.$cx_key, $cfg_versions['cfg-'.$cx_key], $acct['user'], $cx_key); ?>
+                            <?php endif; ?>
+                          </div>
+                        </div>
+                        <?php if(!empty($cx['note'])): ?>
+                        <div class="text-muted mb-2" style="font-size:.85rem;"><?=h($cx['note']);?></div>
+                        <?php endif; ?>
+                        <?php if(!$cfg_edit): ?>
+                        <textarea class="config-editor" data-mode="<?=h($cx['mode']);?>" data-readonly="1" readonly><?=htmlspecialchars($cx['content']);?></textarea>
+                        <?php else: ?>
+                        <form method="post" action="/">
+                          <input type="hidden" name="action" value="config-save">
+                          <input type="hidden" name="user" value="<?=$acct['user'];?>">
+                          <input type="hidden" name="file" value="<?=$cx_key;?>">
+                          <textarea name="content" class="config-editor" data-mode="<?=h($cx['mode']);?>"><?=htmlspecialchars($cx['content']);?></textarea>
+                          <div class="mt-2">
+                            <button class="btn btn-primary" type="submit">Save &amp; reload</button>
+                          </div>
+                        </form>
+                        <?php endif; ?>
+                      </div>
+                      <?php endforeach; ?>
 
                       <?php if($cfg_fpm): ?>
                       <div class="config-panel" id="cfg-fpm" <?=$cfg_sel==='cfg-fpm'?'':'style="display:none;"';?>>
@@ -1003,7 +1058,7 @@ jQuery(document).ready(function () {
 		}
 	})();
 
-	// Config file switcher (nginx/apache vhost / php-fpm pool) — selectgroup radios.
+	// Config file switcher (nginx/apache vhost / php-fpm pool / add-on files) — selectgroup radios.
 	document.querySelectorAll('#config-subtabs input[name="config-file"]').forEach(function (radio) {
 		radio.addEventListener('change', function () {
 			var target = this.getAttribute('data-cfg');

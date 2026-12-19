@@ -8,7 +8,8 @@
 # only their own processes; root and the members of one group still see all:
 #
 #   group reqadproc   reqad (the panel checks its root-run background jobs
-#                     by pid: backups, WordPress scans, add-on jobs) and
+#                     by pid: backups, WordPress scans, add-on jobs; its
+#                     Processes page lists every process) and
 #                     polkitd (polkit asks /proc who is calling systemctl).
 #
 # The option goes into /etc/fstab (a `proc /proc` line; systemd remounts /proc

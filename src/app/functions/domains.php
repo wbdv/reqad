@@ -47,14 +47,39 @@ function domain_server_ips($account = '') {
 	return array_values(array_unique($ips));
 }
 
-/* The IPv4 address an account's sites should point at. */
+/* The IPv4 address an account's sites should point at (rule: account_site_ips()). */
 function domain_site_ip($account) {
-	if (function_exists('hosting_enabled') && hosting_enabled() && function_exists('hosting_account_ips')) {
-		$own = hosting_account_ips($account);
-		if (!empty($own[4]))
-			return ($own[4]['public'] ?? '') !== '' ? $own[4]['public'] : $own[4]['address'];
+	global $db;
+	$acc = $account !== '' ? account_get($db, $account) : null;
+	return account_site_ips(array($account => $acc ? $acc['domain'] : ''))[$account];
+}
+
+/* The IPv4 an account's sites point at (new sites' A records, SPF, the API's
+   `ip`): $accounts = user => main domain, returns user => address. In order: its own
+   address (Hosting Pro), else the outgoing-mail rule of its main domain
+   (Settings > IP addresses > Outgoing mail: accounts moved with an address of
+   their own often have only that, their DNS pointing at it too), else the
+   server's primary address. Everything is read once, whatever the count. */
+function account_site_ips(array $accounts) {
+	$hp = function_exists('hosting_enabled') && hosting_enabled();
+	$own = ($hp && function_exists('hosting_ip_assignments')) ? hosting_ip_assignments() : array();
+	$mail = array();
+	if ($hp && function_exists('hosting_mail_ip_rules') && $accounts)
+		foreach (hosting_mail_ip_rules() as $rule)
+			if ($rule['ip4'])
+				$mail[$rule['domain']] = $rule['ip4'];
+	$addr = function ($ip) { return ($ip['public'] ?? '') !== '' ? $ip['public'] : $ip['address']; };
+	$main = null;
+	$out = array();
+	foreach ($accounts as $u => $domain) {
+		if ($ip = ($own[$u][4] ?? null))
+			$out[$u] = $addr($ip);
+		elseif ($ip = ($mail[strtolower((string)$domain)] ?? null))
+			$out[$u] = $addr($ip);
+		else
+			$out[$u] = $main ?? ($main = server_primary_ip());
 	}
-	return server_primary_ip();
+	return $out;
 }
 
 /* Where names point: name => array(ips (A and AAAA, CNAMEs followed),
@@ -151,17 +176,29 @@ function domain_claim_error($account, $name) {
 	foreach (array_unique(array(web_front($ini), web_php_server($ini))) as $srv)
 		if (is_file(web_vhost_path($bare, $srv)))
 			return "$bare already has a site on this server.";
+	/* the nearest parent with an owner decides: new.shop.example.com is fine for
+	   the account that has shop.example.com, though example.com is another's */
 	for ($p = $bare; ($i = strpos($p, '.')) !== false && strpos($p = substr($p, $i + 1), '.') !== false; ) {
 		$o = scope_domain_owner($p);
-		if ($o !== '' && $o !== $account)
+		if ($o === '')
+			continue;
+		if ($o !== $account)
 			return "$bare is under $p, a domain of another account on this server.";
+		break;
 	}
 	return '';
 }
 
 /* '' when $folder (relative to the home) can hold a new site: a folder right
-   in the home (shop.example.com) or one inside public_html (public_html/shop). */
-function domain_folder_error($folder) {
+   in the home (shop.example.com), one inside public_html (public_html/shop)
+   or one inside another folder right in the home - another site's
+   (example.com/shop: cPanel allows any folder, so transfers bring these) or
+   one of its own, such as a framework's public/ (app/public: Laravel,
+   Symfony... keep their code beside the document root, out of the web's
+   reach). The top folder may not be a reserved one or a Git deployment's
+   document root (a link, and a new release would drop the folder); it gets
+   the web server's group (domain_folder_make(), adddomain). */
+function domain_folder_error($folder, $account = '') {
 	$segs = explode('/', $folder);
 	if ($folder === '' || count($segs) > 4)
 		return 'Choose a folder in your home folder, at most four levels deep.';
@@ -170,19 +207,35 @@ function domain_folder_error($folder) {
 			return 'Folder names can have letters, digits, dots, dashes and underscores.';
 	if ($segs[0] === 'public_html')
 		return count($segs) === 1 ? 'public_html is the folder of your main site; choose a folder inside it, such as public_html/shop.' : '';
-	if (count($segs) > 1)
-		return 'Use a folder right in your home folder (shop.example.com) or one inside public_html (public_html/shop).';
 	if (in_array(strtolower($segs[0]), domain_reserved_folders(), true))
 		return "~/{$segs[0]} is used for other things; choose another folder.";
+	if (count($segs) > 1 && $account !== '' && domain_folder_deployed($account, $segs[0]) !== '')
+		return '~/'.$segs[0].' is the folder of '.domain_folder_deployed($account, $segs[0]).', deployed from Git: a new release would drop a folder made inside it. Choose another folder.';
+	return '';
+}
+
+/* The site of $account deployed from Git whose document root is ~/$top, else ''. */
+function domain_folder_deployed($account, $top) {
+	global $ini;
+	if (!function_exists('deploy_get'))
+		return '';
+	$want = '/home/'.$account.'/'.$top;
+	foreach (addon_domain_list($ini) as $d => $a)
+		if ($a['user'] === $account && rtrim((string)$a['docroot'], '/') === $want && deploy_get($d))
+			return $d;
 	return '';
 }
 
 /* Make $folder (relative) AS the account, each missing level in turn; a
    folder right in the home gets mode 0750 (adddomain gives its group to the
-   web server). array(error or '', made: the levels made, outermost first). */
+   web server), and when the site's folder is deeper, so does its top folder
+   if it was made now - one there already only gets group x added, so the
+   web server can pass through it once adddomain gave it the group.
+   array(error or '', made: the levels made, outermost first). */
 function domain_folder_make($account, $folder) {
 	$made = array();
 	$segs = explode('/', $folder);
+	$top_mode = null;
 	for ($i = 1; $i <= count($segs); $i++) {
 		$rel = implode('/', array_slice($segs, 0, $i));
 		$st = files_run($account, array('verb' => 'stat', 'path' => $rel));
@@ -190,6 +243,8 @@ function domain_folder_make($account, $folder) {
 			$t = $st['entry']['t'] ?? '';
 			if ($t !== 'd')
 				return array("~/$rel is ".($t === 'l' ? 'a link' : 'a file').', not a folder; choose another folder.', $made);
+			if ($i === 1)
+				$top_mode = octdec((string)($st['entry']['p'] ?? '0'));
 			continue;
 		}
 		if (($st['code'] ?? '') !== 'missing')
@@ -199,8 +254,12 @@ function domain_folder_make($account, $folder) {
 			return array($r['error'], $made);
 		$made[] = $rel;
 	}
-	if (count($segs) === 1) {
-		$r = files_chmod($account, $folder, '750');
+	if (count($segs) === 1 || ($segs[0] !== 'public_html' && in_array($segs[0], $made, true))) {
+		$r = files_chmod($account, $segs[0], '750');
+		if (!$r['ok'])
+			return array($r['error'], $made);
+	} elseif ($segs[0] !== 'public_html' && $top_mode !== null && !($top_mode & 010)) {
+		$r = files_chmod($account, $segs[0], sprintf('%o', ($top_mode & 07777) | 010));
 		if (!$r['ok'])
 			return array($r['error'], $made);
 	}
@@ -361,6 +420,27 @@ function domain_dns_add($account, $name) {
 		return 'exists';
 	$r = dns_rrset_set($name, 'A', array(domain_site_ip($account)));
 	return $r === '' ? 'added' : (string)$r;
+}
+
+/* A new addon domain that no zone at the DNS provider holds: its own zone
+   there, as a new account's domain gets (add_domain_in_dns(): A to the
+   site's address, www, mail, MX; the DNS cluster's fields). Not for a name
+   under one of the account's domains (the caller asks domain_parent_of()).
+   'added', 'none' (no provider, or a zone holds it after all) or 'Error: ...'. */
+function domain_dns_zone_add($account, $domain) {
+	global $db;
+	if (!dns_managed() || dns_provider_load($db) === 'none' || !function_exists('add_domain_in_dns') || !function_exists('get_zones'))
+		return 'none';
+	$zones = get_zones();
+	if (!is_array($zones))
+		return 'Error: '.preg_replace('/^Error:\s*/', '', (string)$zones);
+	if (dns_zone_for($domain, $zones) !== '')
+		return 'none';
+	$r = (string)add_domain_in_dns($domain, domain_site_ip($account));
+	if ($r !== '')
+		return $r;
+	route_log("account $account: DNS zone $domain made");
+	return 'added';
 }
 
 /* A name that goes: its A record, when it still points only here. */
@@ -619,6 +699,11 @@ function domain_mail_disable($account, $domain) {
 		return result_error(count($boxes) === 1
 			? "$domain still has the mailbox {$boxes[0]}. Delete it in Email first."
 			: "$domain still has ".count($boxes)." mailboxes. Delete them in Email first.");
+	$lists = function_exists('mailing_list_list') ? mailing_list_list('', $domain) : array();
+	if ($lists)
+		return result_error(count($lists) === 1
+			? "$domain still has the mailing list {$lists[0]['address']}. Delete it first."
+			: "$domain still has ".count($lists)." mailing lists. Delete them first.");
 	$had = $owner === $account || email_domain_exists($domain);
 	route_log("account $account: mail off for $domain");
 	$warn = array();
@@ -642,6 +727,10 @@ function domain_mail_dns_off($account, $domain, array &$warn) {
 	$c = mail_dns_check($domain);
 	if (!$c)
 		return array();
+	if (($c['lookup'] ?? 'ok') === 'failed') {
+		$warn[] = "The DNS of $domain could not be checked, so its mail records were left as they are: ".$c['checks']['mx']['text'];
+		return array();
+	}
 	if ($c['mx'] && empty($c['mx_local']))
 		return array();
 	if (domain_dns_a($domain) === null) {
@@ -692,6 +781,10 @@ function domain_mail_remove($account, $domain, $mailboxes = false) {
 		shell_exec('sudo -n rm -f '.escapeshellarg($f));
 	shell_exec('sudo -n rm -rf '.escapeshellarg('/etc/exim/autoreply/'.$domain));
 	mail_remote_set($domain, false);
+	/* its mailing lists go with its mail (members, held messages, archive) */
+	if (function_exists('mailing_list_forget'))
+		foreach (mailing_list_forget($account, $domain) as $w)
+			route_log("mail of $domain removed: $w");
 	if ($mailboxes)
 		shell_exec('sudo -n sed -i '.escapeshellarg('/^[^:]*@'.sed_bre_escape($domain).':/d').' /etc/dovecot/users');
 	if ($db instanceof SQLite3) {
@@ -721,9 +814,13 @@ function domain_mailboxes($domain) {
  * domains). $mail: email for it when the account has email (null: yes for an
  * addon domain, no for a subdomain of the account's own domains; the choice
  * is kept, see domain_mail_wanted()). data: the site (domain_site()), dns
- * (domain_dns_add()), points (domain_points()), mail (it is on).
+ * (domain_dns_add(), or domain_dns_zone_add() when no zone at the DNS
+ * provider holds an addon domain), points (domain_points()), mail (it is on).
+ * $main_folder: the folder may be public_html itself, so the site shows the
+ * main site's files (only the cPanel transfer: an addon or parked domain
+ * there that has the main site's folder; a site that needs its own mail).
  */
-function domain_addon_add($account, $domain, $folder = '', $www = null, $mail = null) {
+function domain_addon_add($account, $domain, $folder = '', $www = null, $mail = null, $main_folder = false) {
 	global $db, $ini;
 	if (($e = files_account_error($account)) !== '')
 		return result_error($e);
@@ -740,7 +837,7 @@ function domain_addon_add($account, $domain, $folder = '', $www = null, $mail = 
 		$folder = substr($folder, 2);
 	if ($folder === '')
 		$folder = $domain;
-	if (($e = domain_folder_error($folder)) !== '')
+	if (($e = domain_folder_error($folder, $account)) !== '' && !($main_folder && $folder === 'public_html'))
 		return result_error($e);
 	$sub = domain_parent_of($account, $domain);
 	if ($www === null)
@@ -782,6 +879,10 @@ function domain_addon_add($account, $domain, $folder = '', $www = null, $mail = 
 
 	$warn = array();
 	$dns = domain_dns_add($account, $domain);
+	/* no zone holds it: an addon domain gets its own (a subdomain of the
+	   account's own domains does not: its parent's zone is elsewhere) */
+	if ($dns === 'none' && $sub === '')
+		$dns = domain_dns_zone_add($account, $domain);
 	if (strpos($dns, 'Error') === 0) {
 		$warn[] = "The DNS record of $domain was not made: ".preg_replace('/^Error:\s*/', '', $dns);
 		$dns = 'error';
@@ -997,18 +1098,27 @@ function domain_alias_delete($account, $alias) {
 
 /* The account's sites with their certificates: domain, kind, cert, names
    (what the certificate should cover), wildcards, missing (names it does not
-   cover); with $check also points (domain_points() of the names). */
+   cover), bought (a valid bought certificate: no free one offered over it,
+   mail.<domain> not asked for); with $check also points (domain_points() of the names). */
 function ssl_sites($account, $check = false) {
 	$out = array();
 	$free = $state = null;
 	foreach (domain_sites($account) as $s) {
 		list($names, $wild) = domain_site_cert_names($account, $s);
 		$have = $s['cert'] && !$s['cert']['self_signed'] && !$s['cert']['expired'] ? $s['cert']['names'] : array();
+		$c = $s['cert'];
+		/* a bought certificate (valid, not from a free issuer): mail uses the
+		   domain's own name with it, so mail.<domain> is not asked for */
+		$bought = $have && ssl_renew_kind($c) === 'manual';
+		if ($bought) {
+			$mail = 'mail.'.$s['domain'];
+			if (!domain_cert_covers($have, $mail))
+				$names = array_values(array_diff($names, array($mail)));
+		}
 		$missing = array();
 		foreach (array_merge($names, $wild) as $n)
 			if (!domain_cert_covers($have, $n))
 				$missing[] = $n;
-		$c = $s['cert'];
 		/* a free certificate from elsewhere is replaced only when the package gives free ones */
 		if ($c && $c['renew'] === 'auto') {
 			if ($free === null)
@@ -1020,7 +1130,7 @@ function ssl_sites($account, $check = false) {
 				$c['renew_error'] = (string)(($state ?? ($state = ssl_renew_state()))[$s['domain']]['e'] ?? '');
 		}
 		$out[] = array('domain' => $s['domain'], 'kind' => $s['kind'], 'subdomain_of' => $s['subdomain_of'], 'cert' => $c,
-		               'names' => $names, 'wildcards' => $wild, 'missing' => $missing);
+		               'names' => $names, 'wildcards' => $wild, 'missing' => $missing, 'bought' => $bought);
 	}
 	if ($check) {
 		$all = array();
@@ -1042,6 +1152,20 @@ function ssl_sites($account, $check = false) {
 function ssl_free_error($account, ?array $create = null) {
 	$e = plugin_filter('ssl.free', '', (string)$account, $create);
 	return is_string($e) ? $e : '';
+}
+
+/* Why certbot failed, in a sentence, from its output lines and exit code. */
+function ssl_certbot_why(array $out, $rc) {
+	$text = implode("\n", $out);
+	if (stripos($text, 'Another instance of Certbot') !== false)
+		return 'another certificate is being requested on this server right now. Try again in a minute.';
+	if (stripos($text, 'too many') !== false || stripos($text, 'rateLimited') !== false)
+		return 'Let\'s Encrypt has refused too many requests for this domain lately. Try again later.';
+	if ((int)$rc === 124)
+		return 'it took too long. Try again in a few minutes.';
+	if (preg_match_all('/^\s*Detail:\s*(.+)$/mi', $text, $m))
+		return trim(end($m[1]));
+	return trim((string)preg_replace('/\s+/', ' ', implode(' ', array_slice(array_filter($out, function ($l) { return stripos($l, 'error') !== false; }), -2)))) ?: 'certbot failed.';
 }
 
 /*
@@ -1091,22 +1215,14 @@ function ssl_site_issue($account, $domain) {
 	$text = implode("\n", $out);
 	if ($rc !== 0) {
 		$head = "Let's Encrypt did not issue the certificate";
-		if (stripos($text, 'Another instance of Certbot') !== false)
-			$why = 'another certificate is being requested on this server right now. Try again in a minute.';
-		elseif (stripos($text, 'too many') !== false || stripos($text, 'rateLimited') !== false)
-			$why = 'Let\'s Encrypt has refused too many requests for this domain lately. Try again later.';
-		elseif ($rc === 124)
-			$why = 'it took too long. Try again in a few minutes.';
-		elseif (preg_match_all('/^\s*Detail:\s*(.+)$/mi', $text, $m))
-			$why = trim(end($m[1]));
-		elseif (stripos($text, 'could not be installed') !== false) {
+		$why = ssl_certbot_why($out, $rc);
+		if (stripos($text, 'could not be installed') !== false && !preg_match('/^\s*Detail:/mi', $text) && $rc !== 124
+		    && stripos($text, 'Another instance of Certbot') === false && stripos($text, 'too many') === false && stripos($text, 'rateLimited') === false) {
 			/* issued, but the installer failed: its reason comes after the "certbot install" hint */
 			$head = "Let's Encrypt issued the certificate, but it could not be added to the site";
 			$why = preg_match('/^\s*certbot install\b[^\n]*\n(.*?)(?:^Ask for help|\z)/msi', $text, $m) && trim($m[1]) !== ''
 				? trim((string)preg_replace('/\s+/', ' ', $m[1])) : 'see /var/log/letsencrypt/letsencrypt.log.';
 		}
-		else
-			$why = trim((string)preg_replace('/\s+/', ' ', implode(' ', array_slice(array_filter($out, function ($l) { return stripos($l, 'error') !== false; }), -2)))) ?: 'certbot failed.';
 		log_debug('[ssl_site_issue] '.$domain.': '.$text);
 		return result_error("$head: $why");
 	}

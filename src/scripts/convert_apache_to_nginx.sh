@@ -388,7 +388,7 @@ php_admin_value[upload_tmp_dir] = "/home/${user}/tmp"
 php_admin_value[memory_limit] = 2048M
 php_value[session.save_handler] = files
 php_value[session.save_path] = "/home/${user}/tmp"
-php_value[soap.wsdl_cache_dir]  = /var/lib/php/wsdlcache
+php_value[soap.wsdl_cache_dir] = "/home/${user}/tmp"
 EOF
 }
 
@@ -417,6 +417,7 @@ EOF
    	autoindex   off;
    	index       index.php index.html index.htm;
    	include /etc/nginx/reqad-error-pages.conf;
+$([ -f /etc/nginx/reqad-mailing-lists.conf ] && echo "    include /etc/nginx/reqad-mailing-lists.conf;  # mailing list pages")
 
     # Allow OPTIONS for Wordpress
     allow_methods "^(GET|POST|HEAD|OPTIONS)\$";
@@ -490,6 +491,7 @@ nginx_addon_body() {
     autoindex   off;
     index       index.php index.html index.htm;
     include /etc/nginx/reqad-error-pages.conf;
+$([ -f /etc/nginx/reqad-mailing-lists.conf ] && echo "    include /etc/nginx/reqad-mailing-lists.conf;  # mailing list pages")
 
     # Allow OPTIONS for Wordpress
     allow_methods "^(GET|POST|HEAD|OPTIONS)\$";

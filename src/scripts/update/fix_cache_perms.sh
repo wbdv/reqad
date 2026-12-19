@@ -35,12 +35,14 @@ NGINX_USER=$(awk '$1 == "user" { sub(/;$/, "", $2); print $2; exit }' /etc/nginx
 id "${NGINX_USER:-nginx}" >/dev/null 2>&1 || NGINX_USER=nginx
 NGINX_USER=${NGINX_USER:-nginx}
 
-# Owner 0700 dirs / 0600 files, which is what nginx itself creates.
+# Owner 0700 dirs / 0600 files, which is what nginx itself creates. One walk
+# that changes only what is wrong: `chown -R` rewrote every inode of a page
+# cache that can hold hundreds of thousands of files, on every update.
 lock_down() {
     local dir=$1 owner=$2
-    chown -R "$owner" "$dir"
-    find "$dir" -type d ! -perm 0700 -exec chmod 0700 {} +
-    find "$dir" -type f ! -perm 0600 -exec chmod 0600 {} +
+    find "$dir" \( ! -user "$owner" -exec chown -h "$owner" {} + \) , \
+                \( -type d ! -perm 0700 -exec chmod 0700 {} + \) , \
+                \( -type f ! -perm 0600 -exec chmod 0600 {} + \)
 }
 
 if [ -d "$NGINX_CACHE" ]; then

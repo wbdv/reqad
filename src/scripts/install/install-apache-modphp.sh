@@ -165,6 +165,12 @@ bash /usr/local/reqad/scripts/update/setup_directory_index.sh >> ./install_reqad
 bash /usr/local/reqad/scripts/update/setup_httpd_home_overrides.sh >> ./install_reqad.log 2>&1
 # hidden files (stock httpd only blocks .ht*) and AI assistant instruction files
 bash /usr/local/reqad/scripts/update/setup_site_file_denies.sh >> ./install_reqad.log 2>&1
+# Reqad error pages + "coming soon" for empty sites, and the stock welcome.conf
+# test page off (the rpm's post-install found no httpd yet, so it was skipped)
+bash /usr/local/reqad/scripts/update/setup_error_pages.sh >> ./install_reqad.log 2>&1
+# .php of the default host (server address, /var/www/html) on the system
+# PHP-FPM pool, not on the www pool of an extra remi version (turned off)
+bash /usr/local/reqad/scripts/update/setup_default_php.sh >> ./install_reqad.log 2>&1
 
 if grep -qE '^[[:space:]]*LoadModule[[:space:]]+proxy_module' ${MODDIR}/00-proxy.conf 2>/dev/null \
 	&& grep -qE '^[[:space:]]*LoadModule[[:space:]]+proxy_fcgi_module' ${MODDIR}/00-proxy.conf 2>/dev/null; then
@@ -195,11 +201,16 @@ echo -n "Installing php                      "
     yum-config-manager --enable remi
     dnf -y module reset php
     dnf -y module enable php:remi-${PHP_VERSION}
+    # php-mysql is the old mysql_* extension (php-pecl-mysql): nothing provides it
+    # from 8.6 on, and one missing name fails the whole dnf install (php-mysqlnd
+    # stays). Same rule as php_install_modules() in app/functions/php.php.
+    PHP_MYSQL=php-mysql
+    [ "$(printf '%s\n' 8.6 "${PHP_VERSION}" | sort -V | head -1)" == "8.6" ] && PHP_MYSQL=
     # php-fpm is not a dependency of mod_php, but accounts can be switched to the
     # fpm handler on the default php version (pool in /etc/php-fpm.d/) — install it
     # mod_php is the php package; apache_phpfpm leaves it out
     PHP_MOD=php; [ "$APACHE_TEMPLATE" == "apache_phpfpm" ] && PHP_MOD=
-    dnf install -y ${PHP_MOD} php-fpm php-xml php-pdo php-mysqlnd php-mysql php-mbstring php-pear php-gd php-mcrypt php-intl php-process \
+    dnf install -y ${PHP_MOD} php-fpm php-xml php-pdo php-mysqlnd ${PHP_MYSQL} php-mbstring php-pear php-gd php-mcrypt php-intl php-process \
     php-soap php-pecl-redis php-pecl-igbinary php-common php-json php-cli php-bcmath  php-pecl-zip php-opcache php-sodium php-pecl-apcu
 
     sed -i 's/;date.timezone =/date.timezone = Europe\/Bucharest/' /etc/php.ini
@@ -298,3 +309,9 @@ if [ "${TEMPLATE}" != "${APACHE_TEMPLATE}" ]; then
     ) >> ./install_reqad.log 2>&1
     echo -e "[ ${GREEN}OK${NC} ]"
 fi
+
+# The hostname's own Apache host. The rpm's %post runs it too, but on a new
+# server that was before httpd was installed and the template switched, so it
+# skipped, and the hostname fell to the first site's vhost (its page and its
+# certificate) until the next reqad update.
+bash /usr/local/reqad/scripts/update/update_default_apache_host.sh >> ./install_reqad.log 2>&1

@@ -1,0 +1,15 @@
+[Unit]
+Description=Reqad panel terminal socket (the panel's nginx, user reqad, passes 2087's /terminal/ws here)
+
+[Socket]
+ListenStream=/run/reqad-term/term.sock
+SocketUser=root
+SocketGroup=reqad
+SocketMode=0660
+DirectoryMode=0755
+# one process per browser terminal (reqad-panel-term@.service); nothing runs while none is open
+Accept=yes
+MaxConnections=32
+
+[Install]
+WantedBy=sockets.target

@@ -11,7 +11,6 @@ $r = account_create($db, array(
 	'user'          => trim($_POST['user'] ?? ''),
 	'domain'        => trim($_POST['domain'] ?? ''),
 	'password'      => trim($_POST['password'] ?? ''),
-	'disk_quota'    => (int)($_POST['disk_quota'] ?? 0),
 	'dns'           => $on('adddns'),
 	'letsencrypt'   => $on('letsencrypt'),
 	'email'         => $on('email'),

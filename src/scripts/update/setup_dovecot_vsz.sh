@@ -1,6 +1,6 @@
 #!/bin/bash
 # Set the address-space limit for the mail processes that read message bodies:
-# imap, pop3 and indexer-worker (service { vsz_limit }).
+# imap, pop3, indexer-worker and lmtp (service { vsz_limit }).
 #
 # Why this is its own script and its own file
 # -------------------------------------------
@@ -94,7 +94,7 @@ if [ "$MODE" = "status" ]; then
     # the page reporting the limit as set. Reported rather than silently
     # repaired: this script writes only when it is asked to.
     UNIFORM=yes
-    for s in pop3 indexer-worker; do
+    for s in pop3 indexer-worker lmtp; do
         [ "$(svc_vsz "$s")" = "$v" ] || UNIFORM=no
     done
     echo "uniform=$UNIFORM"
@@ -232,8 +232,8 @@ cat > "$LIMITS_CONF" <<'EOF'
 # (scripts/update/setup_dovecot_vsz.sh). Edits here are overwritten; set it from
 # the panel's Dovecot settings page instead.
 #
-# One value for every process that reads or indexes a message body: imap, pop3
-# and indexer-worker. They all inherit the same default_vsz_limit and they all
+# One value for every process that reads or indexes a message body: imap, pop3,
+# indexer-worker and lmtp. They all inherit the same default_vsz_limit and they all
 # fail the same way, so setting one and not the others just moves the error.
 
 # Address space a single imap process may use. Dovecot's own default is
@@ -267,6 +267,16 @@ service pop3 {
 # it needs the same headroom as a FETCH, and it inherits default_vsz_limit = 256M
 # exactly like the others.
 service indexer-worker {
+  vsz_limit = __VSZ__
+}
+
+# LMTP delivers every message: it runs the Sieve scripts, compresses mail when
+# compression is on, and a Sieve "pipe" program (sieve_pipe_bin_dir) is a child
+# of it that INHERITS its limit. At the 256M default a PHP 8 CLI cannot even load
+# its extensions ("failed to map segment from shared object", then "Out of
+# memory"), so every pipe to a PHP script failed silently (v102, 2026-12-07);
+# 512M was the least that worked there.
+service lmtp {
   vsz_limit = __VSZ__
 }
 EOF

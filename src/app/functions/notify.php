@@ -40,15 +40,18 @@ function account_notify_kinds($user = '', $all = false) {
 	global $db, $ini;
 	$acc = $user !== '' ? account_get($db, $user) : null;
 	$k = array(
-		'security' => array('label' => 'Sign-ins from a new device', 'default' => true, 'checks' => array('mysql_remote'),
+		/* mail_hold: a mailbox held because its password looks stolen
+		   (app/functions/mail_guard.php) - the label and hint stay as they
+		   are, they are translated in the account panel */
+		'security' => array('label' => 'Sign-ins from a new device', 'default' => true, 'checks' => array('mysql_remote', 'mail_hold'),
 		                    'hint' => 'Someone logged in to your panel from a browser it has not seen before, or a database is open to any address on the internet.'),
 		'sites'    => array('label' => 'Certificates', 'default' => true, 'checks' => array('ssl'),
 		                    'hint' => 'A site\'s certificate is about to expire, has expired or does not cover all its names.'),
-		'mail'     => array('label' => 'Email setup', 'default' => true, 'checks' => array('mail_dns', 'site_mail'),
+		'mail'     => array('label' => 'Email setup', 'default' => true, 'checks' => array('mail_dns', 'mail_mx', 'site_mail'),
 		                    'hint' => 'A mail domain is missing DNS records (MX, SPF, DKIM, DMARC), so mail may not arrive or may land in spam, or a site that should have email has none.'),
 		'disk'     => array('label' => 'Disk space', 'default' => true, 'checks' => array('disk_quota'),
 		                    'hint' => 'The account is close to its disk space limit.'),
-		'updates'  => array('label' => 'Updates', 'default' => true, 'checks' => array('wordpress', 'php_eol'),
+		'updates'  => array('label' => 'Updates', 'default' => true, 'checks' => array('wordpress', 'installer', 'php_eol'),
 		                    'hint' => 'WordPress updates are waiting, or a site runs a PHP version that no longer gets security fixes.'),
 		'cron'     => array('label' => 'Cron jobs', 'default' => true, 'checks' => array('cron'),
 		                    'hint' => 'A cron job failed 3 times in a row.'),

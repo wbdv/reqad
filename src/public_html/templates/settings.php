@@ -91,6 +91,18 @@
 				</div>
 			</div>
 
+			<!-- ─── server load in the top bar ────────────────────────── -->
+			<div class="row set-row">
+				<div class="col-md-3 set-label">Server load</div>
+				<div class="col-md-9">
+					<label class="form-check form-switch d-inline-flex align-items-center mb-0" style="cursor:pointer">
+						<input class="form-check-input" type="checkbox" name="header_load" <?=header_load_on() ? 'checked' : '';?>>
+						<span class="form-check-label">Show the server load next to the logo</span>
+					</label>
+					<small class="set-hint under-switch">At the top of every page, on wide screens. Click it to see what the server runs now.</small>
+				</div>
+			</div>
+
 			<!-- ─── system mail ───────────────────────────────────────── -->
 			<div class="row set-row">
 				<div class="col-md-3 set-label">System mail</div>
@@ -141,6 +153,28 @@
 					</label>
 <?php $s_wm_host = webmail_link_host(); ?>
 					<small class="set-hint under-switch"><code>https://example.com/webmail</code> goes to <code>https://<?=h($s_wm_host !== '' ? $s_wm_host : '<hostname>');?>:<?=(int)webmail_port();?>/webmail/</code>, on the sites of accounts with email.</small>
+				</div>
+			</div>
+<?php endif; ?>
+
+<?php if (web_front() === 'nginx'):
+	/* HTTP/3 (app/functions/http3.php): saved with the main form, acted on only
+	   when it changes. Disabled where the server cannot do it, with the reason. */
+	$s_h3 = http3_support(); $s_h3_on = http3_enabled(); ?>
+			<!-- ─── HTTP/3 ─────────────────────────────────────────────── -->
+			<div class="row set-row" id="http3">
+				<div class="col-md-3 set-label">HTTP/3</div>
+				<div class="col-md-9">
+					<input type="hidden" name="http3_row" value="1">
+					<label class="form-check form-switch d-inline-flex align-items-center mb-0" style="cursor:pointer">
+						<input class="form-check-input" type="checkbox" name="http3" <?=$s_h3_on ? 'checked' : '';?> <?=!$s_h3['ok'] && !$s_h3_on ? 'disabled' : '';?>>
+						<span class="form-check-label">Serve the sites over HTTP/3 (QUIC) too</span>
+					</label>
+<?php if ($s_h3['ok']): ?>
+					<small class="set-hint under-switch">Browsers that support it connect faster and keep pages loading on mobile and unreliable networks; the others stay on HTTP/2. Uses UDP port 443, which the firewall lets in. Takes effect from the visitor's next visit.</small>
+<?php else: ?>
+					<small class="set-hint under-switch" style="color:var(--tblr-warning,#f59f00)"><?=$s_h3_on ? 'Switched on, but not in use: ' : 'Not available on this server: ';?><?=h($s_h3['why']);?></small>
+<?php endif; ?>
 				</div>
 			</div>
 <?php endif; ?>

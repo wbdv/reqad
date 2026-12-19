@@ -41,6 +41,8 @@ if ($errmsg === '') {
 	     . ' --date '         . escapeshellarg($date)
 	     . ' --system-files ' . escapeshellarg($sysmode)
 	     . ($forcepkg ? ' --force-packages' : '')
+	     /* fetched into the local backup folder the admin chose (a disk of its own), not the panel's */
+	     . (backup_local_dir() !== BACKUP_LOCAL_DIR && backup_local_dir_error() === '' ? ' --work-dir '.escapeshellarg(backup_local_dir()) : '')
 	     . ' --token '        . $token
 	     . ' >> /usr/local/reqad/log/restore_server.log 2>&1 &';
 	shell_exec('nohup '.$cmd);

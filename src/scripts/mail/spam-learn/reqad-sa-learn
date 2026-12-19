@@ -1,0 +1,129 @@
+#!/bin/bash
+# SpamAssassin learns from what mailbox owners move in and out of the spam folder.
+#
+# Installed by scripts/update/setup_spam_learning.sh as
+# /var/lib/reqad/sieve/learn/bin/reqad-sa-learn (root 0755). Three modes:
+#
+#   reqad-sa-learn spam|ham   Dovecot's IMAPSieve pipe (learn-spam.sieve /
+#                             learn-ham.sieve), run AS THE MAILBOX'S ACCOUNT
+#                             inside the imap process: the message is put in the
+#                             account's queue ~/.spamassassin/reqad-learn/ and
+#                             the worker is woken. Nothing slow happens here -
+#                             the IMAP MOVE waits for it - and sa-learn could not
+#                             even start in there (imap's 256 MB vsz_limit is
+#                             inherited and perl's modules fail to map).
+#   reqad-sa-learn --run      the worker (reqad-sa-learn.service, root, started
+#                             by reqad-sa-learn.path when the wake-up folder has
+#                             something): for every account that woke it, runs
+#                             the next mode as that account.
+#   reqad-sa-learn --drain    as the account: sa-learn over its queue, oldest
+#                             first, consecutive spam / ham in one batch each, so
+#                             "spam" then "not spam" ends as ham. The Bayes
+#                             database is the one spamd uses when it scans the
+#                             account's mail (~/.spamassassin/bayes_*).
+#
+# The wake-up folder /var/lib/reqad/sa-learn/pending is 1733 like /tmp: a file
+# there only says "look at the queue of the account that OWNS this file" - its
+# name means nothing, so an account can only ever start its own learning.
+# Root never reads or writes inside a home: the queue is handled by --drain,
+# running as the account (runuser), like everything else in a home.
+
+set -u
+export LC_ALL=C
+
+PENDING=/var/lib/reqad/sa-learn/pending
+MAX_SIZE=1048576        # bigger messages are not learned (and not scanned either)
+MAX_QUEUE=5000          # queue files per account; past that new ones are dropped
+BATCH=500               # messages per sa-learn run
+
+queue_dir() {           # the account's queue, from its passwd entry (not $HOME,
+    local home          # which in imap is the mailbox's own folder)
+    home=$(getent passwd "$(id -u)" | cut -d: -f6)
+    [ -n "$home" ] && [ -d "$home" ] || return 1
+    echo "$home/.spamassassin/reqad-learn"
+}
+
+case "${1:-}" in
+
+spam|ham)
+    kind=$1
+    uid=$(id -u)
+    if [ "$uid" -lt 1000 ]; then cat >/dev/null; exit 0; fi
+    q=$(queue_dir) || { cat >/dev/null; exit 0; }
+    umask 077
+    mkdir -p "$q" 2>/dev/null || { cat >/dev/null; exit 0; }
+    n=$(ls -f "$q" 2>/dev/null | wc -l)
+    if [ "$n" -gt "$MAX_QUEUE" ]; then cat >/dev/null; exit 0; fi
+    name="$(date +%s%N).$$.$kind"
+    head -c $((MAX_SIZE + 1)) > "$q/.in-$name" 2>/dev/null
+    cat >/dev/null
+    size=$(stat -c %s "$q/.in-$name" 2>/dev/null || echo 0)
+    if [ "$size" -eq 0 ] || [ "$size" -gt "$MAX_SIZE" ]; then
+        rm -f "$q/.in-$name"
+        exit 0
+    fi
+    mv -f "$q/.in-$name" "$q/$name" || { rm -f "$q/.in-$name"; exit 0; }
+    : > "$PENDING/$uid" 2>/dev/null
+    exit 0
+    ;;
+
+--drain)
+    [ "$(id -u)" -ge 1000 ] || exit 1
+    q=$(queue_dir) || exit 0
+    [ -d "$q" ] && [ ! -L "$q" ] || exit 0
+    cd "$q" || exit 0
+    umask 077
+    exec 9>>.lock
+    flock -n 9 || exit 0
+    # queue files only: <ns>.<pid>.<spam|ham>; .in-* are still being written
+    while :; do
+        mapfile -t files < <(find . -maxdepth 1 -type f -regex '\./[0-9]+\.[0-9]+\.\(spam\|ham\)' -printf '%f\n' | sort -n | head -n 20000)
+        [ "${#files[@]}" -gt 0 ] || break
+        i=0
+        while [ "$i" -lt "${#files[@]}" ]; do
+            kind=${files[$i]##*.}
+            rm -rf .work
+            mkdir .work || exit 1
+            n=0
+            while [ "$i" -lt "${#files[@]}" ] && [ "${files[$i]##*.}" = "$kind" ] && [ "$n" -lt "$BATCH" ]; do
+                mv -f -- "${files[$i]}" .work/ 2>/dev/null && n=$((n + 1))
+                i=$((i + 1))
+            done
+            [ "$n" -gt 0 ] && sa-learn --"$kind" .work >/dev/null 2>&1
+            rm -rf .work
+        done
+    done
+    # stale half-written files (a killed imap process)
+    find . -maxdepth 1 -type f -name '.in-*' -mmin +60 -delete 2>/dev/null
+    exit 0
+    ;;
+
+--run)
+    [ "$(id -u)" -eq 0 ] || { echo "--run is root's (reqad-sa-learn.service)" >&2; exit 1; }
+    [ -d "$PENDING" ] || exit 0
+    sleep 2             # a MOVE of many messages wakes us at its first one
+    declare -A uids=()
+    while IFS= read -r -d '' f; do
+        u=$(stat -c %u -- "$f" 2>/dev/null) || continue
+        rm -rf --one-file-system -- "$f"
+        [ "$u" -ge 1000 ] && uids[$u]=1
+    done < <(find "$PENDING" -mindepth 1 -maxdepth 1 -print0)
+    self=$(readlink -f "$0")
+    for u in "${!uids[@]}"; do
+        ent=$(getent passwd "$u") || continue
+        user=${ent%%:*}
+        home=$(echo "$ent" | cut -d: -f6)
+        [ -n "$user" ] && [ -d "$home" ] || continue
+        timeout 900 runuser -u "$user" -- /usr/bin/env -i PATH=/usr/bin:/bin HOME="$home" USER="$user" LOGNAME="$user" \
+            nice -n 19 ionice -c 3 "$self" --drain
+        rc=$?
+        [ "$rc" -eq 0 ] || echo "learning for $user ended with code $rc"
+    done
+    exit 0
+    ;;
+
+*)
+    echo "usage: $0 spam|ham (Dovecot pipe) | --run (root) | --drain (as the account)" >&2
+    exit 2
+    ;;
+esac

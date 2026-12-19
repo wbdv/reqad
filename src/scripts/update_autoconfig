@@ -119,6 +119,19 @@ function ac_cert_names($domain) {
 	return array_values(array_unique($names));
 }
 
+/* mail.<domain> has a valid certificate of its own: the site's leaves it out
+   (bought for <domain> + www only), so `reqad ssl mail` asked Let's Encrypt
+   for one, and update_email_sni serves it for that name. */
+function ac_mail_lineage_ok($domain) {
+	$file = '/etc/letsencrypt/live/mail.'.$domain.'/fullchain.pem';
+	$pem = is_file($file) ? (string)@file_get_contents($file) : '';
+	if(strpos($pem, '-----BEGIN CERTIFICATE-----') === false || !ac_cert_trusted($pem, $file))
+		return false;
+	$info = @openssl_x509_parse($pem);
+	return is_array($info) && (int)($info['validTo_time_t'] ?? 0) > time()
+		&& stripos((string)($info['extensions']['subjectAltName'] ?? ''), 'DNS:mail.'.$domain) !== false;
+}
+
 function ac_cert_covers($names, $name) {
 	if(in_array($name, $names, true)) return true;
 	$wild = '*.'.substr($name, strpos($name, '.') + 1);
@@ -132,7 +145,8 @@ function ac_cert_covers($names, $name) {
  * than offering no autoconfiguration at all.
  *
  *   1. the autoconfig-hostname setting, when the admin has forced one
- *   2. mail.<domain>, when the domain's certificate covers it
+ *   2. mail.<domain>, when the domain's certificate covers it, or it has its
+ *      own Let's Encrypt certificate (`reqad ssl mail`, ac_mail_lineage_ok())
  *   3. <domain> itself, when the certificate covers it
  *   4. this server's hostname, which always has one -- also where a domain
  *      with no certificate, or a self-signed/expired one, ends up
@@ -144,6 +158,7 @@ function ac_mail_hostname($domain, $forced, $hostname) {
 
 	$names = ac_cert_names($domain);
 	if(ac_cert_covers($names, 'mail.'.$domain)) return 'mail.'.$domain;
+	if(ac_mail_lineage_ok($domain))             return 'mail.'.$domain;
 	if(ac_cert_covers($names, $domain))         return $domain;
 
 	return $hostname != '' ? $hostname : $domain;

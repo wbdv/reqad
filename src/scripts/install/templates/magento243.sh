@@ -74,8 +74,10 @@ http {
     include       /etc/nginx/mime.types;
     default_type  application/octet-stream;
     
-#    geoip2 /usr/share/GeoIP/GeoLite2-Country.mmdb {
-#        \$geoip2_data_country_code default=US source=\$remote_addr country iso_code;
+#    # DB-IP Lite country database, updated monthly by Reqad (reqad stats geoip)
+#    geoip2 /var/lib/reqad/geoip/dbip-country-lite.mmdb {
+#        auto_reload 1d;
+#        \$geoip2_data_country_code default=-- source=\$remote_addr country iso_code;
 #    }
 #
 #    log_format  main  '\$remote_addr \$geoip2_data_country_code - \$remote_user [\$time_local] \$request '

@@ -1,4 +1,4 @@
-#!/usr/bin/php82
+#!/opt/reqad/php-current/usr/bin/php -c/etc/reqad/php-fpm/php.ini
 <?php
 /*
  * Look for WordPress installs in every account's site folders (main domain,
@@ -37,6 +37,10 @@ if (!$users) {
 	echo $only !== '' ? "There is no account '$only'.\n" : "There are no accounts created on this server.\n";
 	exit($only !== '' ? 1 : 0);
 }
+
+/* wordpress.org's latest / outdated / insecure list: the account lists only read it */
+if ($only === '')
+	wp_stable_versions();
 
 $pad = function ($s, $n) { return mb_substr(str_pad((string)$s, $n + strlen((string)$s) - mb_strlen((string)$s)), 0, $n); };
 echo "┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐\n";

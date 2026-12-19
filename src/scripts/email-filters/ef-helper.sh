@@ -17,7 +17,7 @@
 #   user-folders  <email>
 #   user-get      <email>
 #   user-read     <email>                       (exit 3: home unknown, use user-get)
-#   user-get-all
+#   user-get-all  [<email> ...]                  (no address = every mailbox)
 #   user-put      <email>                       < source
 #   user-delete   <email>
 #
@@ -191,10 +191,16 @@ user_get()    { valid_email "$1" || die "invalid address: $1"
 #     <email> <byte count>\n<script bytes>
 user_get_all() {
     [ -r "$USERS_FILE" ] || exit 0
-    local user home f sz
+    local user home f sz e
+    local -A want=()
+    for e in "$@"; do
+        valid_email "$e" || die "invalid address: $e"
+        want[$e]=1
+    done
     while IFS=: read -r user _pass _uid _gid _gecos home _rest; do
         case "$user" in ''|'#'*) continue ;; esac
-        user=$(printf '%s' "$user" | tr 'A-Z' 'a-z')
+        user=${user,,}
+        [ $# -eq 0 ] || [ -n "${want[$user]:-}" ] || continue
         valid_email "$user" || continue
         [ -n "$home" ] || continue
         f="$home/sieve/$SCRIPT_NAME.sieve"
@@ -236,7 +242,7 @@ case "$verb" in
     user-folders)  [ $# -eq 1 ] || die "usage: user-folders <email>"; user_folders "$1" ;;
     user-get)      [ $# -eq 1 ] || die "usage: user-get <email>";    user_get "$1" ;;
     user-read)     [ $# -eq 1 ] || die "usage: user-read <email>";   user_read "$1" ;;
-    user-get-all)  [ $# -eq 0 ] || die "usage: user-get-all";        user_get_all ;;
+    user-get-all)  [ $# -le 500 ] || die "usage: user-get-all [<email> ...]"; user_get_all "$@" ;;
     user-put)      [ $# -eq 1 ] || die "usage: user-put <email>";    user_put "$1" ;;
     user-delete)   [ $# -eq 1 ] || die "usage: user-delete <email>"; user_delete "$1" ;;
     *) die "unknown verb: ${verb:-<none>}" ;;

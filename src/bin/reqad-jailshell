@@ -42,6 +42,14 @@ LOGIN=0; [ $# -eq 0 ] && LOGIN=1
 # SFTP only: over SSH nothing but the SFTP server. sshd always sets
 # SSH_CONNECTION itself, so a client cannot hide it. Cron and the panel's
 # own commands (no SSH_CONNECTION) still run, jailed.
+# Known and accepted (2026-11-06): outside SSH an interactive login is jailed,
+# not refused - `su - <user>` from root (su - drops SSH_CONNECTION), a console
+# login, or `su - <user>` with the account's password from another account
+# that has a full shell. It is the same sandbox, so nothing beyond the
+# account's own home is reachable. To refuse those too: when $LOGIN = 1 and
+# there is no SSH_CONNECTION, print the SFTP-only message and exit (root then
+# uses `su -s /usr/local/bin/reqad-jailshell - <user>`; the 2083 terminal is
+# off for these accounts and passes -s itself). See REQAD_TODO.md.
 if [ "$NAME" = reqad-sftponly ] && [ -n "$SSH_CONNECTION" ]; then
     case "$1 $2" in
         "-c /usr/libexec/openssh/sftp-server"|"-c /usr/libexec/openssh/sftp-server "*|"-c internal-sftp") ;;

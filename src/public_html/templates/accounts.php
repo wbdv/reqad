@@ -5,8 +5,6 @@
 	$nb_accounts = (int)($row["nb"]);
 	$php_versions = array_map('trim', explode(',', $ini['php_versions']));
 	$modphp = (php_mode($ini) === 'modphp');   // handler choice: mod_php or php-fpm
-	// disk quota box in Create / Manage account; an add-on that sets the real limit itself (Hosting Pro: packages) hides it
-	$quota_field = !empty($ini['quota']) && plugin_filter('accounts.quota.field', true);
 	$php_version_colors = [
 		'7.2' => '#4299e1',
 		'7.4' => '#2da6b4',
@@ -67,8 +65,33 @@
 	$owner_names = array_values(array_unique($acct_owners));
 	sort($owner_names);
 
+	/* sort order: the Domain / Usage headers (the script sorts the rows and
+	   keeps the choice in a cookie, so the next visit comes in that order) */
+	$acct_sorts = array(
+		'domain'      => 'domain',
+		'domain-desc' => 'domain DESC',
+		'usage'       => 'disk_usage DESC, domain',   // biggest first
+		'usage-asc'   => 'disk_usage, domain',
+	);
+	$acct_sort = (string)($_COOKIE['reqad_accounts_sort'] ?? '');
+	if (!isset($acct_sorts[$acct_sort]))
+		$acct_sort = 'domain';
+	$sort_svg = array(
+		'up'   => "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'><path fill='none' stroke='currentColor' stroke-linecap='round' stroke-linejoin='round' stroke-width='1' d='M5 10l3 -3l3 3'/></svg>",
+		'down' => "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'><path fill='none' stroke='currentColor' stroke-linecap='round' stroke-linejoin='round' stroke-width='1' d='M5 6l3 3l3 -3'/></svg>",
+		'both' => "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16' style='opacity:.35'><path fill='none' stroke='currentColor' stroke-linecap='round' stroke-linejoin='round' stroke-width='1' d='M5 6l3 -3l3 3M5 10l3 3l3 -3'/></svg>",
+	);
+	/* the arrow a header shows for the current order */
+	$sort_arrow = function ($col) use ($acct_sort, $sort_svg) {
+		if ($acct_sort === $col)          return $col === 'usage' ? $sort_svg['down'] : $sort_svg['up'];
+		if ($acct_sort === $col.'-desc')  return $sort_svg['down'];
+		if ($acct_sort === $col.'-asc')   return $sort_svg['up'];
+		return $sort_svg['both'];
+	};
+
 	if(!isset($errmsg))
 		$errmsg = '';
+	#$page_wide = true;   // the table has many columns: use more of a big screen
 	include('templates/header.php');
 ?>
           <!-- Page title -->
@@ -115,6 +138,11 @@
 		<p style="padding:14px;">There are no accouns created on this server.</p>
 <? 	} else { ?>
 
+		<style>
+			/* sortable headers (Domain, Usage): look like the other headers */
+			.acct-sort { color:inherit; text-decoration:none; white-space:nowrap; cursor:pointer; }
+			.acct-sort:hover { color:var(--tblr-primary,#206bc4); text-decoration:none; }
+		</style>
 		<div class="col-12">
             <div class="card">
                 <div class="table-responsive">
@@ -122,7 +150,7 @@
                     <thead>
                       <tr>
                         <th class="w-1" style="background-color:#DEF;">ID</th>
-                        <th style="background-color:#DEF;">Domain <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'><path fill='none' stroke='currentColor' stroke-linecap='round' stroke-linejoin='round' stroke-width='1' d='M5 10l3 -3l3 3'/></svg></th>
+                        <th style="background-color:#DEF;"><a href="#" class="acct-sort" data-col="domain" title="Sort by domain (click again to reverse)">Domain <span class="acct-sort-arrow"><?=$sort_arrow('domain');?></span></a></th>
 					<? foreach($plugin_cols_d as $pc): ?>
                         <th style="background-color:#DEF;"><?=h($pc['title']);?></th>
 					<? endforeach; ?>
@@ -130,7 +158,7 @@
 					<? foreach($plugin_cols as $pc): ?>
                         <th style="background-color:#DEF;"><?=h($pc['title']);?></th>
 					<? endforeach; ?>
-                        <th class="w-10" style="background-color:#DEF;">Usage</th>
+                        <th class="w-10" style="background-color:#DEF;"><a href="#" class="acct-sort" data-col="usage" title="Sort by disk usage, biggest first (click again to reverse)">Usage <span class="acct-sort-arrow"><?=$sort_arrow('usage');?></span></a></th>
                         <th style="background-color:#DEF;">Status</th>
 					<? if( $show_email ) { ?>
                         <th style="background-color:#DEF;">Email</th>
@@ -147,7 +175,7 @@
                         <td style="padding:4px 8px;">&nbsp;</td>
                         <td style="padding:4px 8px;">
                           <div style="position:relative;">
-                            <input type="text" id="account-search" class="form-control" placeholder="Filter domains..." style="padding:6px;;padding-right:26px;line-height:8pt;font-size:10pt;border:none;" autocomplete="off">
+                            <input type="text" id="account-search" class="form-control" placeholder="Search..." title="Search in domains and user names" style="padding:6px;;padding-right:26px;line-height:8pt;font-size:10pt;border:none;" autocomplete="off">
                             <button id="account-search-clear" type="button" title="Clear" style="display:none;position:absolute;right:7px;top:50%;transform:translateY(-50%);background:none;border:none;padding:0;cursor:pointer;color:#aaa;font-size:15px;line-height:1;">&#x2715;</button>
                           </div>
 						</td>
@@ -174,7 +202,7 @@
                       	if($DISKSPACE == 0)
                         	$DISKSPACE = 9999999;
 
-                      	$results = $db->query('SELECT * FROM accounts ORDER BY domain');
+                      	$results = $db->query('SELECT * FROM accounts ORDER BY '.$acct_sorts[$acct_sort]);
                       	$shelllog_on = shelllog_enabled();
                       	$acct_contacts = account_contacts();
                       	while ($row = $results->fetchArray()) {
@@ -184,11 +212,11 @@
 							$acct_shell = account_shell_get($row['user']);
 							$domain = $row["domain"];
                     ?>
-                      <tr class="account-row" data-domain="<?=h($domain);?>" data-owner="<?=h($acct_owners[$row['user']] ?? '');?>" data-idx="<?=$i;?>" style="<?=$i>$items?'display:none;':'';?><?=($row["status"] == 'suspended'||$row["status"] == 'suspended')?'background-color:#FEE;':'';?>">
+                      <tr class="account-row" data-domain="<?=h($domain);?>" data-user="<?=h($row['user']);?>" data-owner="<?=h($acct_owners[$row['user']] ?? '');?>" data-usage="<?=(int)$row['disk_usage'];?>" data-idx="<?=$i;?>" style="<?=$i>$items?'display:none;':'';?><?=($row["status"] == 'suspended'||$row["status"] == 'suspended')?'background-color:#FEE;':'';?>">
                         <td data-label="ID">
                           <div class="d-flex">
                             <div class="flex-fill">
-                              <div class="text-muted"><?=$i;?>.</div>
+                              <div class="text-muted acct-num"><?=$i;?>.</div>
                             </div>
                           </div>
                         </td>
@@ -240,7 +268,7 @@
 					<? endforeach; ?>
                         <td data-label="Usage">
 						<?
-							// against the account's quota when it has one (also set by a package), else the server's disk
+							// against the account's quota when it has one (set by its Hosting Pro package), else the server's disk
 							$disk_mb = function ($mb) { return $mb > 1024 ? round($mb/1024, 1).' GB' : (int)$mb.' MB'; };
 							$disk_q = (int)$row["disk_quota"];
 							$disk_pct = $disk_q > 0 ? round($row["disk_usage"]*100/$disk_q, 1) : ($DISKSPACE > 0 ? round($row["disk_usage"]*100/$DISKSPACE, 1) : 0);
@@ -289,7 +317,7 @@
                         </td>
                         <td>
                           <div class="btn-list flex-nowrap">
-                            <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-edit-account" data-bs-user="<?=h($row["user"]);?>" data-bs-domain="<?=h($row["domain"]);?>" data-bs-phpversion="<?=h($phpversion);?>" data-bs-phphandler="<?=h($phphandler);?>" data-bs-hasemail="<?=$row["has_email"];?>" data-bs-shell="<?=h($acct_shell);?>" data-bs-contact="<?=h($acct_contacts[$row["user"]] ?? '');?>" <? if($quota_field) { ?>data-bs-disk-quota="<?=$row["disk_quota"];?>"<? } ?>>Manage</a>
+                            <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-edit-account" data-bs-user="<?=h($row["user"]);?>" data-bs-domain="<?=h($row["domain"]);?>" data-bs-phpversion="<?=h($phpversion);?>" data-bs-phphandler="<?=h($phphandler);?>" data-bs-hasemail="<?=$row["has_email"];?>" data-bs-shell="<?=h($acct_shell);?>" data-bs-contact="<?=h($acct_contacts[$row["user"]] ?? '');?>">Manage</a>
                             <a href="/account/<?=h($row["user"]);?>/?tab=config" class="btn btn-white btn-md btn-icon" title="Advanced settings" aria-label="Advanced settings for <?=h($row["user"]);?>">
                               <svg xmlns="http://www.w3.org/2000/svg" class="icon" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"></path><path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z"></path><path d="M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"></path></svg>
                             </a>
@@ -304,10 +332,11 @@
                     </tbody>
                   </table>
                 </div>
-		        <div id="account-footer" class="card-footer d-flex align-items-center">
-				<? if($nb_accounts > $items): ?>
-					<p class="m-0 text-muted"><span class="d-none d-xl-inline">Showing </span>1 to <?=$items;?> of <?=$nb_accounts;?> accounts</p>
-					
+		        <!-- the count and the pages are drawn by the script (renderAccountFooter);
+		             the Domain aliases switch stays put between them -->
+		        <div id="account-footer" class="card-footer d-flex flex-wrap align-items-center gap-2">
+					<p id="account-count" class="m-0 text-muted"><? if($nb_accounts > $items): ?><span class="d-none d-xl-inline">Showing </span>1 to <?=$items;?> of <?=$nb_accounts;?> accounts<? else: ?>Total: <?=$nb_accounts;?> account<?=$nb_accounts>1?'s':'';?>.<? endif; ?></p>
+
 					<style>
 						/* Unchecked = dark grey; checked = primary blue (id beats Tabler's default rules). */
 						#toggle-aliases { background-color:#AAA; border-color:#777; }
@@ -318,16 +347,7 @@
 						<span class="form-check-label" style="cursor:pointer;color:var(--tblr-primary,#206bc4);font-weight:400;">Domain aliases</span>
 					</label>
 
-					<ul class="pagination m-0 ms-auto">
-						<li class="page-item disabled"><a class="page-link" href="#" data-start="1"><svg xmlns="http://www.w3.org/2000/svg" class="icon" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"></path><polyline points="15 6 9 12 15 18"></polyline></svg> prev</a></li>
-						<? for($p = 1; $p <= ceil($nb_accounts/$items); $p++): ?>
-						<li class="page-item <?=$p===1?'active':'';?>"><a class="page-link" href="#" data-start="<?=($p-1)*$items+1;?>"><?=$p;?></a></li>
-						<? endfor; ?>
-						<li class="page-item <?=$nb_accounts<=$items?'disabled':'';?>"><a class="page-link" href="#" data-start="<?=$items+1;?>">next <svg xmlns="http://www.w3.org/2000/svg" class="icon" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"></path><polyline points="9 6 15 12 9 18"></polyline></svg></a></li>
-					</ul>
-				<? else: ?>
-					<p class="m-0 text-muted">Total: <?=$nb_accounts;?> account<?=$nb_accounts>1?'s':'';?>.</p>
-				<? endif; ?>
+					<ul id="account-pages" class="pagination m-0 ms-auto"></ul>
 				</div>
             </div>
 			<?  } ?>
@@ -367,22 +387,6 @@
                 Please enter a username.
               </div>
             </div>
-			<? if($quota_field) { ?>
-            <div class="mb-3">
-              <label class="form-label">Disk Space Quota</label>
-              <input type="hidden" name="disk_quota" id="diskquota-create" value="1024">
-              <div class="input-group" style="max-width:320px;">
-                <input type="number" class="form-control" id="diskquota-create-num" min="0" step="any" value="1" oninput="diskQuotaSync('create')">
-                <select class="form-select" id="diskquota-create-unit" style="max-width:90px;" onchange="diskQuotaSync('create')">
-                  <option value="1024" selected>GB</option>
-                  <option value="1">MB</option>
-                </select>
-              </div>
-              <small id="userHelpBlock" class="form-text text-muted" style="display:block;margin-top:8px;">
-                Disk space quota is optional, you can set it to zero to disable account level quota.
-              </small>
-            </div>
-			<? } ?>
             <div class="row">
               <div class="col-lg-6">
                 <div class="mb-3" id="pwd-container">
@@ -498,22 +502,6 @@
               <label class="form-label">Domain name:</label>
               <span id="domain-title"></span>
             </div>
-			<? if($quota_field) { ?>
-            <div class="mb-3">
-              <label class="form-label">Disk Space Quota</label>
-              <input type="hidden" name="disk_quota" id="diskquota-edit" value="0">
-              <div class="input-group" style="max-width:320px;">
-                <input type="number" class="form-control" id="diskquota-edit-num" min="0" step="any" value="0" oninput="diskQuotaSync('edit')">
-                <select class="form-select" id="diskquota-edit-unit" style="max-width:90px;" onchange="diskQuotaSync('edit')">
-                  <option value="1024">GB</option>
-                  <option value="1">MB</option>
-                </select>
-              </div>
-              <small id="userHelpBlock" class="form-text text-muted" style="display:block;margin-top:8px;">
-                Disk space quota is optional, you can set it to zero to disable account level quota.
-              </small>
-            </div>
-			<? } ?>
             <div class="row">
               <div class="col-lg-6">
                 <div class="mb-3" id="pwd-container2">
@@ -666,13 +654,6 @@
     if(feature_enabled($ini, 'filemanager')) include('templates/file-manager-modal.php');
 ?>
 <script>
-	// Create / Manage account: number + GB/MB -> disk_quota in MB (0 = no quota)
-	function diskQuotaSync(which) {
-		var n = parseFloat($('#diskquota-' + which + '-num').val());
-		var mb = (isNaN(n) || n < 0) ? 0 : Math.round(n * parseInt($('#diskquota-' + which + '-unit').val(), 10));
-		$('#diskquota-' + which).val(mb);
-	}
-
 jQuery(document).ready(function () {
 	'use strict';
 
@@ -721,33 +702,88 @@ jQuery(document).ready(function () {
 	var svgPrev = '<svg xmlns="http://www.w3.org/2000/svg" class="icon" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"></path><polyline points="15 6 9 12 15 18"></polyline></svg>';
 	var svgNext = '<svg xmlns="http://www.w3.org/2000/svg" class="icon" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"></path><polyline points="9 6 15 12 9 18"></polyline></svg>';
 
+	/* the count on the left and the pages on the right; the Domain aliases
+	   switch between them is never redrawn */
 	function renderAccountFooter(total, start) {
-		var html = '';
+		var count = '', html = '';
 		if (total > accountItems) {
 			var pages = Math.ceil(total / accountItems);
 			var curPage = Math.floor((start - 1) / accountItems) + 1;
-			html += '<p class="m-0 text-muted"><span class="d-none d-xl-inline">Showing </span>' + start + ' to ' + Math.min(start + accountItems - 1, total) + ' of ' + total + ' accounts</p>';
-			html += '<ul class="pagination m-0 ms-auto">';
+			count = '<span class="d-none d-xl-inline">Showing </span>' + start + ' to ' + Math.min(start + accountItems - 1, total) + ' of ' + total + ' accounts';
 			html += '<li class="page-item' + (start === 1 ? ' disabled' : '') + '"><a class="page-link" href="#" data-start="' + Math.max(1, start - accountItems) + '">' + svgPrev + ' prev</a></li>';
-			for (var p = 1; p <= pages; p++) {
+			// 1 2 … 4 5 [6] 7 8 … 57 58 - only a window around the current page
+			var shown = {}, last = 0;
+			[1, 2, curPage - 2, curPage - 1, curPage, curPage + 1, curPage + 2, pages - 1, pages].forEach(function (p) { if (p >= 1 && p <= pages) shown[p] = 1; });
+			Object.keys(shown).map(Number).sort(function (a, b) { return a - b; }).forEach(function (p) {
+				if (p - last > 1) html += '<li class="page-item disabled"><span class="page-link">&hellip;</span></li>';
 				html += '<li class="page-item' + (p === curPage ? ' active' : '') + '"><a class="page-link" href="#" data-start="' + ((p - 1) * accountItems + 1) + '">' + p + '</a></li>';
-			}
+				last = p;
+			});
 			html += '<li class="page-item' + ((start + accountItems) > total ? ' disabled' : '') + '"><a class="page-link" href="#" data-start="' + (start + accountItems) + '">next ' + svgNext + '</a></li>';
-			html += '</ul>';
 		} else {
-			html = '<p class="m-0 text-muted">Total: ' + total + ' account' + (total !== 1 ? 's' : '') + '.</p>';
+			count = 'Total: ' + total + ' account' + (total !== 1 ? 's' : '') + '.';
 		}
-		$('#account-footer').html(html);
+		$('#account-count').html(count);
+		$('#account-pages').html(html);
 	}
 
 	function showAccountPage(start) {
 		accountStart = start;
 		$('.account-row').each(function() {
-			var idx = parseInt($(this).data('idx'));
+			var idx = parseInt($(this).attr('data-idx'), 10);   // attr: sorting renumbers the rows
 			$(this).toggle(idx >= accountStart && idx < accountStart + accountItems);
 		});
 		renderAccountFooter(accountTotal, accountStart);
 	}
+	renderAccountFooter(accountTotal, accountStart);
+
+	/* Sorting (Domain / Usage headers). The rows are all on the page, so they
+	   are reordered here and numbered again; the choice goes into a cookie the
+	   page reads, so the next visit comes already sorted. Domain = A-Z first,
+	   Usage = biggest first; a second click reverses. Same order as SQLite's. */
+	var accountSort = <?=json_encode($acct_sort);?>;
+	var sortSvg = <?=json_encode($sort_svg);?>;
+	function drawSortArrows() {
+		$('.acct-sort').each(function () {
+			var col = $(this).data('col'), svg = sortSvg.both;
+			if (accountSort === col) svg = col === 'usage' ? sortSvg.down : sortSvg.up;
+			else if (accountSort === col + '-desc') svg = sortSvg.down;
+			else if (accountSort === col + '-asc') svg = sortSvg.up;
+			$(this).find('.acct-sort-arrow').html(svg);
+		});
+	}
+	function sortAccounts() {
+		var rows = $('.account-row').get();
+		if (!rows.length) return;
+		var dom = function (r) { return String(r.getAttribute('data-domain')); };
+		var byDomain = function (a, b) { var x = dom(a), y = dom(b); return x < y ? -1 : (x > y ? 1 : 0); };
+		var use = function (r) { return parseInt(r.getAttribute('data-usage'), 10) || 0; };
+		rows.sort(function (a, b) {
+			switch (accountSort) {
+				case 'domain-desc': return byDomain(b, a);
+				case 'usage':       return (use(b) - use(a)) || byDomain(a, b);
+				case 'usage-asc':   return (use(a) - use(b)) || byDomain(a, b);
+				default:            return byDomain(a, b);
+			}
+		});
+		var $body = $(rows[0]).parent();
+		rows.forEach(function (r, i) {
+			r.setAttribute('data-idx', i + 1);
+			$(r).find('.acct-num').text((i + 1) + '.');
+			$body.append(r);
+		});
+		accountStart = 1;
+		filterAccounts();   // shows page 1, or the rows a search / owner picks
+	}
+	$('.acct-sort').on('click', function (e) {
+		e.preventDefault();
+		var col = $(this).data('col');
+		if (col === 'usage') accountSort = accountSort === 'usage' ? 'usage-asc' : 'usage';
+		else                 accountSort = accountSort === 'domain' ? 'domain-desc' : 'domain';
+		document.cookie = 'reqad_accounts_sort=' + accountSort + '; path=/; max-age=31536000; SameSite=Strict; Secure';
+		drawSortArrows();
+		sortAccounts();
+	});
 
 	$('#account-footer').on('click', '.page-link', function(e) {
 		e.preventDefault();
@@ -755,18 +791,16 @@ jQuery(document).ready(function () {
 		showAccountPage(parseInt($(this).data('start')));
 	});
 
-	$('#account-search').on('input', function() {
-		$('#account-search-clear').toggle($(this).val() !== '');
-	});
-
-	/* the search box (Enter) and, with resellers, the Owner select */
+	/* the search box filters as you type (Escape clears it) and, with
+	   resellers, the Owner select */
 	function filterAccounts() {
 		var q = ($('#account-search').val() || '').toLowerCase().trim();
 		var owner = $('#account-owner').length ? $('#account-owner').val() : '*';
 		if (q === '' && owner === '*') { showAccountPage(accountStart); return; }
 		var shown = 0;
 		$('.account-row').each(function() {
-			var matches = (q === '' || String($(this).data('domain')).toLowerCase().indexOf(q) !== -1)
+			var matches = (q === '' || String($(this).attr('data-domain')).toLowerCase().indexOf(q) !== -1
+					|| String($(this).attr('data-user')).toLowerCase().indexOf(q) !== -1)
 				&& (owner === '*' || String($(this).attr('data-owner')) === owner);
 			$(this).toggle(matches);
 			if (matches) shown++;
@@ -774,12 +808,16 @@ jQuery(document).ready(function () {
 		var what = [];
 		if (q !== '') what.push('for &ldquo;' + $('<span>').text(q).html() + '&rdquo;');
 		if (owner !== '*') what.push(owner === '' ? 'owned by you' : 'of reseller ' + $('<span>').text(owner).html());
-		$('#account-footer').html('<p class="m-0 text-muted">' + shown + ' account' + (shown !== 1 ? 's' : '') + ' ' + what.join(', ') + '</p>');
+		$('#account-count').html(shown + ' account' + (shown !== 1 ? 's' : '') + ' ' + what.join(', '));
+		$('#account-pages').html('');
 	}
 
-	$('#account-search').on('keydown', function(e) {
-		if (e.key !== 'Enter') return;
+	$('#account-search').on('input', function() {
+		$('#account-search-clear').toggle($(this).val() !== '');
+		accountStart = 1;
 		filterAccounts();
+	}).on('keydown', function(e) {
+		if (e.key === 'Escape') clearAccountSearch();
 	});
 	$('#account-owner').on('change', filterAccounts);
 	if ($('#account-owner').length && $('#account-owner').val() !== '*') filterAccounts();
@@ -891,14 +929,6 @@ jQuery(document).ready(function () {
 		$('#password2').val('');
 		// Advanced settings (premium) — point the link at this account's page
 		$('#advanced-settings-link').attr('href', '/account/' + user + '/');
-	<? if($quota_field) { ?>
-		var disk_quota = parseInt(button.getAttribute('data-bs-disk-quota'), 10) || 0;
-		// GB unless the quota isn't whole GB (CLI, API, a package): then MB
-		var in_gb = disk_quota % 1024 == 0;
-		$('#diskquota-edit-unit').val(in_gb ? '1024' : '1');
-		$('#diskquota-edit-num').val(in_gb ? disk_quota / 1024 : disk_quota);
-		$('#diskquota-edit').val(disk_quota);
-	<? } ?>
 	<?php if($modphp): ?>
 		$('#phpversion').val(phpversion == 'off' ? 'off' : phpversion + ':' + phphandler);
 	<?php else: ?>

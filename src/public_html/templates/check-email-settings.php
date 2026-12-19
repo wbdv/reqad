@@ -147,10 +147,6 @@
 										return preg_match('/^[a-z0-9]([a-z0-9\-\.]*[a-z0-9])?$/', $h) ? $h : '';
 									}, explode("\n", $ns_raw))));
 									$nameserver = '';
-									if (!empty($ns_all)) {
-										$nameserver = '@' . $ns_all[0];
-										echo htmlspecialchars($ns_all[0]);
-									}
 									// Query SOA from each NS to check sync
 									$soa_serials = [];
 									$soa_missing = [];
@@ -163,6 +159,16 @@
 										} else {
 											$soa_missing[] = $_ns;
 										}
+									}
+									// ask the first one that holds the zone: the resolver may still
+									// list name servers that are gone after a move (their names do not
+									// resolve), and asking one of those showed "no MX record"
+									$_ask = $soa_serials ? (string)array_key_first($soa_serials) : '';
+									if ($_ask !== '') {
+										$nameserver = '@' . $_ask;
+										echo htmlspecialchars($_ask);
+									} elseif (!empty($ns_all)) {
+										echo htmlspecialchars($ns_all[0]);
 									}
 								?>
 							  </div>

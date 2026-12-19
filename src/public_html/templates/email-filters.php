@@ -281,8 +281,8 @@
               <?php } ?>
             </td>
             <td>
-              <?php if ($enabled) { ?><span class="badge bg-success">Enabled</span>
-              <?php } else { ?><span class="badge bg-secondary">Disabled</span><?php } ?>
+              <?php if ($enabled) { ?><span class="badge bg-green-lt border">Enabled</span>
+              <?php } else { ?><span class="badge bg-orange-lt border">Disabled</span><?php } ?>
             </td>
             <td>
               <div class="btn-list flex-nowrap">

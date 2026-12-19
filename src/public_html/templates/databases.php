@@ -15,24 +15,6 @@
 	}
 	#echo '<pre>'; print_r($mysql_databases_size); exit;
 
-	$mysql_users = array();
-	$mysql_array = @json_decode(@json_encode(simplexml_load_string(shell_exec("sudo mysql --xml=true -e 'SELECT DISTINCT Db,User FROM mysql.db WHERE User NOT LIKE \"rqpma-%\"'"))), true);
-	#echo '<pre>'; print_r($mysql_array); exit;
-    if(!empty($mysql_array["row"])) {
-		if(count($mysql_array["row"])==1) {
-			$mysql_array2=$mysql_array["row"];
-			#echo '<pre>'; print_r($mysql_array2); exit;
-			$dbname = $mysql_array2["field"][0];
-			$mysql_users[$dbname] = $mysql_array2["field"][1];
-		} else {
-			foreach($mysql_array["row"] as $mysql_array2) {
-				#echo '<pre>'; print_r($mysql_array2); exit;
-				$dbname = $mysql_array2["field"][0];
-				$mysql_users[$dbname] = $mysql_array2["field"][1];
-			}
-		}
-	}
-
 	// Owner of each database: the "<user>_" prefix, or an assignment made on
 	// this page (db_owners) for one without a prefix -- see database_owner().
 	$user_databases = array();
@@ -49,18 +31,33 @@
 	#echo '<pre>'; print_r($user_databases); print_r($dbs); exit;
 	#echo '<pre>'; print_r($users); print_r($dbs); exit;
 
-	// Localhost users per database (Remote access modal) and which databases
-	// have at least one remote host grant (Remote column).
+	// Localhost users per database (Database user column, Remote access modal)
+	// and which databases have at least one remote host grant (Remote column).
+	// The Db column is a grant pattern: cPanel, phpMyAdmin and the panel write
+	// `name\_x`, so it is read with database_grant_name() (keying the raw
+	// column left such databases without a user on this page).
 	$db_local_users = array();
+	$db_any_users   = array();
 	$db_has_remote  = array();
 	foreach(mysql_rows('SELECT DISTINCT Db, User, Host FROM mysql.db') as $grant_row) {
 		list($grant_db, $grant_user, $grant_host) = array_pad(explode("\t", $grant_row), 3, '');
 		$grant_db = database_grant_name($grant_db);
-		if($grant_user === '' || strpos($grant_user, database_pma_prefix()) === 0) continue;   // account panel phpMyAdmin logins
+		if($grant_user === '' || database_hidden_user($grant_user)) continue;   // the panel's own logins (phpMyAdmin of the account panel, imports)
+		$db_any_users[$grant_db][$grant_user] = true;
 		if($grant_host === 'localhost')
 			$db_local_users[$grant_db][$grant_user] = true;
 		elseif(!in_array($grant_host, array('127.0.0.1', '::1'), true))
 			$db_has_remote[$grant_db] = true;
+	}
+
+	// Database user(s) shown per database: the localhost ones, else any host's.
+	// $mysql_users = the one Change password opens with (first by name).
+	$mysql_users = $mysql_users_all = array();
+	foreach($db_any_users as $grant_db => $grant_users) {
+		$names = array_keys($db_local_users[$grant_db] ?? $grant_users);
+		sort($names);
+		$mysql_users[$grant_db]     = $names[0];
+		$mysql_users_all[$grant_db] = implode(', ', $names);
 	}
 
 	$hide_databases = db_hidden_databases();
@@ -76,8 +73,53 @@
 	}
 
 	$items = 20;    // databases per page
-	$nb_dbs = 0;
-	foreach($user_databases as $tmp_databases) $nb_dbs += count($tmp_databases);
+
+	/* One list of rows (database, owner), sorted by the Database Name / Size
+	   headers: the script sorts the rows again on a click and keeps the choice
+	   in a cookie, so the next visit comes in that order. Name A-Z is the
+	   default; Size = biggest first, a second click reverses either. */
+	$db_rows = array();
+	foreach($user_databases as $tmp_user => $tmp_databases)
+		foreach($tmp_databases as $dbname)
+			$db_rows[] = array('db' => $dbname, 'user' => $tmp_user,
+				'size' => (float)($mysql_databases_size[$dbname] ?? 0));
+	$nb_dbs = count($db_rows);
+	$db_sort = (string)($_COOKIE['reqad_databases_sort'] ?? '');
+	if (!in_array($db_sort, array('name', 'name-desc', 'size', 'size-asc'), true))
+		$db_sort = 'name';
+	usort($db_rows, function ($a, $b) use ($db_sort) {
+		$byname = strcasecmp($a['db'], $b['db']) ?: strcmp($a['db'], $b['db']);
+		switch ($db_sort) {
+			case 'name-desc': return -$byname;
+			case 'size':      return ($b['size'] <=> $a['size']) ?: $byname;
+			case 'size-asc':  return ($a['size'] <=> $b['size']) ?: $byname;
+			default:          return $byname;
+		}
+	});
+	$sort_svg = array(
+		'up'   => "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'><path fill='none' stroke='currentColor' stroke-linecap='round' stroke-linejoin='round' stroke-width='1' d='M5 10l3 -3l3 3'/></svg>",
+		'down' => "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'><path fill='none' stroke='currentColor' stroke-linecap='round' stroke-linejoin='round' stroke-width='1' d='M5 6l3 3l3 -3'/></svg>",
+		'both' => "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16' style='opacity:.35'><path fill='none' stroke='currentColor' stroke-linecap='round' stroke-linejoin='round' stroke-width='1' d='M5 6l3 -3l3 3M5 10l3 3l3 -3'/></svg>",
+	);
+	/* the arrow a header shows for the current order */
+	$sort_arrow = function ($col) use ($db_sort, $sort_svg) {
+		if ($db_sort === $col)          return $col === 'size' ? $sort_svg['down'] : $sort_svg['up'];
+		if ($db_sort === $col.'-desc')  return $sort_svg['down'];
+		if ($db_sort === $col.'-asc')   return $sort_svg['up'];
+		return $sort_svg['both'];
+	};
+
+	/* System user filter: the accounts that own a database (+ "unassigned"),
+	   preselected by ?user= so other pages can link to an account's databases. */
+	$db_owner_list = array();
+	foreach($user_databases as $tmp_user => $tmp_databases)
+		if($tmp_user !== '<i>unassigned</i>') $db_owner_list[] = $tmp_user;
+	sort($db_owner_list);
+	$db_has_unassigned = isset($user_databases['<i>unassigned</i>']);
+	$db_user_sel = (string)($_GET['user'] ?? '');
+	if ($db_user_sel !== '' && !in_array($db_user_sel, $db_owner_list, true)
+		&& !($db_user_sel === '-' && $db_has_unassigned))
+		$db_user_sel = '';
 ?>
           <!-- Page title -->
           <div class="page-header d-print-none">
@@ -165,6 +207,11 @@
           </div>
 <? } ?>
 
+		<style>
+			/* sortable headers (Database Name, Size): look like the other headers */
+			.db-sort { color:inherit; text-decoration:none; white-space:nowrap; cursor:pointer; }
+			.db-sort:hover { color:var(--tblr-primary,#206bc4); text-decoration:none; }
+		</style>
 		<div class="col-12">
             <div class="card">
 		        <!-- div class="card-header">
@@ -181,10 +228,10 @@
                     <thead>
                       <tr>
                         <th style="background-color:#DEF;">ID</th>
-                        <th style="background-color:#DEF;">Database Name</th>
+                        <th style="background-color:#DEF;"><a href="#" class="db-sort" data-col="name" title="Sort by name (click again to reverse)">Database Name <span class="db-sort-arrow"><?=$sort_arrow('name');?></span></a></th>
                         <th style="background-color:#DEF;">Database User</th>
                         <th style="background-color:#DEF;">System User</th>
-                        <th style="background-color:#DEF;">Size</th>
+                        <th style="background-color:#DEF;"><a href="#" class="db-sort" data-col="size" title="Sort by size, biggest first (click again to reverse)">Size <span class="db-sort-arrow"><?=$sort_arrow('size');?></span></a></th>
                         <th style="background-color:#DEF;">Remote</th>
 <!--
                         <th style="background-color:#DEF;">Host</th>
@@ -203,23 +250,36 @@
                             <button id="db-search-clear" type="button" title="Clear" style="display:none;position:absolute;right:7px;top:50%;transform:translateY(-50%);background:none;border:none;padding:0;cursor:pointer;color:#aaa;font-size:15px;line-height:1;">&#x2715;</button>
                           </div>
                         </td>
-                        <td colspan="6" style="padding:4px 8px;"></td>
+                        <td style="padding:4px 8px;"></td>
+                        <td style="padding:4px 8px;">
+                          <select id="db-user" class="form-select form-select-sm" style="width:auto;display:inline-block;font-size:10pt;" aria-label="System user">
+                            <option value="">All users</option>
+                          <? foreach($db_owner_list as $ou): ?>
+                            <option value="<?=h($ou);?>"<?=$db_user_sel === $ou ? ' selected' : '';?>><?=h($ou);?></option>
+                          <? endforeach; ?>
+                          <? if($db_has_unassigned): ?>
+                            <option value="-"<?=$db_user_sel === '-' ? ' selected' : '';?>>Unassigned</option>
+                          <? endif; ?>
+                          </select>
+                        </td>
+                        <td colspan="4" style="padding:4px 8px;"></td>
                       </tr>
 					<? } ?>
                     </thead>
                     <tbody>
                     <?
                     $i = 0;
-                    foreach($user_databases as $user => $dbs) {
-						foreach($dbs as $dbname) {
+                    foreach($db_rows as $db_row) {
+							$dbname = $db_row['db'];
+							$user   = $db_row['user'];
 							$i++;
-							$db_search = strtolower($dbname.' '.($mysql_users[$dbname] ?? '').' '.($user === '<i>unassigned</i>' ? 'unassigned' : $user));
+							$db_search = strtolower($dbname.' '.($mysql_users_all[$dbname] ?? '').' '.($user === '<i>unassigned</i>' ? 'unassigned' : $user));
                     ?>
-                      <tr class="db-row" data-idx="<?=$i;?>" data-search="<?=h($db_search);?>" style="<?=$i>$items?'display:none':'';?>">
+                      <tr class="db-row" data-idx="<?=$i;?>" data-name="<?=h($dbname);?>" data-size="<?=h((string)$db_row['size']);?>" data-user="<?=h($user === '<i>unassigned</i>' ? '-' : $user);?>" data-search="<?=h($db_search);?>" style="<?=$i>$items?'display:none':'';?>">
                         <td data-label="ID">
                           <div class="d-flex">
                             <div class="flex-fill">
-                              <div class="text-muted"><?=$i;?>.</div>
+                              <div class="text-muted db-num"><?=$i;?>.</div>
                             </div>
                           </div>
                         </td>
@@ -230,6 +290,7 @@
                                 <a href="/phpmyadmin/index.php?route=/database/structure&amp;db=<?=urlencode($dbname);?>" target="_blank" title="Open <?=h($dbname);?> in phpMyAdmin">
                                   <svg xmlns="http://www.w3.org/2000/svg" class="icon text-muted" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-5px;"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M12 6m-8 0a8 3 0 1 0 16 0a8 3 0 1 0 -16 0" /><path d="M4 6v6a8 3 0 0 0 16 0v-6" /><path d="M4 12v6a8 3 0 0 0 16 0v-6" /></svg>
                                   <?=h($dbname);?></a>
+                                <span class="db-import-badge" data-db="<?=h($dbname);?>"></span>
                               </div>
                             </div>
                           </div>
@@ -237,7 +298,7 @@
                         <td data-label="Domain">
                           <div class="d-flex py-1 align-items-center">
                             <div class="flex-fill">
-                              <div class="font-weight-medium"><?=isset($mysql_users[$dbname])?$mysql_users[$dbname]:'-';?></div>
+                              <div class="font-weight-medium"><?=isset($mysql_users_all[$dbname])?h($mysql_users_all[$dbname]):'-';?></div>
                             </div>
                           </div>
                         </td>
@@ -298,12 +359,13 @@
                             <? if(isset($mysql_users[$dbname])) { ?>
                             <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-change-db-password" data-bs-dbuser="<?=h($mysql_users[$dbname]);?>">Change password</a>
                             <? } ?>
+                            <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-import-database" data-bs-database="<?=h($dbname);?>" data-bs-account="<?=h($user === '<i>unassigned</i>' ? '' : $user);?>" title="Load an SQL dump into <?=h($dbname);?>">Import</a>
                             <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-optimize-database" data-bs-database="<?=h($dbname);?>">Optimize</a>
                             <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-delete-database" data-bs-database="<?=h($dbname);?>">Delete</a>
                           </div>
                         </td>
                       </tr>
-                      <? }} ?>
+                      <? } ?>
                     </tbody>
                   </table>
                 </div>
@@ -545,6 +607,80 @@
   </div>
 </div>
 
+<div class="modal modal-blur fade" id="modal-import-database" tabindex="-1" role="dialog" aria-hidden="true">
+  <div class="modal-dialog modal-lg" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" style="font-size:16pt;margin:40px 0 15px 0;">Import into <span id="imp-db"></span></h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <div id="imp-form">
+          <p class="text-muted">An SQL dump is loaded with the mysql client in the background, so large files work and you can close this window.
+            Plain SQL, or compressed with gzip (.gz), bzip2 (.bz2), xz (.xz), zstd (.zst) or zip (.zip, one dump in it).</p>
+          <div class="mb-3">
+            <label class="form-check">
+              <input class="form-check-input" type="radio" name="imp-source" value="upload" checked>
+              <span class="form-check-label">A file from your computer</span>
+            </label>
+            <div class="ms-4 mb-2" id="imp-upload-box">
+              <input type="file" class="form-control" id="imp-file">
+            </div>
+            <label class="form-check" id="imp-home-opt">
+              <input class="form-check-input" type="radio" name="imp-source" value="home">
+              <span class="form-check-label">A file in the home folder of <span id="imp-account"></span></span>
+            </label>
+            <div class="ms-4 mb-2 d-none" id="imp-home-box">
+              <div class="input-group">
+                <span class="input-group-text">~/</span>
+                <input type="text" class="form-control" id="imp-path" placeholder="backups/shop.sql.gz" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="form-hint">For files too big for the browser: upload them by FTP or SFTP first.</div>
+            </div>
+          </div>
+          <label class="form-check">
+            <input class="form-check-input" type="checkbox" id="imp-empty">
+            <span class="form-check-label">Empty <span class="imp-dbname"></span> first
+              <span class="form-check-description">Removes its tables, views and routines before the import. The database and its users stay.</span></span>
+          </label>
+          <label class="form-check">
+            <input class="form-check-input" type="checkbox" id="imp-force">
+            <span class="form-check-label">Continue after SQL errors</span>
+          </label>
+          <div id="imp-confirm" class="d-none mt-3 p-2 border rounded bg-red-lt">Everything in <b class="imp-dbname"></b> is deleted before the import: its tables, views and routines. This cannot be undone.</div>
+          <div id="imp-msg" class="text-danger mt-2"></div>
+        </div>
+        <div id="imp-run" class="d-none">
+          <div class="d-flex mb-1">
+            <div id="imp-step" class="text-muted"></div>
+            <div id="imp-pct" class="ms-auto text-muted"></div>
+          </div>
+          <div class="progress mb-2"><div id="imp-bar" class="progress-bar" style="width:0%" role="progressbar"></div></div>
+          <div id="imp-detail" class="text-muted small"></div>
+          <div id="imp-keep" class="text-muted small mt-2 d-none">Keep this page open until the file is up. After that the import runs on the server and you can close this window or leave.</div>
+          <div id="imp-leave" class="d-none mt-3 p-2 border rounded bg-yellow-lt">
+            <div class="mb-2">The upload has not finished: leaving this page now stops it, and the import does not start.
+              If you wait here, the page goes on by itself once the file is up and the import has started.</div>
+            <button type="button" class="btn btn-white btn-sm" id="imp-stay">Stay on this page</button>
+            <button type="button" class="btn btn-danger btn-sm ms-2" id="imp-leave-go">Leave now and cancel the upload</button>
+          </div>
+        </div>
+        <div id="imp-result" class="d-none">
+          <div id="imp-summary" class="mb-2"></div>
+          <ul id="imp-warnings" class="text-muted small mb-2"></ul>
+          <pre id="imp-errors" class="d-none" style="max-height:280px;overflow:auto;white-space:pre-wrap;font-size:12px;margin:0;"></pre>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <a href="#" class="btn btn-link link-secondary" data-bs-dismiss="modal" id="imp-close">Cancel</a>
+        <button type="button" class="btn btn-white d-none" id="imp-stop">Stop</button>
+        <button type="button" class="btn btn-white d-none" id="imp-again">Import again</button>
+        <button type="button" class="btn btn-primary" id="imp-go">Import</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <?
 	// Remote access modal: databases shown on this page -> their localhost users.
 	$remote_db_users = array();
@@ -613,6 +749,7 @@
 <?php
     include('templates/footer.php');
 ?>
+<script src="./dist/js/db-import.js?v=<?=@filemtime(__DIR__.'/../dist/js/db-import.js');?>"></script>
 <script>
 jQuery(document).ready(function () {
 	'use strict';
@@ -625,21 +762,29 @@ jQuery(document).ready(function () {
 
 	function dbMatches() {
 		var q = String($('#db-search').val() || '').toLowerCase().trim();
+		var u = String($('#db-user').val() || '');
 		return $('.db-row').filter(function() {
-			return q === '' || String($(this).data('search')).indexOf(q) !== -1;
+			// attr, not data(): jQuery would turn a user name like "1e3" into a number
+			return (u === '' || $(this).attr('data-user') === u)
+				&& (q === '' || String($(this).attr('data-search')).indexOf(q) !== -1);
 		});
 	}
 
 	function showDbPage(start) {
 		var q = String($('#db-search').val() || '').trim();
+		var u = String($('#db-user').val() || '');
 		var rows = dbMatches();
 		var total = rows.length;
 		if (start < 1 || start > total) start = 1;
 		dbStart = start;
 		$('.db-row').hide();
 		rows.slice(start - 1, start - 1 + dbItems).show();
+		// number the rows the filter shows 1, 2, 3...
+		rows.each(function (i) { $(this).find('.db-num').text((i + 1) + '.'); });
 
-		var label = q === '' ? ' databases' : ' results for &ldquo;' + $('<span>').text(q).html() + '&rdquo;';
+		var esc = function (t) { return $('<span>').text(t).html(); };
+		var uLabel = u === '' ? '' : (u === '-' ? ' (unassigned)' : ' of ' + esc(u));
+		var label = q === '' ? ' databases' + uLabel : ' results for &ldquo;' + esc(q) + '&rdquo;' + uLabel;
 		var html = '';
 		if (total > dbItems) {
 			var pages = Math.ceil(total / dbItems);
@@ -652,10 +797,12 @@ jQuery(document).ready(function () {
 			}
 			html += '<li class="page-item' + ((start + dbItems) > total ? ' disabled' : '') + '"><a class="page-link" href="#" data-start="' + (start + dbItems) + '">next ' + svgNext + '</a></li>';
 			html += '</ul>';
-		} else if (q === '') {
+		} else if (q === '' && u === '') {
 			html = '<p class="m-0 text-muted">Total: ' + total + ' database' + (total !== 1 ? 's' : '') + '.</p>';
+		} else if (q === '') {
+			html = '<p class="m-0 text-muted">' + total + ' database' + (total !== 1 ? 's' : '') + uLabel + '</p>';
 		} else {
-			html = '<p class="m-0 text-muted">' + total + ' result' + (total !== 1 ? 's' : '') + ' for &ldquo;' + $('<span>').text(q).html() + '&rdquo;</p>';
+			html = '<p class="m-0 text-muted">' + total + ' result' + (total !== 1 ? 's' : '') + ' for &ldquo;' + esc(q) + '&rdquo;' + uLabel + '</p>';
 		}
 		$('#db-footer').html(html);
 	}
@@ -672,6 +819,63 @@ jQuery(document).ready(function () {
 	$('#db-search-clear').on('click', function() {
 		$('#db-search').val('').trigger('input').focus();
 	});
+	// System user filter; the choice goes into the address (?user=) so a reload keeps it
+	$('#db-user').on('change', function() {
+		var u = String($(this).val() || '');
+		try {
+			var url = new URL(window.location.href);
+			if (u === '') url.searchParams.delete('user'); else url.searchParams.set('user', u);
+			history.replaceState(null, '', url.pathname + url.search + url.hash);
+		} catch (e) {}
+		showDbPage(1);
+	});
+
+	/* Sorting (Database Name / Size headers), as on the Email Accounts list.
+	   The rows are all on the page, so they are reordered here; the choice goes
+	   into a cookie the page reads, so the next visit comes already sorted.
+	   Name = A-Z first, Size = biggest first; a second click reverses. */
+	var dbSort = <?=json_encode($db_sort ?? 'name');?>;
+	var sortSvg = <?=json_encode($sort_svg ?? array());?>;
+	function drawDbSortArrows() {
+		$('.db-sort').each(function () {
+			var col = $(this).data('col'), svg = sortSvg.both;
+			if (dbSort === col) svg = col === 'size' ? sortSvg.down : sortSvg.up;
+			else if (dbSort === col + '-desc') svg = sortSvg.down;
+			else if (dbSort === col + '-asc') svg = sortSvg.up;
+			$(this).find('.db-sort-arrow').html(svg);
+		});
+	}
+	function sortDbs() {
+		var rows = $('.db-row').get();
+		if (!rows.length) return;
+		var nm = function (r) { return String(r.getAttribute('data-name')); };
+		var byName = function (a, b) {
+			var x = nm(a), y = nm(b), xl = x.toLowerCase(), yl = y.toLowerCase();
+			return xl < yl ? -1 : (xl > yl ? 1 : (x < y ? -1 : (x > y ? 1 : 0)));
+		};
+		var sz = function (r) { return parseFloat(r.getAttribute('data-size')) || 0; };
+		rows.sort(function (a, b) {
+			switch (dbSort) {
+				case 'name-desc': return byName(b, a);
+				case 'size':      return (sz(b) - sz(a)) || byName(a, b);
+				case 'size-asc':  return (sz(a) - sz(b)) || byName(a, b);
+				default:          return byName(a, b);
+			}
+		});
+		var $body = $(rows[0]).parent();
+		rows.forEach(function (r) { $body.append(r); });
+		showDbPage(1);   // numbers the rows again
+	}
+	$('.db-sort').on('click', function (e) {
+		e.preventDefault();
+		var col = $(this).data('col');
+		if (col === 'size') dbSort = dbSort === 'size' ? 'size-asc' : 'size';
+		else                dbSort = dbSort === 'name' ? 'name-desc' : 'name';
+		document.cookie = 'reqad_databases_sort=' + dbSort + '; path=/; max-age=31536000; SameSite=Strict; Secure';
+		drawDbSortArrows();
+		sortDbs();
+	});
+
 	if ($('.db-row').length) showDbPage(1);
 
 	$("#user").on("change", function(value){
@@ -825,11 +1029,6 @@ jQuery(document).ready(function () {
 		$('#user-edit').val(user);
 		$('#user-title').html(user);
 		$('#domain-edit').val(domain);
-	<? if(isset($ini["quota"]) && (int)($ini["quota"])>0) { ?>
-		var disk_quota = button.getAttribute('data-bs-disk-quota')
-		$('#diskquota-edit').val(disk_quota);
-		$('#diskquota-edit').next().html(disk_quota + ' MB');
-	<? } ?>
   	});
 	
 	$('#delete-account').on('show.bs.modal', function (event) {

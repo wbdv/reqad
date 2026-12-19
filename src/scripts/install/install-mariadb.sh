@@ -1,6 +1,6 @@
 #!/bin/bash
 
-VERSION='0.0.8 - Jul 28, 2026'
+VERSION='0.1.0 - Dec 19, 2026'
 
 MARIADB_VERSION='10.6'
 PHPMYADMIN_VERSION='5.2.3'
@@ -63,10 +63,22 @@ password=\"${PASSWORD}\"
 	mysql -e "DROP DATABASE test"
 
 	(systemctl stop mariadb) >> ./install_reqad.log 2>&1
-	sed -i "/\[mysqld\]/a\ \nlog-error = /var/log/mysqld.log\nbind-address = 127.0.0.1\nlocal-infile = 0\nperformance-schema = 0\nsymbolic-links = 0\nmax_connections = 50\n\nkey_buffer_size = 8M\njoin_buffer_size = 16M\n\ntmp_table_size = 256M\nmax_heap_table_size = 256M\n\nquery_cache_size = 256M\nquery_cache_type = 1\nquery_cache_limit = 256M\n\ntable_open_cache = 32000\ntable_open_cache_instances = 8\ntable_definition_cache = 60000\n\nmax-connect-errors = 1000000\nmax-allowed-packet = 256M\nwait-timeout = 28800\nconnect_timeout = 300\n\nthread_handling = 'pool-of-threads'\nthread_cache_size = 32\ninnodb_buffer_pool_size = 512M\ninnodb_log_file_size = 128M\ninnodb_log_buffer_size = 400M\n\noptimizer_switch='rowid_filter=off'" /etc/my.cnf.d/server.cnf
-sed -i "s/LimitNOFILE=32768/LimitNOFILE=512231/" /usr/lib/systemd/system/mariadb.service
+	# MariaDB listens on every IPv4 address, but csf keeps 3306 closed: the
+	# Databases page's Remote access adds one csf.allow rule per address
+	# (scripts/sync_mysql_remote_fw.sh), so no restart is ever needed for it.
+	sed -i "/\[mysqld\]/a\ \nlog-error = /var/log/mysqld.log\nbind-address = 0.0.0.0\nlocal-infile = 0\nperformance-schema = 0\nsymbolic-links = 0\nmax_connections = 50\n\nkey_buffer_size = 8M\njoin_buffer_size = 16M\n\ntmp_table_size = 256M\nmax_heap_table_size = 256M\n\nquery_cache_size = 256M\nquery_cache_type = 1\nquery_cache_limit = 256M\n\ntable_open_cache = 32000\ntable_open_cache_instances = 8\ntable_definition_cache = 60000\n\nmax-connect-errors = 1000000\nmax-allowed-packet = 256M\nwait-timeout = 28800\nconnect_timeout = 300\n\nthread_handling = 'pool-of-threads'\nthread_cache_size = 32\ninnodb_buffer_pool_size = 512M\ninnodb_log_file_size = 128M\ninnodb_log_buffer_size = 400M\n\noptimizer_switch='rowid_filter=off'" /etc/my.cnf.d/server.cnf
+	# LimitNOFILE in a systemd drop-in (a package update replaces the unit file),
+	# explicit_defaults_for_timestamp = 0 and the csf.pignore entry: the same
+	# script every Reqad update runs, so new and old servers stay alike.
+	bash /usr/local/reqad/scripts/update/setup_mariadb_config.sh >> ./install_reqad.log 2>&1
 	touch /var/log/mysqld.log
 	chown mysql:mysql /var/log/mysqld.log
+	if [ -f /etc/csf/csf.conf ] && grep -Eq '^TCP6?_IN *=.*[",]3306[",]' /etc/csf/csf.conf; then
+		for k in TCP_IN TCP6_IN; do
+			sed -i -E "/^${k} *=/{s/([\",])3306,/\1/;s/,3306\"/\"/}" /etc/csf/csf.conf
+		done
+		(csf -r) >> ./install_reqad.log 2>&1
+	fi
 	(systemctl daemon-reload) >> ./install_reqad.log 2>&1
 	(systemctl start mariadb) >> ./install_reqad.log 2>&1
 

@@ -125,7 +125,8 @@
 <?php endif; ?>
 <?php if (!empty($dk_fw['on'])): ?>
 				<div class="alert alert-info mt-2 mb-0">The panel's IP restriction is on (Settings &gt; <a href="/security/#firewall">Security</a>):
-					port 2087 answers only the addresses on that list, so add the addresses of the servers that use these keys.</div>
+					port 2087 answers only the addresses on that list. A key's own addresses are let through to 2087 for it,
+					so give every key the addresses of its server (a key allowed from anywhere is not let through).</div>
 <?php endif; ?>
 				<details class="mt-3">
 					<summary>Connect another Reqad server</summary>
@@ -231,7 +232,7 @@
 						<div class="mb-3">
 							<label class="form-label" for="dk-ips">Allowed from</label>
 							<input type="text" class="form-control" id="dk-ips" name="allow_ips" maxlength="500" placeholder="the server's address, e.g. 203.0.113.7">
-							<small class="form-hint">Recommended: the addresses of that server, comma separated (addresses or networks such as 198.51.100.0/24). Empty = from anywhere.</small>
+							<small class="form-hint">Recommended: the addresses of that server, comma separated (addresses or networks such as 198.51.100.0/24); they are let through the firewall (csf) to port 2087. Empty = from anywhere.</small>
 						</div>
 						<div class="mb-3">
 							<label class="form-label">Permissions</label>

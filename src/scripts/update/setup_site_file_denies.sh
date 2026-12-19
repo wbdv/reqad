@@ -2,21 +2,32 @@
 # Files no website should serve: hidden files and folders (.git, .env ...) and
 # the instruction files of AI coding assistants (CLAUDE.md, AGENTS.md,
 # GEMINI.md), which customers now upload with their projects and which can
-# describe a site's internals.
+# describe a site's internals; PHP error logs (error_log) and php.ini files
+# left in a site's folders (cPanel blocks error_log on every site, so sites
+# moved from there carry them, often with paths and queries in them).
 #
 # nginx: every site vhost in /etc/nginx/conf.d already has the template's
 #   "location ~ /\. { deny all; }" block. After each one this adds
 #     - a commented-out alternative that leaves /.well-known/ reachable, for an
 #       ACME client other than certbot (certbot adds its own challenge location)
 #     - location ~* /(claude[^/]*|agents|gemini)\.md$ { return 404; }
+#     - location ~ /(error_log|php\.ini)$ { deny all; }   (after the line above)
+#     - location ~* /wp-content/uploads/woocommerce_uploads/ { internal; }
+#       (after that): WooCommerce's downloadable product files, which it guards
+#       with an .htaccess nginx does not read. Its download link still works
+#       (X-Accel-Redirect = an internal redirect; Force downloads reads the
+#       file in PHP); only the "Redirect only" method, which WooCommerce itself
+#       calls insecure, stops working.
 #   New vhosts get the same from the templates. Changed files are backed up
 #   first; when nginx -t fails, all of them are put back.
 #
 # Apache: stock httpd only blocks .ht* files, so .git/ and .env were served on
 #   Apache sites. This writes /etc/httpd/conf.d/reqad-site-denies.conf (server
 #   level, so every vhost inherits it) ONCE: when the file is already there it
-#   is left alone, so an admin's change to it (the .well-known line) stays.
-#   Removed again when httpd -t fails.
+#   is left alone, so an admin's change to it (the .well-known line) stays -
+#   except that a file written before the error_log rule gets that block added
+#   once (its "# PHP error logs" line marks it; comment its lines out to switch
+#   it off). Put back as it was when httpd -t fails.
 #
 # Runs on every update; idempotent.
 # Usage: setup_site_file_denies.sh [--dry-run]
@@ -71,6 +82,38 @@ def add(m):
         + i + '    return 404;\n'
         + i + '}\n')
 
+# the AI files rule (from the template or the pass above), unless the
+# error_log rule already follows it
+AI = re.compile(
+    r'^([ \t]*)location[ \t]+~\*[ \t]+/\(claude\[\^/\]\*\|agents\|gemini\)\\\.md\$[ \t]*\{[ \t]*\n'
+    r'[ \t]*return[ \t]+404;[ \t]*\n'
+    r'[ \t]*\}[ \t]*\n'
+    r'(?![ \t]*\n?[ \t]*# PHP error logs)', re.M)
+
+def add_logs(m):
+    i = m.group(1)
+    return (m.group(0) + '\n'
+        + i + "# PHP error logs and php.ini files left in site folders\n"
+        + i + 'location ~ /(error_log|php\\.ini)$ {\n'
+        + i + '    deny all;\n'
+        + i + '}\n')
+
+# the error_log rule, unless the WooCommerce rule already follows it
+LOGS = re.compile(
+    r'^([ \t]*)location[ \t]+~[ \t]+/\(error_log\|php\\\.ini\)\$[ \t]*\{[ \t]*\n'
+    r'[ \t]*deny[ \t]+all;[ \t]*\n'
+    r'[ \t]*\}[ \t]*\n'
+    r'(?![ \t]*\n?[ \t]*# WooCommerce downloadable product files)', re.M)
+
+def add_woo(m):
+    i = m.group(1)
+    return (m.group(0) + '\n'
+        + i + "# WooCommerce downloadable product files: only through WooCommerce's own\n"
+        + i + "# download link (X-Accel-Redirect or Force downloads), never straight off the disk\n"
+        + i + 'location ~* /wp-content/uploads/woocommerce_uploads/ {\n'
+        + i + '    internal;\n'
+        + i + '}\n')
+
 changed = []
 for name in sorted(os.listdir(conf_dir)):
     path = os.path.join(conf_dir, name)
@@ -79,7 +122,9 @@ for name in sorted(os.listdir(conf_dir)):
     with open(path) as f:
         orig = f.read()
     new, n = BLOCK.subn(add, orig)
-    if n == 0 or new == orig:
+    new, n2 = AI.subn(add_logs, new)
+    new, n3 = LOGS.subn(add_woo, new)
+    if n + n2 + n3 == 0 or new == orig:
         continue
     changed.append(path)
     if dry:
@@ -116,10 +161,40 @@ fi
 # ---------------------------------------------------------------- Apache
 HCONF=/etc/httpd/conf.d/reqad-site-denies.conf
 
+hconf_logs_block() {
+    cat <<'EOF'
+# PHP error logs and php.ini files left in site folders
+<FilesMatch "^(error_log|php\.ini)$">
+    Require all denied
+</FilesMatch>
+EOF
+}
+
 if ! command -v httpd >/dev/null 2>&1 || [ ! -d /etc/httpd/conf.d ]; then
     say "no Apache, nothing to do there"
-elif [ -e "$HCONF" ]; then
+elif [ -e "$HCONF" ] && grep -q '^# PHP error logs' "$HCONF"; then
     say "$HCONF already there, left as it is"
+elif [ -e "$HCONF" ]; then
+    # written before the error_log rule: add that block once
+    if [ "$DRY" = 1 ]; then
+        say "would add the error_log / php.ini block to $HCONF"
+    elif ! httpd -t >/dev/null 2>&1; then
+        say "httpd -t already fails, $HCONF left as it is"
+        RC=1
+    else
+        cp -a "$HCONF" "$HCONF.reqad-tmp"
+        printf '\n' >> "$HCONF"
+        hconf_logs_block >> "$HCONF"
+        if httpd -t >/dev/null 2>&1; then
+            rm -f "$HCONF.reqad-tmp"
+            systemctl is-active --quiet httpd && systemctl reload httpd
+            say "added the error_log / php.ini block to $HCONF"
+        else
+            mv -f "$HCONF.reqad-tmp" "$HCONF"
+            say "httpd -t failed, $HCONF put back as it was"
+            RC=1
+        fi
+    fi
 elif [ "$DRY" = 1 ]; then
     say "would write $HCONF"
 elif ! httpd -t >/dev/null 2>&1; then
@@ -149,7 +224,9 @@ else
 <IfModule alias_module>
     RedirectMatch 404 "(?i)/(claude[^/]*|agents|gemini)\.md$"
 </IfModule>
+
 EOF
+    hconf_logs_block >> "$HCONF"
     chmod 0644 "$HCONF"
     if httpd -t >/dev/null 2>&1; then
         systemctl is-active --quiet httpd && systemctl reload httpd

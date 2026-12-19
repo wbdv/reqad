@@ -8,7 +8,7 @@
 # Cron does not use the login shell, so for jailed and none the account's
 # crontab gets SHELL=/usr/local/bin/reqad-jailshell as its first line (any
 # other SHELL= line is dropped); full removes it again. The web terminal
-# follows the login shell (scripts/wetty_shell.sh). Sessions already open keep
+# follows the login shell (bin/reqad-terminal). Sessions already open keep
 # the shell they started with until they end.
 #
 # root_access=0 in server-software.ini: no full shell for any account. `set

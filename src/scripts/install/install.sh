@@ -15,7 +15,7 @@
 # remote terminal. Falls back to running non-interactively if terminfo has no
 # cursor addressing (TERM unset or dumb).
 
-VERSION='0.4.0 - Jul 28, 2026'
+VERSION='0.4.2 - Dec 13, 2026'
 
 REPO="${REQAD_REPO:-https://repo.reqad.net}"
 REPO="${REPO%/}"
@@ -32,14 +32,23 @@ GREY='\033[0;90m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-TEMPLATES=(nginx_php-fpm apache_modphp)
-TEMPLATE_LABELS=('nginx + php-fpm' 'apache + mod_php')
-PHP_VERSIONS=(7.4 8.2 8.3 8.4 8.5)
+TEMPLATES=(nginx_php-fpm apache_phpfpm apache_modphp)
+# The form shows the template as two lines: the web server, then (for Apache)
+# what runs PHP. nginx always runs it in PHP-FPM.
+WEB_LABELS=('nginx' 'apache')
+HANDLER_LABELS=('PHP-FPM' 'mod_php')
+# Default PHP of new sites. 7.4 is end of life: not offered as the default.
+PHP_VERSIONS=(8.2 8.3 8.4 8.5 8.6)
 
 # Defaults. TIMEZONE defaults to whatever the machine already uses.
 TEMPLATE='nginx_php-fpm'
 PHP_VERSION='8.3'
 WITH_EMAIL=0
+# WordPress Toolkit and the app installer (Joomla, Drupal, Nextcloud...): on by
+# default; a server that hosts no such sites can leave them out of the panel.
+# Only switches in server-software.ini - the admin can turn them on later.
+WITH_WPTOOLKIT=1
+WITH_APP_INSTALLER=1
 SSH_PORT='22'
 TIMEZONE=''
 SKIP_UPDATE=0
@@ -63,10 +72,16 @@ Run with no options for the interactive installer. Passing any option below
 runs non-interactively, with defaults for anything not specified.
 
 Options:
-  --template NAME     web server stack: nginx_php-fpm | apache_modphp  (default nginx_php-fpm)
-  --php VERSION       PHP version: ${PHP_VERSIONS[*]}                 (default 8.3)
+  --template NAME     web server stack                                 (default nginx_php-fpm)
+                        nginx_php-fpm   nginx + PHP-FPM
+                        apache_phpfpm   Apache + PHP-FPM (reads .htaccess)
+                        apache_modphp   Apache + mod_php (reads .htaccess)
+  --php VERSION       PHP version: ${PHP_VERSIONS[*]}             (default 8.3)
   --email             install the email stack (exim/dovecot)           (default off)
   --no-email          do not install the email stack
+  --no-wptoolkit      leave WordPress Toolkit out of the panel         (default on)
+  --no-app-installer  leave the app installer (Joomla, Drupal,
+                      Nextcloud...) out of the panel                   (default on)
   --ssh-port PORT     SSH port                                         (default 22)
   --timezone TZ       timezone, e.g. Europe/Bucharest                  (default: keep current)
   --skip-update       skip the initial dnf update and package install
@@ -78,8 +93,9 @@ Options:
 
 Examples:
   install.sh
-  install.sh --template apache_modphp --php 8.4 --email
+  install.sh --template apache_phpfpm --php 8.4 --email
   install.sh -y --ssh-port 22 --timezone Europe/Bucharest
+  install.sh --template apache_modphp --no-wptoolkit --no-app-installer
 EOF
 }
 
@@ -150,11 +166,16 @@ parse_args() {
             --php)
                 [ $# -ge 2 ] || die "--php needs a value"
                 in_list "$2" "${PHP_VERSIONS[@]}" \
-                    || die "invalid --php '$2'\n        valid: ${PHP_VERSIONS[*]}"
+                    || die "invalid --php '$2'\n        valid: ${PHP_VERSIONS[*]} (older versions can be added later in PHP Settings)"
                 PHP_VERSION=$2; saw_config=1; shift 2 ;;
 
             --email)      WITH_EMAIL=1; saw_config=1; shift ;;
             --no-email)   WITH_EMAIL=0; saw_config=1; shift ;;
+
+            --wptoolkit)        WITH_WPTOOLKIT=1;     saw_config=1; shift ;;
+            --no-wptoolkit)     WITH_WPTOOLKIT=0;     saw_config=1; shift ;;
+            --app-installer)    WITH_APP_INSTALLER=1; saw_config=1; shift ;;
+            --no-app-installer) WITH_APP_INSTALLER=0; saw_config=1; shift ;;
 
             --ssh-port)
                 [ $# -ge 2 ] || die "--ssh-port needs a value"
@@ -473,7 +494,7 @@ ui_caps() {
     # 60 is not arbitrary: the settings put their values at interior column 17,
     # and the centred Start button lands at (BOX_W - 2 - 24) / 2 - which is also
     # 17 at this width, so the button lines up with the value column. The widest
-    # row (the web-server chips) needs 57 of the 58 interior columns.
+    # row (the PHP version chips) fits easily in the 58 interior columns.
     BOX_W=60
     [ "$UI_COLS" -lt 64 ] && BOX_W=$(( UI_COLS - 4 ))
     [ "$BOX_W" -lt 40 ] && return 1
@@ -553,7 +574,7 @@ ui_repaint() {
     # 60 is not arbitrary: the settings put their values at interior column 17,
     # and the centred Start button lands at (BOX_W - 2 - 24) / 2 - which is also
     # 17 at this width, so the button lines up with the value column. The widest
-    # row (the web-server chips) needs 57 of the 58 interior columns.
+    # row (the PHP version chips) fits easily in the 58 interior columns.
     BOX_W=60
     [ "$UI_COLS" -lt 64 ] && BOX_W=$(( UI_COLS - 4 ))
     ui_cup_cache
@@ -661,12 +682,15 @@ _segments() {
 #=[ interactive form ]=================================================================================================
 
 ROW_TEMPLATE=0
-ROW_PHP=1
-ROW_EMAIL=2
-ROW_SSH=3
-ROW_TZ=4
-ROW_START=5
-ROW_MAX=5
+ROW_HANDLER=1
+ROW_PHP=2
+ROW_EMAIL=3
+ROW_WPTOOLKIT=4
+ROW_APPINST=5
+ROW_SSH=6
+ROW_TZ=7
+ROW_START=8
+ROW_MAX=8
 
 cursor=0
 
@@ -674,15 +698,17 @@ cursor=0
 # on a short terminal the layout silently loses the logo rather than the form.
 ui_layout() {
     ART_H=0
-    if [ "$UI_LINES" -ge 23 ] && [ "$BOX_W" -ge 45 ]; then
+    # The form alone takes ROW_MAX + 10 lines (L_ERROR below is the last one);
+    # the wordmark adds ART_ROWS + 1.
+    if [ "$UI_LINES" -ge $(( ROW_MAX + 10 + ART_ROWS + 1 )) ] && [ "$BOX_W" -ge 45 ]; then
         ART_H=$(( ART_ROWS + 1 ))    # wordmark plus a blank line
     fi
     L_TOP=$(( 1 + ART_H ))
     L_OS=$(( L_TOP + 1 ))
     L_FACTS=$(( L_TOP + 2 ))
     L_SEP1=$(( L_TOP + 3 ))
-    L_FIRST=$(( L_TOP + 4 ))     # settings run L_FIRST .. L_FIRST+4
-    L_SEP2=$(( L_FIRST + 5 ))
+    L_FIRST=$(( L_TOP + 4 ))     # settings run L_FIRST .. L_FIRST+ROW_MAX-1
+    L_SEP2=$(( L_FIRST + ROW_MAX ))
     L_START=$(( L_SEP2 + 1 ))
     L_BOT=$(( L_START + 1 ))
     L_HELP=$(( L_BOT + 1 ))      # flush under the box, no blank line
@@ -693,13 +719,22 @@ ui_layout() {
 declare -a UI_SHOWN=()
 UI_DIRTY=1
 
-# _template_label <value> -> R_TL
-_template_label() {
-    local i
-    for i in "${!TEMPLATES[@]}"; do
-        if [ "${TEMPLATES[$i]}" == "$1" ]; then R_TL=${TEMPLATE_LABELS[$i]}; return; fi
-    done
-    R_TL=$1
+# _template_parts <template> -> R_WEB (nginx|apache), R_HANDLER (PHP-FPM|mod_php)
+_template_parts() {
+    case $1 in
+        apache_modphp) R_WEB=apache; R_HANDLER=mod_php ;;
+        apache_phpfpm) R_WEB=apache; R_HANDLER=PHP-FPM ;;
+        *)             R_WEB=nginx;  R_HANDLER=PHP-FPM ;;
+    esac
+}
+
+# _template_of <web> <handler> -> TEMPLATE
+_template_of() {
+    if [ "$1" == "apache" ]; then
+        if [ "$2" == "mod_php" ]; then TEMPLATE=apache_modphp; else TEMPLATE=apache_phpfpm; fi
+    else
+        TEMPLATE=nginx_php-fpm
+    fi
 }
 
 # _cycle <list-name> <current> <delta> -> R_CYC
@@ -729,16 +764,26 @@ _index_of() {
 
 # _row_text <row> -> R_ROW. The rendered inside of one setting row.
 _row_text() {
-    local row=$1 sel=0 label body plain base='' marker email
+    local row=$1 sel=0 label body plain base='' marker email yn
     [ "$cursor" -eq "$row" ] && sel=1
     [ "$sel" -eq 1 ] && base="${T_BG_SEL}${T_FG_SEL}"
 
     case $row in
         "$ROW_TEMPLATE")
             label='Web server'
-            _template_label "$TEMPLATE"
-            _segments "$R_TL" "$sel" "${TEMPLATE_LABELS[@]}"
+            _template_parts "$TEMPLATE"
+            _segments "$R_WEB" "$sel" "${WEB_LABELS[@]}"
             body=$R_SEG; plain=$R_SEG_PLAIN ;;
+        "$ROW_HANDLER")
+            label='PHP runs in'
+            _template_parts "$TEMPLATE"
+            if [ "$R_WEB" == "apache" ]; then
+                _segments "$R_HANDLER" "$sel" "${HANDLER_LABELS[@]}"
+                body=$R_SEG; plain=$R_SEG_PLAIN
+            else
+                body="${T_WHITE}${T_BOLD}PHP-FPM${T_RESET}${base}   ${T_DIM}mod_php needs apache${T_RESET}${base}"
+                plain='PHP-FPM   mod_php needs apache'
+            fi ;;
         "$ROW_PHP")
             label='PHP version'
             _segments "$PHP_VERSION" "$sel" "${PHP_VERSIONS[@]}"
@@ -747,6 +792,16 @@ _row_text() {
             label='Email stack'
             email='no'; [ "$WITH_EMAIL" -eq 1 ] && email='yes'
             _segments "$email" "$sel" no yes
+            body=$R_SEG; plain=$R_SEG_PLAIN ;;
+        "$ROW_WPTOOLKIT")
+            label='WP Toolkit'
+            yn='no'; [ "$WITH_WPTOOLKIT" -eq 1 ] && yn='yes'
+            _segments "$yn" "$sel" no yes
+            body=$R_SEG; plain=$R_SEG_PLAIN ;;
+        "$ROW_APPINST")
+            label='App installer'
+            yn='no'; [ "$WITH_APP_INSTALLER" -eq 1 ] && yn='yes'
+            _segments "$yn" "$sel" no yes
             body=$R_SEG; plain=$R_SEG_PLAIN ;;
         "$ROW_SSH")
             label='SSH port'
@@ -1076,9 +1131,17 @@ run_form() {
 
 form_cycle() {
     case $cursor in
-        "$ROW_TEMPLATE") _cycle TEMPLATES "$TEMPLATE" "$1";       TEMPLATE=$R_CYC ;;
+        "$ROW_TEMPLATE")
+            _template_parts "$TEMPLATE"; local h=$R_HANDLER
+            _cycle WEB_LABELS "$R_WEB" "$1"; _template_of "$R_CYC" "$h" ;;
+        "$ROW_HANDLER")
+            _template_parts "$TEMPLATE"
+            [ "$R_WEB" == "apache" ] || return 0
+            _cycle HANDLER_LABELS "$R_HANDLER" "$1"; _template_of apache "$R_CYC" ;;
         "$ROW_PHP")      _cycle PHP_VERSIONS "$PHP_VERSION" "$1"; PHP_VERSION=$R_CYC ;;
         "$ROW_EMAIL")    WITH_EMAIL=$(( 1 - WITH_EMAIL )) ;;
+        "$ROW_WPTOOLKIT") WITH_WPTOOLKIT=$(( 1 - WITH_WPTOOLKIT )) ;;
+        "$ROW_APPINST")  WITH_APP_INSTALLER=$(( 1 - WITH_APP_INSTALLER )) ;;
     esac
 }
 
@@ -1122,6 +1185,8 @@ run_backend() {
         printf "  TEMPLATE=%s\n"     "$TEMPLATE"
         printf "  PHP_VERSION=%s\n"  "$PHP_VERSION"
         printf "  WITH_EMAIL=%s\n"   "$WITH_EMAIL"
+        printf "  WITH_WPTOOLKIT=%s\n" "$WITH_WPTOOLKIT"
+        printf "  WITH_APP_INSTALLER=%s\n" "$WITH_APP_INSTALLER"
         printf "  SSH_PORT=%s\n"     "$SSH_PORT"
         printf "  TIMEZONE=%s\n\n"   "$TIMEZONE"
         printf "  would run  bash %s %s\n\n" "$BACKEND" "${args[*]}"
@@ -1133,9 +1198,13 @@ run_backend() {
 
     local email_label='no'
     [ "$WITH_EMAIL" -eq 1 ] && email_label='yes'
+    # Both are on by default: name them only when left out.
+    local off=''
+    [ "$WITH_WPTOOLKIT" -eq 1 ]     || off="${off} · no wp toolkit"
+    [ "$WITH_APP_INSTALLER" -eq 1 ] || off="${off} · no app installer"
 
-    printf "\n  ${GREEN}▶${NC} %s · %s · php %s · email %s · ssh %s · %s\n" \
-        "$OS_PRETTY" "$TEMPLATE" "$PHP_VERSION" "$email_label" "$SSH_PORT" "$TIMEZONE"
+    printf "\n  ${GREEN}▶${NC} %s · %s · php %s · email %s%s · ssh %s · %s\n" \
+        "$OS_PRETTY" "$TEMPLATE" "$PHP_VERSION" "$email_label" "$off" "$SSH_PORT" "$TIMEZONE"
     printf "  ${GREY}log: %s/install_reqad.log${NC}\n\n" "$WORKDIR"
 
     cd "$WORKDIR" || die "cannot enter ${WORKDIR}"
@@ -1143,6 +1212,8 @@ run_backend() {
     TEMPLATE="$TEMPLATE" \
     PHP_VERSION="$PHP_VERSION" \
     WITH_EMAIL="$WITH_EMAIL" \
+    WITH_WPTOOLKIT="$WITH_WPTOOLKIT" \
+    WITH_APP_INSTALLER="$WITH_APP_INSTALLER" \
     SSH_PORT="$SSH_PORT" \
     TIMEZONE="$TIMEZONE" \
         bash "$script" "${args[@]}"
@@ -1150,7 +1221,19 @@ run_backend() {
 
 #=[ main ]=============================================================================================================
 
+# On a server that already runs Reqad (the installer run again), start the two
+# panel switches from its server-software.ini, so the defaults do not turn back
+# on what the admin turned off. A missing key means on. Options still win.
+ini_defaults() {
+    local ini=/usr/local/reqad/etc/server-software.ini
+    [ -r "$ini" ] || return 0
+    grep -q '^wptoolkit=0' "$ini"     && WITH_WPTOOLKIT=0
+    grep -q '^app_installer=0' "$ini" && WITH_APP_INSTALLER=0
+    return 0
+}
+
 main() {
+    ini_defaults
     parse_args "$@"
 
     [ -n "$TIMEZONE" ] || TIMEZONE=$(current_timezone)

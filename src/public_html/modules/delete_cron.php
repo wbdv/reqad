@@ -7,7 +7,12 @@ $cron_user = trim($_POST["cron_user"] ?? '');
 $errmsg     = '';
 $successmsg = '';
 
-if ($cron_line == '') {
+$cron_id = trim($_POST["cron_id"] ?? '');
+// A hosting account's job: removed by its id like on 2083 (its name line and
+// its recorded runs go with it).
+$cron_by_id = $cron_id !== '' && $cron_type === 'user' && $cron_user !== 'root';
+
+if (!$cron_by_id && $cron_line == '') {
     $errmsg = "Error: No cron entry specified.";
 }
 
@@ -37,7 +42,15 @@ if ($errmsg == '' && $cron_type == 'user') {
 
 $cron_file = $cron_type === 'global' ? '/etc/crontab' : '/var/spool/cron/' . $cron_user;
 
-if ($errmsg == '') {
+if ($errmsg == '' && $cron_by_id) {
+    $r = preg_match('/^x?[a-z0-9]{7,8}$/', $cron_id) ? cron_delete($cron_user, $cron_id) : result_error('Invalid cron job.');
+    if (!$r['ok']) {
+        $errmsg = 'Error: '.$r['error'];
+    } else {
+        $successmsg = "Cron job for user $cron_user successfully deleted.";
+        error_log(date("Y-m-d H:i:s") . substr((string)microtime(), 1, 8) . " " . $_SERVER["REMOTE_ADDR"] . " " . auth_user() . " delete cron (user=$cron_user, id=$cron_id): $cron_line\n", 3, '../log/route_log');
+    }
+} elseif ($errmsg == '') {
     // Same helper as edit_cron.php — whitespace-normalised match, owner/mode
     // preserved. Called with no replacement line, it deletes the entry.
     $cmd = 'sudo ' . _PATH . '/scripts/cron_edit.sh ' . escapeshellarg($cron_file) . ' '

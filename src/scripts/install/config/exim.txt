@@ -444,8 +444,14 @@ add_environment = PATH=/usr/bin::/bin
 #         Specifies access control lists for incoming SMTP mail      #
 ######################################################################
 
+### --- Reqad managed (spam-refuse) --- ###
+# Inbound mail scoring over this many spam points is refused (550); 0 = never.
+# Edited from the panel: Email > Exim > Settings > Spam.
+REQAD_SPAM_REFUSE = 15
+### --- end Reqad managed (spam-refuse) --- ###
+
 ### --- Reqad managed (forward-spam) --- ###
-# yes = the forwards router does not pass on mail tagged X-Spam-Flag: YES.
+# yes = mail tagged X-Spam-Flag: YES is forwarded only to mailboxes here.
 # Edited from the panel: Email > Exim > Settings > Forwarding.
 REQAD_NO_FORWARD_SPAM = yes
 ### --- end Reqad managed (forward-spam) --- ###
@@ -865,9 +871,8 @@ acl_check_data:
           add_header = X-Spam-Flag: NO
           log_message = SpamAssassin as $acl_m_sauser detected message as NOT spam ($spam_score)
 
-  # And reject if the SpamAssassin score is greater than ten
-  
-  deny    condition = ${if >{$spam_score_int}{150} {1}}
+  # Reqad: refuse mail scoring over REQAD_SPAM_REFUSE points (0 = never).
+  deny    condition = ${if and{{>{REQAD_SPAM_REFUSE}{0}}{>{$spam_score_int}{${eval:REQAD_SPAM_REFUSE*10}}}}{1}{0}}
           message   = Your message scored $spam_score SpamAssassin point. Report follows:\n\
    	    	        $spam_report
 
@@ -975,7 +980,12 @@ begin routers
 # with dkim_strict = 0 that silently sent them UNSIGNED. Fall back to the From:
 # header domain. The dsearch still gates it: we can only sign for a domain we
 # actually host, and it detaints the value for use in the key path.
-DKIM_DOMAIN = ${lookup{${if def:sender_address_domain {$sender_address_domain}{${domain:$h_From:}}}}dsearch{/etc/exim/domains/}}
+# BEGIN reqad-dkim-domain (scripts/update/setup_exim_dkim_local.sh)
+# Domain to sign with: the envelope sender's, else (bounces) the From: one;
+# site mail (<account>@<hostname>) gets its From: domain when that domain is
+# the same account's, else the hostname's key.
+DKIM_DOMAIN = ${lookup{${lc:${if def:sender_address_domain {${if and{{eq{$sender_address_domain}{$primary_hostname}}{!eq{$sender_ident}{}}{eq{${lookup{${lc:${domain:$h_From:}}}lsearch{/etc/exim/userdomains}}}{$sender_ident}}} {${domain:$h_From:}}{$sender_address_domain}}} {${domain:$h_From:}}}}}dsearch{/etc/exim/domains/}{$value}{${if and{{eq{$sender_address_domain}{$primary_hostname}}{exists{/etc/exim/keys/${primary_hostname}.private.key}}}{$primary_hostname}}}}
+# END reqad-dkim-domain
 DKIM_PRIVATE_KEY = /etc/exim/keys/${lookup{$sender_address_domain}dsearch{/etc/exim/domains/}}.private.key"
 
 dnslookup:
@@ -1059,10 +1069,10 @@ virtual_autoreply:
 forwards:
   driver = redirect
   domains = dsearch;/etc/exim/forwards
-  data = ${lookup{$local_part}lsearch{/etc/exim/forwards/${domain_data}}}
-  # Reqad: skip the forward when the message is marked as spam and
-  # REQAD_NO_FORWARD_SPAM is yes. Declining (not :blackhole:) keeps unseen working.
-  condition = ${if or{{eq{$received_protocol}{spam-scanned}}{and{{eq{REQAD_NO_FORWARD_SPAM}{yes}}{eqi{$h_X-Spam-Flag:}{YES}}}}}{no}{yes}}
+  # Reqad: when the message is marked as spam and REQAD_NO_FORWARD_SPAM is yes,
+  # forward it only to mailboxes on this server; none left = the router declines.
+  data = ${if and{{eq{REQAD_NO_FORWARD_SPAM}{yes}}{eqi{$h_X-Spam-Flag:}{YES}}}{${filter{<, ${lookup{$local_part}lsearch{/etc/exim/forwards/${domain_data}}}}{match_domain{${domain:$item}}{+local_domains}}}}{${lookup{$local_part}lsearch{/etc/exim/forwards/${domain_data}}}}}
+  condition = ${if eq{$received_protocol}{spam-scanned}{no}{yes}}
   pipe_transport = address_pipe
   unseen
 
@@ -1136,6 +1146,8 @@ lookuphost:
 
 system_aliases:
   driver = redirect
+  # reqad: /etc/aliases only for the server itself, not for hosted domains
+  domains = @ : localhost : localhost.localdomain
   allow_fail
   allow_defer
   data = ${lookup{$local_part}lsearch{/etc/aliases}}

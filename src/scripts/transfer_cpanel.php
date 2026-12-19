@@ -18,7 +18,10 @@
  *      aliases (parked domains);
  *   3. the home folder, copied AS the account (tar over ssh), without what is
  *      cPanel's own (mail, etc, logs, ssl, .cpanel...), and the sites'
- *      AWStats history (~/tmp/awstats) into the visitor stats;
+ *      AWStats history (~/tmp/awstats) into the visitor stats; then its FTP
+ *      accounts (name@domain, /etc/proftpd/<user>) with their passwords and
+ *      folders, made by the Pure-FTPd add-on (filter transfer.ftp, part
+ *      'ftp'; without the add-on or with its FTP users off, a warning);
  *   4. databases with their users and passwords (the hashes), owners of
  *      views/triggers/routines pointed at the account's own users;
  *   5. mail: mailboxes with their passwords, the mail itself, forwarders,
@@ -47,111 +50,8 @@
  * Usage: transfer_cpanel.php --job=<id>
  */
 
-if (posix_geteuid() !== 0)
-    exit("ERROR: run as root\n");
-
-require_once '/usr/local/reqad/public_html/defines.php';
-require_once '/usr/local/reqad/public_html/modules/functions.php';
-foreach (glob(_PATH.'/app/functions/*.php') as $app_functions_file)
-    require_once $app_functions_file;
-require_once _PATH.'/app/auth/auth.php';     /* the account's contact address */
-$db->busyTimeout(10000);   /* the panel and other jobs write too: wait, do not fail */
-plugins_load();
-
-$opt = getopt('', array('job:'));
-$JOB = transfer_job_get((string)($opt['job'] ?? ''));
-if (!$JOB)
-    exit("usage: transfer_cpanel.php --job=<id>\n");
-
-define('TR_PHP', '/opt/reqad/php-current/usr/bin/php -c /etc/reqad/php-fpm/php.ini');
-/* a systemd unit has no HOME: mysql, mysqldump and the importers find root's settings there */
-putenv('HOME=/root');
-define('TR_VAR', '/var/lib/reqad/transfer');
-
-/* the versions chosen for PHP versions this server does not have */
-transfer_php_map((array)($JOB['php_map'] ?? array()));
-
-$ssh = transfer_ssh($JOB['server'], (int)$JOB['port'], $JOB['ruser'], $err);
-if ($err !== '')
-    exit("ERROR: $err\n");
-/* the panel's key and known_hosts (reqad's); keep long copies alive */
-$SSH = 'runuser -u reqad -- '.preg_replace('/^ssh /', 'ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=10 ', $ssh);
-
-$STATE = transfer_job_state($JOB['id']);
-$STATE['status']  = 'running';
-$STATE['started'] = $STATE['started'] ?? time();
-$STATE['pid']     = getmypid();
-/* resellers first: their accounts are given to them as they come */
-usort($JOB['accounts'], function ($x, $y) { return (int)!empty($y['reseller']) - (int)!empty($x['reseller']); });
-foreach ($JOB['accounts'] as $a)
-    if (!isset($STATE['accounts'][$a['user']]) || in_array($STATE['accounts'][$a['user']]['status'] ?? '', array('running', 'stopped'), true))
-        $STATE['accounts'][$a['user']] = array('status' => 'queued', 'step' => '', 'detail' => '', 'warnings' => 0);
-/* the DNS zones: one row '_dns' (an account name never starts with _) */
-$ZONES = (array)($JOB['zones'] ?? array());
-if ($ZONES && (!isset($STATE['accounts']['_dns']) || in_array($STATE['accounts']['_dns']['status'] ?? '', array('running', 'stopped'), true)))
-    $STATE['accounts']['_dns'] = array('status' => 'queued', 'step' => '', 'detail' => '', 'warnings' => 0);
-tr_state_save(true);
-transfer_job_log($JOB['id'], 'Running: '.implode(' and ', array_filter(array(
-    $JOB['accounts'] ? count($JOB['accounts']).' account'.(count($JOB['accounts']) === 1 ? '' : 's') : '',
-    $ZONES ? count($ZONES).' DNS zone'.(count($ZONES) === 1 ? '' : 's') : ''))).' (pid '.getmypid().').');
-
-@mkdir(TR_VAR.'/accounts', 0700, true);
-@chmod(TR_VAR, 0700);
-/* what a stopped job left (pulled filters, autoresponders, spam lists) */
-foreach (glob(TR_VAR.'/*', GLOB_ONLYDIR) ?: array() as $old)
-    if (preg_match('#/[a-f0-9]{16}$#', $old) && basename($old) !== $JOB['id'])
-        exec('rm -rf '.escapeshellarg($old));
-
-foreach ($JOB['accounts'] as $a) {
-    $u = $a['user'];
-    if (in_array($STATE['accounts'][$u]['status'] ?? '', array('done', 'warn'), true))
-        continue;
-    $STATE['accounts'][$u] = array('status' => 'running', 'step' => 'Starting', 'detail' => '', 'warnings' => 0, 'started' => time());
-    tr_state_save(true);
-    tr_log($u, '=== '.$u.' ('.$a['domain'].') from '.$JOB['server'].' ===');
-    $ok = false;
-    try {
-        $ok = tr_account($a);
-    } catch (Throwable $e) {
-        tr_log($u, 'ERROR: '.$e->getMessage().' ('.basename($e->getFile()).':'.$e->getLine().')');
-    }
-    $w = (int)$STATE['accounts'][$u]['warnings'];
-    $STATE['accounts'][$u]['status'] = $ok ? ($w ? 'warn' : 'done') : 'failed';
-    $STATE['accounts'][$u]['step'] = $ok ? 'Done' : $STATE['accounts'][$u]['step'];
-    $STATE['accounts'][$u]['finished'] = time();
-    tr_log($u, $ok ? ('Finished'.($w ? " with $w thing".($w === 1 ? '' : 's').' to check (marked with !).' : '.')) : 'Stopped: the account was not finished.');
-    transfer_job_log($JOB['id'], "$u ({$a['domain']}): ".($ok ? ($w ? "done, $w thing".($w === 1 ? '' : 's').' to check' : 'done') : 'failed at "'.$STATE['accounts'][$u]['step'].'"'));
-    tr_state_save(true);
-    exec('rm -rf '.escapeshellarg(TR_VAR.'/'.$JOB['id'].'/'.$u));
-}
-if ($ZONES && !in_array($STATE['accounts']['_dns']['status'] ?? '', array('done', 'warn'), true)) {
-    $STATE['accounts']['_dns'] = array('status' => 'running', 'step' => 'Starting', 'detail' => '', 'warnings' => 0, 'started' => time());
-    tr_state_save(true);
-    tr_log('_dns', '=== '.count($ZONES).' DNS zone'.(count($ZONES) === 1 ? '' : 's').' from '.$JOB['server'].' ===');
-    $ok = false;
-    try {
-        $ok = tr_zones($ZONES);
-    } catch (Throwable $e) {
-        tr_log('_dns', 'ERROR: '.$e->getMessage().' ('.basename($e->getFile()).':'.$e->getLine().')');
-    }
-    $w = (int)$STATE['accounts']['_dns']['warnings'];
-    $STATE['accounts']['_dns']['status'] = $ok ? ($w ? 'warn' : 'done') : 'failed';
-    $STATE['accounts']['_dns']['finished'] = time();
-    transfer_job_log($JOB['id'], 'DNS zones: '.($ok ? $STATE['accounts']['_dns']['step'] : 'failed').($w ? ", $w thing".($w === 1 ? '' : 's').' to check' : '').'.');
-    tr_state_save(true);
-}
-@rmdir(TR_VAR.'/'.$JOB['id']);
-if ($JOB['accounts'])
-    shell_exec(_PATH.'/scripts/update_email_sni >/dev/null 2>&1 &');
-$STATE['status'] = 'done';
-$STATE['finished'] = time();
-tr_state_save(true);
-$n = array('done' => 0, 'warn' => 0, 'failed' => 0);
-foreach ($STATE['accounts'] as $x)
-    if (isset($n[$x['status'] ?? '']))
-        $n[$x['status']]++;
-transfer_job_log($JOB['id'], "Finished: {$n['done']} done, {$n['warn']} to check, {$n['failed']} failed.");
-exit(0);
+require_once __DIR__.'/transfer/common.php';
+tr_run();
 
 
 /* ======================================================================== */
@@ -276,153 +176,23 @@ function tr_zones(array $zones) {
     return $made > 0 || $bad === 0;
 }
 
-function tr_state_save($now = false) {
-    global $JOB, $STATE;
-    static $last = 0;
-    if (!$now && microtime(true) - $last < 2)
-        return;
-    $last = microtime(true);
-    $f = transfer_job_file($JOB['id'], 'state.json');
-    @file_put_contents($f.'.tmp', json_encode($STATE, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-    @chmod($f.'.tmp', 0640);
-    @chgrp($f.'.tmp', 'reqad');
-    @rename($f.'.tmp', $f);
-}
-
-function tr_log($u, $msg) {
-    global $JOB;
-    $f = transfer_job_file($JOB['id'], $u.'.log');
-    $new = !is_file($f);
-    $lines = '';
-    foreach (explode("\n", rtrim((string)$msg, "\n")) as $l)
-        $lines .= date('H:i:s').' '.$l."\n";
-    @file_put_contents($f, $lines, FILE_APPEND);
-    if ($new) {
-        @chmod($f, 0640);
-        @chgrp($f, 'reqad');
-    }
-}
-
-function tr_warn($u, $msg) {
-    global $STATE;
-    $STATE['accounts'][$u]['warnings'] = (int)($STATE['accounts'][$u]['warnings'] ?? 0) + 1;
-    tr_log($u, '  ! '.$msg);
-    tr_state_save();
-}
-
-function tr_step($u, $step, $detail = '') {
-    global $STATE;
-    $STATE['accounts'][$u]['step'] = $step;
-    $STATE['accounts'][$u]['detail'] = $detail;
-    tr_log($u, '-- '.$step.($detail !== '' ? ': '.$detail : ''));
-    tr_state_save(true);
-}
-
-function tr_detail($u, $detail) {
-    global $STATE;
-    $STATE['accounts'][$u]['detail'] = $detail;
-    tr_state_save();
-}
-
-/* warnings of a result_ok(), each as a ! line; "does not point here yet"
-   is what every site of a transfer says until its DNS is switched */
-function tr_warnings($u, array $r, $prefix = '') {
-    foreach ((array)($r['warnings'] ?? array()) as $w)
-        if (trim((string)$w) !== '' && !preg_match('/ points to .*not to this server| has no address in DNS yet|is not on this server: add its mail records/', $w))
-            tr_warn($u, $prefix.$w);
-}
-
-/* a script on the cPanel server with $args as its $1, $2... (each checked by
-   the caller, and quoted here); its output */
-function tr_remote($script, array $args = array(), $timeout = 300) {
-    global $SSH;
-    $cmd = ($args ? 'set -- '.implode(' ', array_map('escapeshellarg', $args))."\n" : '').$script;
-    return transfer_remote($SSH, $cmd, '', $timeout);
-}
-
-/*
- * Stream the output of $remote (a command on the cPanel server) into the stdin
- * of $local (a command here). $filter: called with each line (a dump), returns
- * what goes on. Progress goes to the account's state every few seconds.
- * array(ok, bytes, error text of either side)
- */
-function tr_pipe($u, $remote, $local, $label, $total = 0, $filter = null) {
-    global $SSH;
-    $rerr = tempnam(sys_get_temp_dir(), 'rqtr');
-    $lerr = tempnam(sys_get_temp_dir(), 'rqtl');
-    $rp = proc_open($SSH.' '.escapeshellarg($remote), array(0 => array('file', '/dev/null', 'r'), 1 => array('pipe', 'w'), 2 => array('file', $rerr, 'w')), $rpipes);
-    $lp = proc_open($local, array(0 => array('pipe', 'r'), 1 => array('file', $lerr, 'a'), 2 => array('file', $lerr, 'a')), $lpipes);
-    if (!is_resource($rp) || !is_resource($lp)) {
-        @unlink($rerr);
-        @unlink($lerr);
-        return array(false, 0, 'could not start the copy');
-    }
-    $bytes = 0;
-    $broken = false;
-    $t0 = microtime(true);
-    while (!feof($rpipes[1])) {
-        $chunk = $filter ? fgets($rpipes[1]) : fread($rpipes[1], 1048576);
-        if ($chunk === false || $chunk === '')
-            continue;
-        $bytes += strlen($chunk);
-        if ($filter)
-            $chunk = $filter($chunk);
-        for ($off = 0, $n = strlen($chunk); $off < $n; $off += $w) {
-            $w = @fwrite($lpipes[0], substr($chunk, $off, 1048576));
-            if ($w === false || $w === 0) {
-                $broken = true;
-                break 2;
-            }
-        }
-        tr_detail($u, $label.': '.transfer_bytes($bytes).($total > 0 ? ' of about '.transfer_bytes($total) : '')
-                      .', '.transfer_bytes($bytes / max(1, microtime(true) - $t0)).'/s');
-    }
-    if ($broken)
-        proc_terminate($rp);
-    fclose($rpipes[1]);
-    fclose($lpipes[0]);
-    $rrc = proc_close($rp);
-    $lrc = proc_close($lp);
-    $e = trim(implode("\n", array_slice(array_filter(array_map('trim', explode("\n", (string)@file_get_contents($rerr)."\n".(string)@file_get_contents($lerr)))), -12)));
-    @unlink($rerr);
-    @unlink($lerr);
-    return array(!$broken && $rrc === 0 && $lrc === 0, $bytes, $e);
-}
-
-/* the account's file in /var/lib/reqad/transfer/accounts: made by a transfer */
-function tr_marker($u, array $set = null) {
-    $f = TR_VAR.'/accounts/'.$u.'.json';
-    if ($set === null) {
-        $m = json_decode((string)@file_get_contents($f), true);
-        return is_array($m) ? $m : null;
-    }
-    file_put_contents($f, json_encode($set, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-    chmod($f, 0600);
-    return $set;
-}
-
-/* run one of the import_cpanel_*.php scripts; its output into the log */
-function tr_import($u, $script, array $args) {
-    $cmd = TR_PHP.' '._PATH.'/scripts/'.$script.' '.implode(' ', array_map('escapeshellarg', $args)).' 2>&1';
-    exec($cmd, $out, $rc);
-    foreach ($out as $l)
-        if (trim($l) !== '')
-            tr_log($u, '   '.rtrim($l));
-    if ($rc !== 0)
-        tr_warn($u, $script.' ended with an error (see above).');
-    return $out;
-}
-
 /* A filter import that left rules out (other than cPanel's bounce guard
    `if not first_delivery and error_message`) makes the account "to check":
    that mail would otherwise go somewhere else than it did on cPanel. */
 function tr_import_filters($u, $label, array $args) {
     $n = 0;
+    $over = array();
     foreach (tr_import($u, 'import_cpanel_filters.php', $args) as $l)
         if (preg_match('/^\s*· /u', $l) && strpos($l, 'boilerplate') === false)
             $n++;
+        elseif (preg_match('/^\s*OVER LIMIT\s+(.*)$/', $l, $m))
+            $over[] = $m[1];
     if ($n)
         tr_warn($u, "$label: $n filter rule(s) could not be converted (see above), set them up by hand.");
+    /* a group filter with more addresses than Sieve allows (cPanel had no
+       limit): imported, but it forwards nothing until the limit is raised */
+    foreach ($over as $o)
+        tr_warn($u, "$label: filter $o");
 }
 
 /* The account's lines of the IP map: each site's address on cPanel (its own
@@ -462,21 +232,6 @@ function tr_ip_map($u, array $sites, array $f) {
                .($mail ? '; mail from '.implode('; ', array_map(function ($a, $d) { return $a.' ('.implode(', ', $d).')'; }, array_keys($mail), $mail)) : '').'.');
 }
 
-/* a local version for a cPanel one: the same, else the one chosen for it on
-   the PHP step, else the nearest newer */
-function tr_local_php($u, $version, $what) {
-    if ($version === '')
-        return '';
-    if (transfer_php_local($version)['status'] === 'installed')
-        return $version;
-    $near = transfer_php_nearest($version);
-    if (isset(transfer_php_map()[$version]))
-        tr_log($u, "$what: PHP $version is not installed here, PHP $near is used instead (chosen for the transfer).");
-    else
-        tr_warn($u, "$what: PHP $version is not installed here, PHP ".($near ?: 'default').' is used instead. Install PHP '.$version.' in PHP Settings and switch the site back if it needs it.');
-    return $near;
-}
-
 /* what the cPanel server has of the account (passwords and keys included,
    kept in memory only) */
 function tr_facts($u, array $sites) {
@@ -489,6 +244,25 @@ u="$1"; shift
 h=$(getent passwd "$u" | cut -d: -f6)
 if [ -z "$h" ] || [ ! -d "$h" ]; then echo "@@RQ nouser"; exit 0; fi
 b64() { [ -f "$1" ] && [ ! -L "$1" ] && base64 -w0 < "$1" 2>/dev/null; echo; }
+# Dovecot there reads gzipped mail (mail_compress, zlib before 2.4): then a
+# mailbox may hold some. gzbox = exit 0 at its first gzipped message in a cur/
+# (2 bytes read, real files only, never through a link).
+gzmail=0
+{ doveconf -n 2>/dev/null || cat /etc/dovecot/dovecot.conf 2>/dev/null; } | grep -qE '^[^#]*\b(mail_compress|zlib)\b' && gzmail=1
+gzbox() { timeout 120 perl -e '
+  my $m = shift; my @d = ("$m/cur");
+  if (opendir(my $h, $m)) { push @d, map { "$m/$_/cur" } grep { /^\.[^.]/ } readdir $h; closedir $h }
+  for my $c (@d) {
+    lstat $c; next unless -d _;
+    opendir(my $ch, $c) or next;
+    while (defined(my $f = readdir $ch)) {
+      next if $f =~ /^\./; lstat "$c/$f"; next unless -f _;
+      open(my $fh, "<", "$c/$f") or next; my $b = ""; read($fh, $b, 2); close $fh;
+      exit 0 if $b eq "\x1f\x8b";
+    }
+  }
+  exit 1;' "$1"; }
+echo "@@RQ gzon"; echo "$gzmail"
 echo "@@RQ home"; echo "$h"
 echo "@@RQ shell"; getent passwd "$u" | cut -d: -f7
 echo "@@RQ hash"; getent shadow "$u" | cut -d: -f2
@@ -500,6 +274,7 @@ p=$(grep -m1 '^PLAN=' "/var/cpanel/users/$u" 2>/dev/null | cut -d= -f2-)
 echo "@@RQ plan"; printf '%s\n' "$p"
 case "$p" in ''|*/*|.*) ;; *) [ -s "/var/cpanel/packages/$p" ] && [ ! -L "/var/cpanel/packages/$p" ] && { echo "@@RQ pkg"; b64 "/var/cpanel/packages/$p"; } ;; esac
 echo "@@RQ owner"; grep -m1 '^OWNER=' "/var/cpanel/users/$u" 2>/dev/null | cut -d= -f2-
+echo "@@RQ locale"; grep -m1 '^LOCALE=' "/var/cpanel/users/$u" 2>/dev/null | cut -d= -f2-
 echo "@@RQ limits"; grep -E '^(BWLIMIT|MAXPOP|MAXSQL|MAXADDON|MAXSUB|MAXPARK|MAXPASSENGERAPPS|MAX_EMAILACCT_QUOTA)=' "/var/cpanel/users/$u" 2>/dev/null | base64 -w0; echo
 echo "@@RQ disklimit"; whmapi1 --output=json accountsummary user="$u" 2>/dev/null | base64 -w0; echo
 r=$(grep -m1 "^$u:" /var/cpanel/resellers 2>/dev/null); [ -n "$r" ] && { echo "@@RQ reseller"; printf '%s\n' "${r#*:}"; }
@@ -521,6 +296,9 @@ for d in $(awk -F': ' -v u="$u" '$2==u{print $1}' /etc/userdomains 2>/dev/null);
   if [ -d "$h/mail/$d" ] && [ ! -L "$h/mail/$d" ]; then
     echo "@@RQ maildu $d"; timeout 120 du -sb "$h/mail/$d" 2>/dev/null | cut -f1
     for m in "$h/mail/$d"/*/; do [ -d "${m}storage" ] && { b=${m%/}; echo "@@RQ mdbox $d ${b##*/}"; }; done
+    if [ "$gzmail" = 1 ]; then
+      for m in "$h/mail/$d"/*/; do b=${m%/}; [ -L "$b" ] && continue; gzbox "$b" && echo "@@RQ gzmail $d ${b##*/}"; done
+    fi
   fi
 done
 for s in "$@"; do
@@ -536,9 +314,16 @@ if [ -d "$h/.autorespond" ] && [ ! -L "$h/.autorespond" ]; then
   for f in "$h/.autorespond"/*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; echo "@@RQ ar ${f##*/}"; b64 "$f"; done
 fi
 echo "@@RQ dbs"; whmapi1 --output=json list_mysql_databases_and_users user="$u" 2>/dev/null | base64 -w0; echo
+fl="/etc/proftpd/$u"; [ -f "$fl" ] || fl="/etc/pure-ftpd/$u"
+if [ -f "$fl" ] && [ ! -L "$fl" ]; then
+  echo "@@RQ ftp"
+  awk -F: 'index($1, "@") > 1 { print $1 ":" $2 ":" $6 }' "$fl" | while IFS=: read -r l p d; do
+    e=0; [ -d "$d" ] && e=1; printf '%s:%s:%s:%s\n' "$l" "$p" "$e" "$d"
+  done | base64 -w0; echo
+fi
 SH;
-    $f = array('home' => '', 'shell' => '', 'hash' => '', 'suspended' => false, 'contact' => '', 'doms' => array(), 'cron' => '', 'prefs' => '', 'spambox' => false,
-               'ar' => array(), 'dbs' => array(), 'ssl' => array(), 'plan' => '', 'pkg' => null, 'own' => array(), 'owner' => '', 'reseller' => null,
+    $f = array('home' => '', 'shell' => '', 'hash' => '', 'suspended' => false, 'contact' => '', 'locale' => '', 'doms' => array(), 'cron' => '', 'prefs' => '', 'spambox' => false,
+               'ar' => array(), 'dbs' => array(), 'ssl' => array(), 'gzon' => false, 'ftp' => array(), 'plan' => '', 'pkg' => null, 'own' => array(), 'owner' => '', 'reseller' => null,
                'ip' => array('main' => '', 'acct' => '', 'own' => array(), 'nat' => array(), 'mail' => array(), 'mailall' => ''));
     $ipn = function ($x) { $b = @inet_pton(trim((string)$x)); return $b === false ? '' : (string)inet_ntop($b); };
     $out = tr_remote($script, $args, 600);
@@ -547,7 +332,7 @@ SH;
     $dom = function ($d) use (&$f) {
         if (!isset($f['doms'][$d]))
             $f['doms'][$d] = array('route' => 'local', 'shadow' => '', 'valiases' => '', 'dkim' => '', 'vfilter' => '', 'filters' => array(),
-                                   'maildu' => 0, 'mdbox' => array());
+                                   'maildu' => 0, 'mdbox' => array(), 'gz' => array());
         return $d;
     };
     foreach (transfer_sections($out) as $s) {
@@ -558,6 +343,7 @@ SH;
         switch ($name) {
             case 'nouser':    throw new Exception("The cPanel server has no user $arg.");
             case 'home':      $f['home'] = $first; break;
+            case 'gzon':      $f['gzon'] = $first === '1'; break;
             case 'shell':     $f['shell'] = $first; break;
             case 'hash':      $f['hash'] = $first; break;
             case 'suspended': $f['suspended'] = $first === 'yes'; break;
@@ -568,6 +354,10 @@ SH;
                         break;
                     }
                 break;
+            case 'locale':    /* cPanel's language code: en, ro, fr, pt_br, es_419... */
+                if (preg_match('/^[a-z]{2,3}(_[a-z0-9]{2,8})?$/', strtolower($first)))
+                    $f['locale'] = strtolower($first);
+                break;
             case 'dom':       if (valid_domain($p[0])) $f['doms'][$dom($p[0])]['route'] = $p[1] ?? 'local'; break;
             case 'shadow': case 'valiases': case 'dkim': case 'vfilter':
                 if (valid_domain($p[0])) $f['doms'][$dom($p[0])][$name] = $b64;
@@ -577,6 +367,7 @@ SH;
                 break;
             case 'maildu':    if (valid_domain($p[0])) $f['doms'][$dom($p[0])]['maildu'] = (float)$first; break;
             case 'mdbox':     if (valid_domain($p[0]) && valid_email_user($p[1] ?? '')) $f['doms'][$dom($p[0])]['mdbox'][] = $p[1]; break;
+            case 'gzmail':    if (valid_domain($p[0]) && valid_email_user($p[1] ?? '')) $f['doms'][$dom($p[0])]['gz'][] = $p[1]; break;
             case 'ssl':       if (valid_domain($p[0])) $f['ssl'][$p[0]] = $b64; break;
             case 'cron':      $f['cron'] = $b64; break;
             case 'plan':      $f['plan'] = mb_substr($first, 0, 100); break;
@@ -601,6 +392,13 @@ SH;
             case 'spambox':   $f['spambox'] = true; break;
             case 'ar':        if (preg_match('/^[A-Za-z0-9@._+=-]{1,200}$/', $arg) && $arg[0] !== '.') $f['ar'][$arg] = $b64; break;
             case 'dbs':       $f['dbs'] = (array)(json_decode($b64, true)['data'] ?? array()); break;
+            case 'ftp':       /* "<login>:<hash>:<folder there 0|1>:<folder>" */
+                foreach (explode("\n", $b64) as $l) {
+                    $q = explode(':', rtrim($l, "\r"), 4);
+                    if (count($q) === 4 && strpos($q[0], '@') > 0 && strlen($q[0]) <= 300 && $q[3] !== '' && $q[3][0] === '/')
+                        $f['ftp'][] = array('login' => $q[0], 'hash' => $q[1], 'exists' => $q[2] === '1', 'dir' => $q[3]);
+                }
+                break;
             case 'ipmain':    $f['ip']['main'] = $ipn($first); break;
             case 'ipacct':    $f['ip']['acct'] = $ipn($first); break;
             case 'mailipall': $f['ip']['mailall'] = $ipn($first); break;
@@ -627,18 +425,34 @@ function tr_boxes($shadow) {
     return $boxes;
 }
 
-/* the cPanel account's mail domains: those with mailboxes, forwarders or autoresponders */
-function tr_mail_domains(array $f) {
+/* the cPanel account's mail domains: those with mailboxes, forwarders,
+   autoresponders, domain filters or a default address that is not a refusal
+   (its mail is refused here, as an unknown address; the rest comes along),
+   and the parked domains made sites for their mail ($also) */
+function tr_mail_domains(array $f, $u, array $also = array()) {
     $out = array();
     foreach ($f['doms'] as $d => $x) {
         $ar = false;
         foreach (array_keys($f['ar']) as $n)
             if (substr($n, -strlen($d) - 1) === '@'.$d || strpos($n, '@'.$d.'.') !== false)
                 $ar = true;
-        if (tr_boxes($x['shadow']) || tr_forwards($x['valiases'], $d, '')[0] || $ar)
+        if (tr_boxes($x['shadow']) || tr_forwards($x['valiases'], $d, '')[0] || $ar
+            || trim($x['vfilter']) !== '' || tr_catchall($x['valiases'], $u) !== '' || in_array($d, $also, true))
             $out[$d] = true;
     }
     return $out;
+}
+
+/* the default address (*) of cPanel's /etc/valiases/<domain> when it
+   delivers somewhere ('' = none, :fail: / :blackhole:, or cPanel's own
+   default: the account's system mailbox, which most domains have) */
+function tr_catchall($text, $ruser) {
+    foreach (explode("\n", (string)$text) as $line)
+        if (preg_match('/^\*\s*:\s*(.*)$/', trim($line), $m)) {
+            $v = trim(trim($m[1]), '"');
+            return ($v === '' || $v[0] === ':' || $v === $ruser) ? '' : $v;
+        }
+    return '';
 }
 
 /*
@@ -680,6 +494,9 @@ function tr_forwards($text, $domain, $ruser) {
                 continue;
             if ($t[0] === '|') {
                 if (strpos($t, 'autorespond') !== false)
+                    continue;
+                /* a Mailman list's address: the lists are taken by tr_mailman() */
+                if (preg_match('#/mailman/mail/mailman\s#', $t))
                     continue;
                 if ($pipe === '')
                     $pipe = trim(substr($t, 1));
@@ -728,13 +545,29 @@ function tr_account(array $a) {
     $main = $r['accounts'][0]['domain'] ?? '';
     if ($main === '' || !$sites)
         throw new Exception("The cPanel server shows no sites for $u.");
+    /* parked domains with mail (chosen on the Transfer step): an alias here
+       cannot have mail, so each becomes a site of its own showing the same
+       folder (its docroot on cPanel: the main site's, or its parent's) */
+    $park_addon = array_flip((array)($a['park_addon'] ?? array()));
+    $main_docroot = '';
+    foreach ($sites as $s)
+        if ($s['type'] === 'main')
+            $main_docroot = (string)$s['docroot'];
+    foreach ($sites as $i => $s)
+        if ($s['type'] === 'parked' && isset($park_addon[$s['domain']])) {
+            $sites[$i]['type'] = 'addon';
+            $sites[$i]['parked'] = true;
+            $sites[$i]['twin'] = '';
+            if ((string)$s['docroot'] === '')
+                $sites[$i]['docroot'] = $main_docroot;
+        }
     $f = tr_facts($u, $sites);
     $home = rtrim($f['home'], '/');
     $main_site = null;
     foreach ($sites as $s)
         if ($s['type'] === 'main')
             $main_site = $s;
-    $maildoms = tr_mail_domains($f);
+    $maildoms = tr_mail_domains($f, $u, array_keys($park_addon));
     tr_log($u, 'Sites: '.implode(', ', array_map(function ($s) { return $s['domain'].' ('.$s['type'].')'; }, $sites)));
     tr_ip_map($u, $sites, $f);
     if ($f['suspended'])
@@ -753,13 +586,7 @@ function tr_account(array $a) {
     $marker = tr_marker($u);
     $acct = account_get($db, $u);
     if ($acct) {
-        /* the same account: its uid, and made when the record was (a uid can be given again) */
-        if (!$marker || (int)($marker['uid'] ?? -1) !== (int)$acct['id']
-            || abs(strtotime($acct['created_at'].' UTC') - (int)$marker['created']) > 900)
-            throw new Exception("An account $u already exists here and was not made by a transfer; it is left alone.");
-        if (strtolower($acct['domain']) !== $main)
-            throw new Exception("The account $u here has the domain {$acct['domain']}, not $main.");
-        tr_log($u, "Already here (made by a transfer on ".date('Y-m-d H:i', (int)$marker['created'])."): continuing it.");
+        $marker = tr_marker_check($u, $acct, $main);
     } else {
         if (($o = account_get($db, '', $main)))
             throw new Exception("$main is already the domain of the account {$o['user']} here.");
@@ -782,32 +609,17 @@ function tr_account(array $a) {
         $acct = account_get($db, $u);
     }
     /* the cPanel password, as it is (its hash) */
-    if (preg_match('/^!*\$[0-9a-z]{1,3}\$[^\s:]{8,}$/', $f['hash'])) {
-        $p = proc_open('chpasswd -e', array(0 => array('pipe', 'r'), 1 => array('file', '/dev/null', 'w'), 2 => array('file', '/dev/null', 'w')), $pp);
-        fwrite($pp[0], $u.':'.$f['hash']."\n");
-        fclose($pp[0]);
-        if (proc_close($p) === 0)
-            tr_log($u, 'Password: the same as on cPanel.');
+    tr_system_hash($u, $f['hash']);
+    tr_contact($u, $f['contact'], $marker);
+
+    /* its language in cPanel: an add-on keeps it (the account panel, for 2083) */
+    /* 'english' = an old cPanel name of en */
+    if (!in_array(strtolower($f['locale']), array('', 'en', 'english'), true)) {
+        $lines = plugin_filter('transfer.locale', array(), $u, $f['locale']);
+        if ($lines)
+            tr_lines($u, $lines);
         else
-            tr_warn($u, 'The cPanel password could not be set; the account has a random one (set one in Accounts > Manage).');
-    } else
-        tr_warn($u, 'The cPanel password is in a form this server cannot use; the account has a random one (set one in Accounts > Manage).');
-    /* its contact address, as confirmed, and only sign-in messages on: the move mails nobody (once, not again on a resume) */
-    if (empty($marker['contact'])) {
-        $r = account_contact_import($u, $f['contact']);
-        if (empty($r['ok']))
-            tr_warn($u, 'Contact address: '.$r['error']);
-        else {
-            if (!empty($r['data']['kept']))
-                tr_log($u, 'Contact address: '.$r['data']['email'].' (already set here, kept).');
-            elseif ($f['contact'] !== '')
-                tr_log($u, 'Contact address: '.$f['contact'].' (confirmed, no message sent).');
-            else
-                tr_log($u, 'Contact address: none on cPanel.');
-            tr_log($u, 'Messages to the account: only sign-ins from a new device are on.');
-            $marker['contact'] = $f['contact'] !== '' ? $f['contact'] : '-';
-            tr_marker($u, $marker);
-        }
+            tr_log($u, 'Language in cPanel: '.$f['locale'].' (not taken: no add-on here keeps a language for the account).');
     }
 
     /* ---- 2. sites ---- */
@@ -828,6 +640,8 @@ function tr_account(array $a) {
             continue;
         }
         $folder = substr($docroot, strlen($home) + 1);
+        /* cPanel lets an addon / parked domain show the main site's folder */
+        $shared = $folder === 'public_html';
         if (($o = addon_domain_get($ini, $d))) {
             if ($o['user'] !== $u) {
                 tr_warn($u, "$d is already a site of the account {$o['user']} here; left out.");
@@ -835,12 +649,13 @@ function tr_account(array $a) {
             }
             tr_log($u, "$d: already here.");
         } else {
-            $r = domain_addon_add($u, $d, $folder, null, isset($maildoms[$d]) && !empty($parts['mail']));
+            $r = domain_addon_add($u, $d, $folder, null, isset($maildoms[$d]) && !empty($parts['mail']), $shared);
             if (empty($r['ok'])) {
                 tr_warn($u, "$d was not made: ".$r['error'].' (its files still come with the home folder).');
                 continue;
             }
-            tr_log($u, "$d made (~/$folder).");
+            tr_log($u, "$d made (~/$folder".($shared ? ', the main site\'s folder, as on cPanel' : '').')'
+                       .(!empty($s['parked']) ? ': parked on cPanel, a site of its own here so it keeps its mail.' : '.'));
             tr_warnings($u, $r, "$d: ");
         }
         $folders[] = $folder;
@@ -904,12 +719,22 @@ SH;
         if (!$ok)
             tr_warn($u, 'The copy of the home folder reported problems'.($e !== '' ? ":\n".$e : '.'));
         tr_cpanel_paths($u);
+        tr_htpasswds($u);
+        tr_cpanel_protected($u);
         tr_awstats($u, $home, $sites);
     }
+    if ($f['ftp'])
+        tr_ftp($u, $f['ftp'], $home, !empty($parts['ftp']));
 
     /* ---- 4. databases ---- */
-    if (!empty($parts['databases']))
-        tr_databases($u, $f, $marker);
+    if (!empty($parts['databases'])) {
+        $dbmap = array();
+        foreach ((array)($f['dbs']['mysql_databases'] ?? array()) as $name => $users)
+            if (is_string($name))
+                $dbmap[$name] = array_values(array_filter((array)$users, 'is_string'));
+        tr_cpanel_unlisted_dbs($u, $dbmap);
+        tr_databases($u, $dbmap, $marker);
+    }
 
     /* ---- 5. mail ---- */
     if (!empty($parts['mail']) && $maildoms)
@@ -944,28 +769,8 @@ SH;
             if (!isset($here_sites[$d]))
                 continue;
             list($key, $chain) = tr_cert_split($pem);
-            $x = $chain !== '' ? @openssl_x509_parse($chain) : false;
-            if (!$key || !is_array($x)) {
-                tr_log($u, "$d: no usable certificate on cPanel.");
-                continue;
-            }
-            $issuer = (string)($x['issuer']['O'] ?? ($x['issuer']['CN'] ?? ''));
-            if (($x['issuer'] ?? null) == ($x['subject'] ?? null)) {
-                tr_log($u, "$d: cPanel had a self-signed certificate; not taken.");
-                continue;
-            }
-            if ((int)$x['validTo_time_t'] < time()) {
-                tr_log($u, "$d: the certificate on cPanel has expired; not taken.");
-                continue;
-            }
-            $e = ssl_custom_install($d, $chain, $key, false);
-            if ($e === '') {
+            if (tr_certificate($u, $d, $key, $chain))
                 $reload = true;
-                tr_log($u, "$d: certificate from $issuer, valid until ".date('Y-m-d', (int)$x['validTo_time_t'])
-                           .(ssl_free_issuer($issuer) ? '; replaced with Let\'s Encrypt from '.date('Y-m-d', (int)$x['validTo_time_t'] - ssl_renew_days() * 86400).' once it points here.'
-                                                      : '; it does not renew here: renew it where it was bought.'));
-            } else
-                tr_warn($u, "$d: the certificate was not installed: $e");
         }
         if ($reload) {
             $ws = web_server(web_front($ini));
@@ -987,7 +792,39 @@ SH;
         if (!empty($w['ok']))
             tr_log($u, 'WordPress sites found: '.$n.'.');
     }
+    /* Joomla, Drupal, Nextcloud... in its sites: into the app installer's list, fitted to this server */
+    if (!empty($parts['files']) && function_exists('installer_scan')) {
+        $r = installer_scan($u, true);
+        if (!empty($r['ok'])) {
+            if ($r['data']['added'] || $r['data']['skipped'])
+                tr_log($u, 'App installer: '.$r['message']);
+            tr_warnings($u, $r);
+        } else
+            tr_warn($u, 'The sites were not looked at for apps of the app installer: '.$r['error']);
+    }
     return true;
+}
+
+/*
+ * cPanel's FTP accounts of the account (name@domain logins): the Pure-FTPd
+ * add-on makes them with the same password hash and folder (filter
+ * transfer.ftp). Without the add-on, or with the part not chosen, they are
+ * only named in the log.
+ */
+function tr_ftp($u, array $users, $home, $take) {
+    $n = count($users);
+    $list = implode(', ', array_column($users, 'login'));
+    $what = $n.' FTP account'.($n === 1 ? '' : 's');
+    if (empty(transfer_caps()['ftp'])) {
+        tr_warn($u, "$what on cPanel not taken: this server has no FTP server add-on (Reqad Pure-FTPd). Make ".($n === 1 ? 'it' : 'them')." again after installing it: $list.");
+        return;
+    }
+    if (!$take) {
+        tr_log($u, "$what on cPanel not taken (not chosen): $list.");
+        return;
+    }
+    tr_step($u, 'FTP accounts', (string)$n);
+    tr_lines($u, plugin_filter('transfer.ftp', array(), $u, array('home' => $home, 'users' => $users)));
 }
 
 /* KEY=VALUE lines (cPanel's users and packages files) */
@@ -1049,10 +886,38 @@ SH;
     return $r;
 }
 
+/* Databases MySQL has under the account's prefix (its user name, or the first
+   8 letters of it: cPanel's older prefix) that cPanel's list for the account
+   leaves out. Only cPanel's list is copied, so these are named, never taken:
+   one found only by the 8-letter prefix may be another account's. Changes
+   nothing on either side. */
+function tr_cpanel_unlisted_dbs($u, array $dbmap) {
+    if (!preg_match('/^[a-z0-9][a-z0-9.-]{0,31}$/', $u))
+        return;
+    $like = function ($p) { return "s.SCHEMA_NAME LIKE '".str_replace('_', '\\\\_', $p)."\\\\_%'"; };
+    $where = $like($u).(strlen($u) > 8 ? ' OR '.$like(substr($u, 0, 8)) : '');
+    $sql = 'SELECT s.SCHEMA_NAME, COUNT(t.TABLE_NAME), COALESCE(SUM(t.DATA_LENGTH + t.INDEX_LENGTH), 0)'
+         .' FROM information_schema.SCHEMATA s LEFT JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = s.SCHEMA_NAME'
+         ." WHERE $where GROUP BY s.SCHEMA_NAME ORDER BY s.SCHEMA_NAME";
+    $out = tr_remote('mysql -N -B -e '.escapeshellarg($sql).' 2>/dev/null', array(), 60);
+    $listed = array_change_key_case(array_fill_keys(array_keys($dbmap), true));
+    foreach (explode("\n", (string)$out) as $l) {
+        $p = explode("\t", rtrim($l, "\r"));
+        if (count($p) !== 3 || !preg_match('/^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/', $p[0]) || isset($listed[strtolower($p[0])]))
+            continue;
+        $what = (int)$p[1] === 0 ? 'it is empty (no tables)'
+              : 'it has '.(int)$p[1].' tables, '.transfer_bytes((int)$p[2]);
+        $whose = stripos($p[0], $u.'_') === 0 ? '' : ' (it may belong to another account starting with "'.substr($u, 0, 8).'")';
+        tr_warn($u, "Database {$p[0]} is on the old server but cPanel does not list it for this account, so it was not copied: $what$whose.");
+    }
+}
+
 /* cPanel settings in its files that do not work here: PHP settings naming
    cPanel's folders (its MultiPHP INI Editor writes session.save_path =
-   /var/cpanel/php/sessions/ea-phpXY into .user.ini) and .htaccess Options
-   Apache refuses here (FollowSymLinks...: error 500). Changed as the account,
+   /var/cpanel/php/sessions/ea-phpXY into .user.ini), .htaccess Options
+   Apache refuses here (FollowSymLinks...: error 500) and, with PHP-FPM, bare
+   .htaccess php_value lines (error 500 without mod_lsapi / mod_php: moved to
+   the folder's .user.ini). Changed as the account,
    the file as it was kept beside it. */
 function tr_cpanel_paths($u) {
     $r = transfer_cpanel_paths($u, true);
@@ -1066,11 +931,171 @@ function tr_cpanel_paths($u) {
             tr_log($u, 'cPanel setting that does not work here changed in '.$what.' (the file as it was: '.basename($x['path']).'.from-cpanel).');
         else
             tr_warn($u, 'cPanel setting that does not work here left in '.$what.': '.$x['error'].'.');
-        if ($x['fixed'] && strpos(implode(' ', $x['lines']), 'not possible here') !== false)
+        /* "Options All -Indexes" is boilerplate; only a folder that asked for CGI / SSI by name is worth a look */
+        if ($x['fixed'] && preg_match('/not possible here: [^)]*\b(ExecCGI|Includes)\b/i', implode(' ', $x['lines'])))
             tr_warn($u, '~/'.$x['path'].': CGI scripts / server-side includes do not run on this server.');
     }
     if (!$r['data']['complete'])
-        tr_warn($u, 'The home folder has more than 30,000 folders: only the first were looked at for cPanel settings that do not work here.');
+        tr_warn($u, 'The home folder has more than 250,000 folders: only the first were looked at for cPanel settings that do not work here.');
+}
+
+/*
+ * cPanel's Directory Privacy (password protected folders) as the account
+ * panel's password protected directories. cPanel keeps a folder's users in
+ * ~/.htpasswds/<folder>/passwd and protects it with a section of the folder's
+ * .htaccess (AuthUserFile naming that file, Require valid-user): a passwd file
+ * whose folder's .htaccess no longer names it is a leftover and is not taken.
+ * Read AS the account from the copied home (files_list / files_read), never as
+ * root. The users keep their passwords (the hashes are taken as they are);
+ * cPanel's section is then taken out of the .htaccess, so only the panel's
+ * protection asks (with Apache behind nginx both would, and a password changed
+ * in the panel would then be refused by the old file). ~/.htpasswds stays.
+ */
+function tr_cpanel_protected($u) {
+    $folders = array();
+    $todo = array('.htpasswds');
+    for ($n = 0; $todo && $n < 2000; $n++) {
+        $dir = array_shift($todo);
+        $r = files_list($u, $dir);
+        if (empty($r['ok']))
+            continue;
+        foreach ((array)$r['data']['entries'] as $e) {
+            if (!empty($e['bad']))
+                continue;
+            if ($e['t'] === 'd' && substr_count($dir, '/') < 30)
+                $todo[] = $dir.'/'.$e['n'];
+            elseif ($e['t'] === 'f' && $e['n'] === 'passwd' && $dir !== '.htpasswds')
+                $folders[] = substr($dir, strlen('.htpasswds/'));
+        }
+    }
+    if (!$folders)
+        return;
+    sort($folders);
+    $dirs = $clean = array();
+    foreach ($folders as $folder) {
+        $ht = tr_cpanel_protect_rules($u, $folder);
+        if ($ht === null) {
+            tr_log($u, "~/.htpasswds/$folder/passwd: ~/$folder is not password protected on cPanel (its .htaccess does not use it), not taken.");
+            continue;
+        }
+        if (($e = protect_folder_error($folder)) !== '') {
+            tr_warn($u, "~/$folder was password protected on cPanel and is not here: $e Its .htaccess still asks for the password on Apache only.");
+            continue;
+        }
+        $pw = files_read($u, '.htpasswds/'.$folder.'/passwd');
+        if (empty($pw['ok'])) {
+            tr_warn($u, "~/$folder was password protected on cPanel, but its users could not be read: ".$pw['error']);
+            continue;
+        }
+        $users = array();
+        foreach (preg_split('/\r?\n/', (string)$pw['data']['content']) as $l) {
+            $l = trim($l);
+            if ($l === '' || $l[0] === '#')
+                continue;
+            $p = explode(':', $l, 2);
+            if (count($p) === 2)
+                $users[$p[0]] = $p[1];
+        }
+        /* cPanel's names ("Protected 'docs'") may have characters a sign-in box here cannot show */
+        $name = trim(preg_replace('/\s+/', ' ', preg_replace('/[^A-Za-z0-9 ._,:!()@&+-]+/', ' ', $ht['name'])));
+        $name = ltrim(substr($name, 0, 60), ' ._,:!()@&+-');
+        $dirs[] = array('folder' => $folder, 'name' => $name !== '' ? $name : 'Protected area', 'users' => $users);
+        $clean[$folder] = $ht;
+        if (!$users)
+            tr_warn($u, "~/$folder had no users on cPanel: protected here too, so nobody can open it until a user is added.");
+    }
+    if (!$dirs)
+        return;
+    foreach (tr_protected_import($u, $dirs, 'users and passwords as they were on cPanel') as $folder)
+        if (isset($clean[$folder]))
+            tr_cpanel_protect_unhook($u, $folder, $clean[$folder]);
+}
+
+/* What the folder's .htaccess says about its cPanel password: null when it
+   does not use ~/.htpasswds/<folder>/passwd, else array(name, content, mtime,
+   lines = the line numbers to take out (cPanel's own section, or the four
+   lines when written without it), or null when they cannot be told apart). */
+function tr_cpanel_protect_rules($u, $folder) {
+    $r = files_read($u, $folder.'/.htaccess');
+    if (empty($r['ok']))
+        return null;
+    $lines = preg_split('/\n/', (string)$r['data']['content']);
+    $depth = 0;
+    $found = array();
+    $marks = array();
+    $suffix = '/.htpasswds/'.$folder.'/passwd';
+    foreach ($lines as $i => $l) {
+        $t = trim($l);
+        if (strpos($t, 'cp:ppd') !== false && $t[0] === '#')
+            $marks[] = $i;
+        if ($t === '' || $t[0] === '#')
+            continue;
+        if (preg_match('#^</#', $t)) {
+            $depth = max(0, $depth - 1);
+            continue;
+        }
+        if ($t[0] === '<') {
+            $depth++;
+            continue;
+        }
+        if ($depth > 0)
+            continue;
+        if (preg_match('/^AuthUserFile\s+"?([^"]+?)"?\s*$/i', $t, $m)) {
+            if (substr($m[1], -strlen($suffix)) === $suffix)
+                $found['file'][] = $i;
+        } elseif (preg_match('/^AuthName\s+"?(.*?)"?\s*$/i', $t, $m))
+            $found['name'][$i] = $m[1];
+        elseif (preg_match('/^AuthType\s+Basic$/i', $t))
+            $found['type'][] = $i;
+        elseif (preg_match('/^Require\s+valid-user$/i', $t))
+            $found['require'][] = $i;
+        elseif (preg_match('/^(Auth|Require\b|Satisfy\b)/i', $t))
+            $found['other'][] = $i;
+    }
+    if (empty($found['file']) || empty($found['require']))
+        return null;
+    $found += array('name' => array(), 'type' => array(), 'other' => array());
+    $name = $found['name'] ? (string)end($found['name']) : '';
+    $take = null;
+    if ($marks) {
+        /* cPanel's section: its marker comments and only these directives between them */
+        $take = range(min($marks), max($marks));
+        foreach ($take as $i) {
+            $t = trim($lines[$i]);
+            if ($t !== '' && $t[0] !== '#' && !preg_match('/^(AuthType|AuthName|AuthUserFile|Require)\s/i', $t))
+                $take = null;
+            if ($take === null)
+                break;
+        }
+    } elseif (empty($found['other']) && count($found['file']) === 1 && count($found['require']) === 1
+              && count($found['type']) === 1 && count($found['name']) <= 1) {
+        $take = array_merge($found['file'], $found['require'], $found['type'], array_keys($found['name']));
+        sort($take);
+    }
+    return array('name' => $name, 'content' => (string)$r['data']['content'], 'mtime' => (int)$r['data']['mtime'], 'lines' => $take);
+}
+
+function tr_cpanel_protect_unhook($u, $folder, array $ht) {
+    if ($ht['lines'] === null) {
+        tr_warn($u, "~/$folder/.htaccess still has its cPanel password lines (AuthUserFile ~/.htpasswds/$folder/passwd...): "
+                    .'take them out, the panel\'s protection now asks for the password.');
+        return;
+    }
+    $lines = preg_split('/\n/', $ht['content']);
+    foreach ($ht['lines'] as $i)
+        unset($lines[$i]);
+    $text = implode("\n", $lines);
+    if (trim($text) === '') {
+        $r = files_delete($u, array($folder.'/.htaccess'));
+        $what = 'the file had nothing else, so it was removed';
+    } else {
+        $r = files_save($u, $folder.'/.htaccess', $text, $ht['mtime']);
+        $what = 'the rest of the file kept';
+    }
+    if (empty($r['ok']))
+        tr_warn($u, "~/$folder/.htaccess: cPanel's password lines could not be taken out (".$r['error'].'); take them out by hand.');
+    else
+        tr_log($u, "~/$folder/.htaccess: cPanel's password lines taken out ($what); the panel's protection asks now.");
 }
 
 /* Step 8: the package the account had on cPanel and who owned it. Core only
@@ -1121,180 +1146,6 @@ function tr_package_owner($u, array $f) {
     tr_lines($u, plugin_filter('transfer.account', array(), $u, $cp));
 }
 
-/* lines from the add-ons: "! ..." = a warning */
-function tr_lines($u, $lines) {
-    foreach ((array)$lines as $l) {
-        $l = trim((string)$l);
-        if ($l === '')
-            continue;
-        if ($l[0] === '!')
-            tr_warn($u, ltrim(substr($l, 1)));
-        else
-            tr_log($u, $l);
-    }
-}
-
-function tr_databases($u, array $f, array &$marker) {
-    $dbmap = array();
-    foreach ((array)($f['dbs']['mysql_databases'] ?? array()) as $name => $users)
-        if (is_string($name))
-            $dbmap[$name] = array_values(array_filter((array)$users, 'is_string'));
-    if (!$dbmap)
-        return;
-    tr_step($u, 'Databases', count($dbmap).' to copy');
-
-    $users = array();
-    foreach ($dbmap as $name => $us)
-        foreach ($us as $x)
-            $users[$x] = true;
-    foreach (array_keys($users) as $x)
-        if (!valid_mysql_identifier($x) || in_array(strtolower($x), array('root', 'mysql', 'reqad', 'mariadb.sys'), true)) {
-            tr_warn($u, "Database user $x is not taken (not a name this server can give an account).");
-            unset($users[$x]);
-        }
-
-    /* passwords (hashes) and the other addresses of the users */
-    $hashes = $hosts = array();
-    if ($users) {
-        $in = "'".implode("','", array_keys($users))."'";
-        $rows = tr_remote('mysql -N -B -e '.escapeshellarg("SELECT User, Host FROM mysql.user WHERE User IN ($in)").' 2>/dev/null');
-        $sql = '';
-        foreach (explode("\n", $rows) as $l) {
-            $p = explode("\t", trim($l));
-            if (count($p) !== 2 || !isset($users[$p[0]]))
-                continue;
-            $hosts[$p[0]][] = $p[1];
-            if ($p[1] === 'localhost')
-                $sql .= "SELECT '@@U ".$p[0]."'; SHOW CREATE USER '".$p[0]."'@'localhost';\n";
-        }
-        $cur = '';
-        foreach (explode("\n", $sql !== '' ? tr_remote('mysql -N -B --force 2>/dev/null <<\'REQADSQL\''."\n".$sql."REQADSQL\n") : '') as $l) {
-            if (strpos($l, '@@U ') === 0)
-                $cur = trim(substr($l, 4));
-            elseif ($cur !== '' && preg_match("/'(\*[0-9A-Fa-f]{40})'/", $l, $m))
-                $hashes[$cur] = strtoupper($m[1]);
-        }
-    }
-
-    /* users first: views and triggers name them as their owners */
-    $made_users = array();
-    $local_users = array();
-    foreach (mysql_rows("SELECT User FROM mysql.user WHERE Host = 'localhost'") as $x)
-        $local_users[$x] = true;
-    foreach (array_keys($users) as $x) {
-        $ours = in_array($x, (array)$marker['dbusers'], true);
-        if (isset($local_users[$x]) && !$ours) {
-            tr_warn($u, "Database user $x already exists here (not made by this transfer); left alone.");
-            continue;
-        }
-        if (strlen($x) > 80) {
-            tr_warn($u, "Database user $x: the name is too long for MariaDB; not taken.");
-            continue;
-        }
-        if (!isset($local_users[$x]) && ($e = limit_allows($u, 'dbuser', array('user' => $x))) !== '') {
-            tr_warn($u, "Database user $x: $e");
-            continue;
-        }
-        if (isset($hashes[$x]))
-            $auth = 'IDENTIFIED BY PASSWORD '.mysql_quote($hashes[$x]);
-        else {
-            $pw = mailbox_random_password(20);
-            $auth = 'IDENTIFIED BY '.mysql_quote($pw);
-            tr_warn($u, "Database user $x: its password could not be copied; it has the new password $pw - put it in the site's configuration.");
-        }
-        $out = mysql_exec((isset($local_users[$x]) ? 'ALTER' : 'CREATE').' USER '.mysql_quote($x).'@'.mysql_quote('localhost').' '.$auth);
-        if (trim($out) !== '') {
-            tr_warn($u, "Database user $x was not made: ".trim($out));
-            continue;
-        }
-        database_conn_apply($x, 'localhost', database_conn_limit($u));
-        $made_users[$x] = true;
-        if (!$ours) {
-            $marker['dbusers'][] = $x;
-            tr_marker($u, $marker);
-        }
-        if (strlen($x) > database_user_max())
-            tr_log($u, "   $x: longer than ".database_user_max().' characters (works, but the panel cannot make such names).');
-        foreach (array_diff($hosts[$x] ?? array(), array('localhost')) as $h)
-            tr_warn($u, "Database user $x could also log in from $h on cPanel; add that address in Databases > Remote access if it is still needed.");
-    }
-
-    $local_dbs = array_flip(mysql_rows('SHOW DATABASES'));
-    foreach ($dbmap as $name => $us) {
-        if (!valid_mysql_identifier($name) || in_array($name, database_system_schemas(), true)) {
-            tr_warn($u, "Database $name is not taken (not a name this server can use).");
-            continue;
-        }
-        $ours = in_array($name, (array)$marker['dbs'], true);
-        if (isset($local_dbs[$name])) {
-            if (!$ours) {
-                tr_warn($u, "Database $name already exists here (not made by this transfer); left alone.");
-                continue;
-            }
-            mysql_exec('DROP DATABASE `'.$name.'`');
-        }
-        if (strpos($name, $u.'_') === 0 && strlen($name) > strlen($u) + 1) {
-            $r = database_create(array('account' => $u, 'name' => substr($name, strlen($u) + 1)));
-            if (empty($r['ok'])) {
-                tr_warn($u, "Database $name was not made: ".$r['error']);
-                continue;
-            }
-        } else {
-            if (($e = limit_allows($u, 'database', array('database' => $name))) !== '') {
-                tr_warn($u, "Database $name: $e");
-                continue;
-            }
-            $out = mysql_exec('CREATE DATABASE `'.$name.'`');
-            $r = trim($out) === '' ? database_assign($name, $u) : result_error(trim($out));
-            if (empty($r['ok'])) {
-                tr_warn($u, "Database $name was not made: ".$r['error']);
-                continue;
-            }
-        }
-        if (!$ours) {
-            $marker['dbs'][] = $name;
-            tr_marker($u, $marker);
-        }
-
-        /* owners of views, triggers and routines: the account's own users;
-           any other (root, a user not taken) becomes the database's first user */
-        $owner = '';
-        foreach ($us as $x)
-            if (isset($made_users[$x])) {
-                $owner = $x;
-                break;
-            }
-        $fallback = $owner !== '' ? $owner : $u;
-        $filter = function ($l) use ($made_users, $fallback) {
-            if (strncmp($l, 'INSERT INTO', 11) === 0)
-                return $l;
-            if (strncmp($l, 'SET @@GLOBAL.GTID_PURGED', 24) === 0 || strncmp($l, 'SET @@SESSION.SQL_LOG_BIN', 25) === 0)
-                return '';
-            if (strpos($l, '_0900_') !== false)
-                $l = preg_replace('/\butf8mb4_0900_[a-z_]+/', 'utf8mb4_unicode_520_ci', $l);
-            if (strpos($l, 'DEFINER=') !== false)
-                $l = preg_replace_callback('/DEFINER=`([^`]*)`@`([^`]*)`/', function ($m) use ($made_users, $fallback) {
-                    return 'DEFINER=`'.(isset($made_users[$m[1]]) ? $m[1] : $fallback).'`@`localhost`';
-                }, $l);
-            return $l;
-        };
-        $remote = 'nice -n 10 mysqldump --single-transaction --quick --routines --triggers --events --hex-blob --no-tablespaces'
-                . ' --default-character-set=utf8mb4 --max-allowed-packet=1G '.escapeshellarg($name);
-        list($ok, $bytes, $e) = tr_pipe($u, $remote, 'mysql --default-character-set=utf8mb4 --max-allowed-packet=1G '.escapeshellarg($name), "Database $name", 0, $filter);
-        if ($ok)
-            tr_log($u, "Database $name: ".transfer_bytes($bytes).' copied.');
-        else
-            tr_warn($u, "Database $name: the copy reported problems".($e !== '' ? ":\n".$e : '.'));
-        foreach ($us as $x)
-            if (isset($made_users[$x])) {
-                $g = database_grant($x, $name, 'all');
-                if (empty($g['ok']))
-                    tr_warn($u, "$x could not be given $name: ".$g['error']);
-            }
-        tr_log($u, "   users: ".($us ? implode(', ', $us) : 'none'));
-    }
-}
-
 function tr_mail($u, array $f, array $maildoms, $home) {
     global $JOB;
     tr_step($u, 'Email', count($maildoms).' mail domain'.(count($maildoms) === 1 ? '' : 's'));
@@ -1304,7 +1155,7 @@ function tr_mail($u, array $f, array $maildoms, $home) {
     $tar_doms = array();
     $skip = array();
     $here = array();   /* domain/box of the mailboxes that are here */
-    $made = 0;
+    $made = $weak = 0;
     foreach (array_keys($maildoms) as $d) {
         $x = $f['doms'][$d];
         if (!email_domain_exists($d)) {
@@ -1329,15 +1180,37 @@ function tr_mail($u, array $f, array $maildoms, $home) {
                 tr_warnings($u, $r, "$email: ");
                 $made++;
             }
+            /* cPanel's "Suspend login" puts '!!' in front of the hash; here
+               the login is turned off with one '!' (password kept behind it) */
+            $login_off = strncmp($hash, '!!', 2) === 0;
+            if ($login_off)
+                $hash = '!'.substr($hash, 2);
             $e = mailbox_set_hash($email, $hash);
             if ($e !== '')
                 tr_warn($u, "$email: the cPanel password was not set ($e); it has a random one.");
+            else {
+                if ($login_off)
+                    tr_log($u, "$email: its login is suspended on cPanel, so it is turned off here too (its password is kept for when it is turned on).");
+                if (tr_weak_hash(ltrim($hash, '!')))
+                    $weak++;
+            }
             $here[] = $d.'/'.$box;
         }
         if (tr_boxes($x['shadow']))
             $tar_doms[] = $d;
     }
     tr_log($u, 'Mailboxes: '.$made.' made.');
+    tr_weak_hashes($u, $weak);
+
+    /* gzipped messages (cPanel's mail compression): Dovecot here must read
+       them before they arrive, or clients get errors / gzip bytes for them */
+    $gz = array();
+    foreach ($tar_doms as $d)
+        foreach ($f['doms'][$d]['gz'] as $box)
+            if (in_array($d.'/'.$box, $here, true))
+                $gz[] = $box.'@'.$d;
+    if ($gz || ($f['gzon'] && $tar_doms))
+        tr_mail_compressed($u, $gz);
 
     /* the mail itself, as the account (dovecot builds its indexes again) */
     if ($tar_doms) {
@@ -1358,6 +1231,18 @@ function tr_mail($u, array $f, array $maildoms, $home) {
         tr_log($u, 'Mail: '.transfer_bytes($bytes).' copied.');
         if (!$ok)
             tr_warn($u, 'The copy of the mail reported problems'.($e !== '' ? ":\n".$e : '.'));
+        /* the old server showed every folder under INBOX (INBOX.Sent...): the
+           same names here, so mail apps download nothing again (their cache
+           is keyed by the folder's name); a mailbox that could not get them
+           still gets the INBOX. names for apps that ask for them */
+        $boxes = array();
+        foreach ($here as $db) {
+            list($d, $box) = explode('/', $db, 2);
+            $boxes[] = $box.'@'.$d;
+        }
+        $left = tr_mail_layout($u, $boxes);
+        if ($left)
+            tr_inbox_compat($u, $left, false);
     }
 
     foreach (array_keys($maildoms) as $d) {
@@ -1384,19 +1269,8 @@ function tr_mail($u, array $f, array $maildoms, $home) {
             tr_warn($u, $n);
 
         /* DKIM key: the DNS record on the domain already has its public half */
-        if ($x['dkim'] !== '' && ($k = @openssl_pkey_get_private($x['dkim']))) {
-            $pub = (string)(openssl_pkey_get_details($k)['key'] ?? '');
-            $base = '/etc/exim/keys/'.$d;
-            if ($pub !== '' && @file_put_contents($base.'.private.key', $x['dkim']) !== false) {
-                file_put_contents($base.'.public.key', $pub);
-                foreach (array('.private.key' => 0640, '.public.key' => 0644) as $ext => $mode) {
-                    @chown($base.$ext, 'exim');
-                    @chgrp($base.$ext, 'mail');
-                    @chmod($base.$ext, $mode);
-                }
-                tr_log($u, "   $d: DKIM key from cPanel.");
-            }
-        }
+        if ($x['dkim'] !== '' && tr_dkim($d, $x['dkim']))
+            tr_log($u, "   $d: DKIM key from cPanel.");
 
         /* filters */
         if ($x['vfilter'] !== '') {
@@ -1445,7 +1319,63 @@ function tr_mail($u, array $f, array $maildoms, $home) {
             tr_warn($u, 'Spam Box was on, but spam could not be sent to the Junk folder: '.$r['error']);
     }
 
+    tr_mailman($u, array_keys($maildoms));
     tr_webmail($u, $home, $here);
+}
+
+/*
+ * The Mailman lists of the account's mail domains (mailing_list_import_mailman():
+ * settings, members, sender lists, archive; held messages stay on cPanel).
+ * With mailing lists off here they are only named, with the command that
+ * takes them later.
+ */
+function tr_mailman($u, array $doms) {
+    global $SSH, $JOB;
+    static $dump = null;        /* read once a job */
+    if (!$doms || !function_exists('mailing_list_import_mailman'))
+        return;
+    if ($dump === null) {
+        list($dump, $e) = mailing_list_mailman_read($SSH);
+        if (!$dump) {
+            tr_warn($u, 'Mailing lists: '.$e);
+            $dump = false;
+            return;
+        }
+    }
+    if (!$dump || !empty($dump['none']))
+        return;
+    $mine = array();
+    foreach ($dump['lists'] as $l) {
+        list($n, $d) = ml_mailman_address($l);
+        if ($n !== '' && in_array($d, $doms, true))
+            $mine[] = $n.'@'.$d;
+    }
+    if (!$mine)
+        return;
+    if (($why = mailing_list_off_reason()) !== '') {
+        tr_warn($u, 'Mailing lists not taken ('.implode(', ', $mine).'): '.$why.' Then: reqad mailing-list import-cpanel '
+            .$JOB['ruser'].'@'.$JOB['server'].((int)$JOB['port'] !== 22 ? ':'.(int)$JOB['port'] : ''));
+        return;
+    }
+    tr_step($u, 'Mailing lists', count($mine).' Mailman list'.(count($mine) === 1 ? '' : 's'));
+    $r = mailing_list_import_mailman($SSH, array('domains' => $doms, 'account' => $u, 'dump' => $dump));
+    if (!$r['ok']) {
+        tr_warn($u, 'Mailing lists: '.$r['error']);
+        return;
+    }
+    foreach ($r['data']['lists'] as $l) {
+        $line = "Mailing list {$l['address']}: ".($l['state'] === 'imported' ? 'taken' : ($l['state'] === 'here' ? 'here already' : 'not taken'))
+            .($l['why'] !== '' ? " ({$l['why']})" : '')
+            .($l['state'] !== 'skipped' ? ", {$l['members']} members".(isset($l['archive']) ? ", {$l['archive']['imported']} archived messages" : '') : '').'.';
+        if ($l['state'] === 'skipped')
+            tr_warn($u, $line);
+        else
+            tr_log($u, $line);
+        foreach ($l['notes'] as $n)
+            tr_warn($u, "   {$l['address']}: $n");
+    }
+    foreach ($r['warnings'] as $w)
+        tr_warn($u, $w);
 }
 
 /*

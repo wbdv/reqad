@@ -20,6 +20,21 @@
  * expired tokens are refused without counting, so a forgotten cron job does
  * not get its own server's address banned.
  *
+ * Reseller tokens (Reqad Reseller add-on): api_tokens.account holds
+ * 'reseller:<name>' - the scope scope_check() knows - and the token works
+ * only while the filters 'reseller.active' and 'reseller.api' (the admin gave
+ * it API access) say so and the reseller's own account is not suspended.
+ * They are answered ONLY on the reseller panel's port 2085 (its nginx passes
+ * REQAD_API_FRONT=reseller, a FastCGI parameter, never a request header),
+ * which answers no other token, and ONLY from the addresses the token names
+ * (required: single addresses, an IPv6 /64 at most - api_reseller_ips()). Such a token reaches only routes with a reseller
+ * handler (api_reseller_handler(): 'reseller' => true on a core route whose
+ * handler knows the reseller scope, or the add-on's map from the filter
+ * 'api.reseller.handlers'), which act on the accounts it owns. With the
+ * header "X-Reqad-Account: <user>" naming one of them, the request runs as a
+ * token of that account would (api_token_as()): every account route, the
+ * same checks, nothing more - as WHM's API calls cPanel's for a user.
+ *
  * Token kinds (db/1045.sql): 'api' tokens work here, 'mcp' tokens only for
  * AI assistants through `reqad mcp` (app/mcp/mcp.php) - so a token copied
  * out of an assistant's settings cannot call the API over the network - and
@@ -98,6 +113,8 @@ function api_set_enabled($on) {
 /* The base URL clients call. */
 function api_url() {
 	$host = PHP_SAPI !== 'cli' && !empty($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : gethostname().':2087';
+	if (api_front_reseller())       /* asked on 2085: the server panel's address */
+		$host = preg_replace('/:\d+$/', '', (string)$host).':2087';
 	return 'https://'.$host.'/api/v1/';
 }
 
@@ -144,6 +161,109 @@ function api_token_ips(array $t) {
 	return array_values(array_filter(explode(',', (string)$t['allow_ips']), 'strlen'));
 }
 
+define('API_RESELLER_PORT', 2085);
+
+/* The request came through the reseller panel's /api/ (port 2085). */
+function api_front_reseller() {
+	return (string)($_SERVER['REQAD_API_FRONT'] ?? '') === 'reseller';
+}
+
+/* The base URL reseller tokens call. */
+function api_reseller_url() {
+	$host = PHP_SAPI !== 'cli' && !empty($_SERVER['HTTP_HOST']) ? preg_replace('/:\d+$/', '', (string)$_SERVER['HTTP_HOST']) : strtolower(gethostname());
+	return 'https://'.$host.':'.API_RESELLER_PORT.'/api/v1/';
+}
+
+/* The addresses a reseller token may be used from: array(list, '') or
+   array(null, why not). At least one, at most 10, each a single address
+   (an IPv6 /64 counts as one: a machine's IPv6 address changes inside it). */
+function api_reseller_ips($allow_ips) {
+	$out = array();
+	foreach (preg_split('/[\s,]+/', trim((string)$allow_ips), -1, PREG_SPLIT_NO_EMPTY) as $a) {
+		$n = auth_fw_normalize($a);
+		if ($n === '')
+			return array(null, "'$a' is not an IP address.");
+		$v6 = strpos($n, ':') !== false;
+		$len = strpos($n, '/') !== false ? (int)substr($n, strpos($n, '/') + 1) : ($v6 ? 128 : 32);
+		if ((!$v6 && $len < 32) || ($v6 && $len < 64))
+			return array(null, "$a is a network: a reseller token is used from single addresses (an IPv6 /64 at most).");
+		$out[$n] = true;
+	}
+	if (!$out)
+		return array(null, 'A reseller token needs the IP address it will be used from.');
+	if (count($out) > 10)
+		return array(null, 'A reseller token may name 10 addresses at most.');
+	return array(array_keys($out), '');
+}
+
+/* The reseller a token is for, '' = not a reseller's token. */
+function api_token_reseller(array $t) {
+	return scope_reseller((string)($t['account'] ?? ''));
+}
+
+/* What a token is for, in words: "whole server", "account bob", "reseller ann". */
+function api_token_for(array $t) {
+	if (($r = api_token_reseller($t)) !== '')
+		return "reseller $r";
+	return (string)$t['account'] !== '' ? 'account '.$t['account'] : 'whole server';
+}
+
+/* '' while reseller $r may use its tokens, else why not. */
+function api_reseller_refusal($r) {
+	if ($r === '' || plugin_filter('reseller.active', false, $r) !== true)
+		return ($r !== '' ? $r : 'This reseller').' no longer has reseller privileges.';
+	if (plugin_filter('reseller.api', false, $r) !== true)
+		return "API access is not turned on for $r. The server admin turns it on in the reseller privileges.";
+	if (plugin_filter('account.active', true, $r) !== true)
+		return "The account $r is suspended: its reseller tokens are refused until it is lifted.";
+	return '';
+}
+
+/* The handler that serves $route for a reseller token, or null when such a
+   token cannot use it directly (the add-on's map first, then core routes
+   marked 'reseller' => true). */
+function api_reseller_handler(array $route) {
+	static $map = null;
+	if ($map === null) {
+		$map = plugin_filter('api.reseller.handlers', array());
+		if (!is_array($map))
+			$map = array();
+	}
+	$k = $route['method'].' '.$route['path'];
+	if (isset($map[$k]) && is_callable($map[$k]))
+		return $map[$k];
+	return !empty($route['reseller']) ? $route['handler'] : null;
+}
+
+/* Reseller token $t acting for one of its accounts (header X-Reqad-Account):
+   array(the token as that account's, null) or array(null, error response).
+   An account of someone else answers as one that does not exist. */
+function api_token_as(array $t, $user) {
+	$r = api_token_reseller($t);
+	if ($r === '')
+		return array(null, api_error(400, 'The header X-Reqad-Account is only for reseller tokens.'));
+	$user = strtolower(trim((string)$user));
+	if (!valid_username($user) || scope_check('reseller:'.$r, 'account', $user) !== '')
+		return array(null, api_error(404, 'There is no account '.(valid_username($user) ? $user : '').' among yours.'));
+	return array(array('account' => $user, 'as_reseller' => $r) + $t, null);
+}
+
+/* Revoke every token of a scope ('reseller:<name>'): hook 'reseller.deleted'. */
+function api_tokens_on_reseller_deleted(array $d) {
+	global $db;
+	$user = (string)($d['user'] ?? '');
+	if (!valid_username($user) || !api_ready())
+		return;
+	$stmt = $db->prepare('SELECT id FROM api_tokens WHERE revoked = 0 AND account = :a');
+	$stmt->bindValue(':a', 'reseller:'.$user, SQLITE3_TEXT);
+	$res = $stmt->execute();
+	$ids = array();
+	while ($res && ($row = $res->fetchArray(SQLITE3_ASSOC)))
+		$ids[] = (int)$row['id'];
+	foreach ($ids as $id)
+		api_token_revoke((string)$id, 'reseller removed');
+}
+
 /* Tokens of one kind (api | mcp | dns), newest first; revoked ones only when asked. */
 function api_tokens_list($with_revoked = false, $kind = 'api') {
 	global $db;
@@ -184,7 +304,19 @@ function api_token_create($name, $account, array $scopes, $days, $allow_ips = ''
 	if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,59}$/', $name))
 		return result_error('Give the token a name: up to 60 letters, digits, spaces and . _ @ -');
 	$account = trim((string)$account);
-	if ($account !== '' && (!valid_username($account) || !account_get($db, $account)))
+	if (strncmp($account, 'reseller:', 9) === 0) {
+		$r = scope_reseller($account);
+		if ($kind !== 'api')
+			return result_error('Only REST API tokens can be for a reseller.');
+		if ($r === '' || plugin_filter('reseller.active', false, $r) !== true)
+			return result_error("There is no reseller '".substr($account, 9, 32)."'.");
+		if (plugin_filter('reseller.api', false, $r) !== true)
+			return result_error("API access is not turned on for $r: turn it on in its reseller privileges first.");
+		list($rips, $err) = api_reseller_ips($allow_ips);
+		if ($rips === null)
+			return result_error($err);
+		$allow_ips = implode(',', $rips);
+	} elseif ($account !== '' && (!valid_username($account) || !account_get($db, $account)))
 		return result_error("There is no hosting account '$account'.");
 	$bad = array_diff($scopes, array_keys(api_scopes()));
 	if ($bad)
@@ -226,7 +358,7 @@ function api_token_create($name, $account, array $scopes, $days, $allow_ips = ''
 	if (!$stmt->execute())
 		return result_error('Could not save the token: '.$db->lastErrorMsg());
 	$id = $db->lastInsertRowID();
-	auth_log_event($kind === 'api' ? 'api_token_created' : $kind.'_token_created', "#$id $name (".($account !== '' ? "account $account" : 'whole server')
+	auth_log_event($kind === 'api' ? 'api_token_created' : $kind.'_token_created', "#$id $name (".api_token_for(array('account' => $account))
 		.', '.implode('+', $scopes).($ips ? ', from '.implode(' ', array_keys($ips)) : '').')', 0, (string)$by);
 	plugin_hook('api.token.created', array('id' => $id, 'name' => $name, 'account' => $account, 'scopes' => $scopes, 'kind' => $kind));
 	return result_ok("Token '$name' created. Copy it now - it is not shown again.",
@@ -353,7 +485,12 @@ function api_token_check($token, $kind) {
 		$what = array('api' => 'the REST API (/api/)', 'mcp' => 'AI assistants (reqad mcp serve over SSH)', 'dns' => 'the DNS API (/pdns/)');
 		return array(403, result_error('This token is for '.$what[api_token_kind($t)].', not for '.$what[$kind].'.'), array(), $t);
 	}
-	if ($t['account'] !== '' && !account_get($db, $t['account']))
+	if (strncmp((string)$t['account'], 'reseller:', 9) === 0) {
+		if (($why = api_reseller_refusal(api_token_reseller($t))) !== '')
+			return array(403, result_error($why), array(), $t);
+		if (!$ips)
+			return array(403, result_error('This reseller token names no IP address, so it is refused. Make a new one.'), array(), $t);
+	} elseif ($t['account'] !== '' && !account_get($db, $t['account']))
 		return array(403, result_error("The account {$t['account']} this token belongs to no longer exists."), array(), $t);
 
 	if ($t['last_ip'] !== $ip || (int)$t['last_used'] < time() - 60) {
@@ -422,6 +559,10 @@ function api_serve() {
 	/* Git push webhooks: signed by the Git host with the deployment's secret,
 	   no token - and answered whether the API is on or not (Accounts >
 	   Deployments, app/functions/deploy.php) */
+	if (api_front_reseller() && strncmp($path, '/v1/hooks/', 10) === 0) {
+		api_respond(404, result_error('No API endpoint '.$method.' '.$path.' on this port.'));
+		return;
+	}
 	if (preg_match('#^/v1/hooks/deploy/([0-9]{1,9})$#', $path, $hm)) {
 		if ($method !== 'POST') {
 			api_respond(405, result_error('Git hosts POST here.'), array('Allow' => 'POST'));
@@ -456,13 +597,44 @@ function api_serve() {
 		api_respond($t[0], $t[1], $t[2] ?? array());
 		return;
 	}
+	/* reseller tokens on the reseller panel's port only, and only they there */
+	$reseller = api_token_reseller($t);
+	if (api_front_reseller() !== ($reseller !== '')) {
+		$err = $reseller !== ''
+			? api_error(403, 'Reseller tokens are answered only on the reseller panel\'s address: '.api_reseller_url())
+			: api_error(403, 'Only reseller tokens are answered on this port. Server and account tokens use '.api_url());
+		api_log_call($t, $method, $path, $err[0], $t0);
+		api_respond($err[0], $err[1]);
+		return;
+	}
 	$GLOBALS['api_actor'] = 'api:'.$t['name'];
+	if ($reseller !== '') {
+		$GLOBALS['api_actor'] = 'api:'.$t['name'].' (reseller '.$reseller.')';
+		/* one of its accounts: the request runs as that account's token would */
+		$as = isset($_SERVER['HTTP_X_REQAD_ACCOUNT']) ? trim((string)$_SERVER['HTTP_X_REQAD_ACCOUNT']) : '';
+		if ($as !== '') {
+			list($t2, $err) = api_token_as($t, $as);
+			if ($err) {
+				api_log_call($t, $method, $path, $err[0], $t0);
+				api_respond($err[0], $err[1]);
+				return;
+			}
+			$t = $t2;
+			$path_log = $path.' [as '.$t['account'].']';
+		}
+	} elseif (isset($_SERVER['HTTP_X_REQAD_ACCOUNT']) && trim((string)$_SERVER['HTTP_X_REQAD_ACCOUNT']) !== '') {
+		$err = api_error(400, 'The header X-Reqad-Account is only for reseller tokens.');
+		api_log_call($t, $method, $path, $err[0], $t0);
+		api_respond($err[0], $err[1]);
+		return;
+	}
 	$scope = $t['account'] !== '' ? $t['account'] : null;
 	$GLOBALS['api_account'] = (string)$t['account'];     /* '' = a server token (messages for the admin) */
+	$log_path = $path_log ?? $path;
 
 	$m = api_match($method, $path);
 	if (!isset($m[0]['handler'])) {
-		api_log_call($t, $method, $path, $m[0], $t0);
+		api_log_call($t, $method, $log_path, $m[0], $t0);
 		api_respond($m[0], $m[1], $m[2] ?? array());
 		return;
 	}
@@ -480,10 +652,10 @@ function api_serve() {
 	if (isset($out['ok']))
 		$out = array($out['ok'] ? 200 : 400, $out);
 	if (isset($out['stream'])) {
-		api_log_call($t, $method, $path, api_send_stream($out['stream'], $method.' '.$path), $t0);
+		api_log_call($t, $method, $log_path, api_send_stream($out['stream'], $method.' '.$path), $t0);
 		return;
 	}
-	api_log_call($t, $method, $path, $out[0], $t0);
+	api_log_call($t, $method, $log_path, $out[0], $t0);
 	api_respond($out[0], $out[1]);
 }
 
@@ -537,16 +709,33 @@ function api_route_refusal(array $route, array $t) {
 		return api_error(404, "This part of the API is turned off on this server ({$route['feature']}=0 in etc/server-software.ini).");
 	if (!in_array($route['perm'], api_token_scopes($t), true))
 		return api_error(403, "This token does not have the '{$route['perm']}' permission.");
+	if (($r = api_token_reseller($t)) !== '') {
+		if (api_reseller_handler($route) !== null)
+			return null;
+		return api_error(403, !empty($route['admin'])
+			? 'Only a token for the whole server can do this.'
+			: 'A reseller token does this for one of its accounts: name the account in the header "X-Reqad-Account: <user>".');
+	}
 	if ($scope !== null && !empty($route['admin']))
 		return api_error(403, "Only a token for the whole server can do this, not one for account $scope.");
+	if ($scope !== null && ($why = (string)plugin_filter('api.account.refuse', '', $route, $scope)) !== '')
+		return api_error(403, $why);
 	return null;
 }
 
 /* Call the route's handler: array(status, result). A handler returns a result
    array (200, or 400 when not ok) or array(status, result). */
 function api_run(array $route, array $ctx) {
+	$fn = $route['handler'];
+	/* a reseller token (not acting for an account): only its own handlers */
+	if (scope_reseller((string)($ctx['scope'] ?? '')) !== '' || strncmp((string)($ctx['scope'] ?? ''), 'reseller:', 9) === 0) {
+		$fn = api_reseller_handler($route);
+		if ($fn === null)
+			return api_error(403, 'Reseller tokens cannot do this.');
+		$ctx['reseller'] = scope_reseller((string)$ctx['scope']);
+	}
 	try {
-		$out = call_user_func($route['handler'], $ctx);
+		$out = call_user_func($fn, $ctx);
 	} catch (Throwable $e) {
 		error_log(date('Y-m-d H:i:s').' api '.($ctx['method'] ?? '').' '.($ctx['path'] ?? '').': '.$e->getMessage()
 			.' at '.$e->getFile().':'.$e->getLine()."\n", 3, _PATH.'/log/debug_log');

@@ -758,6 +758,57 @@ function v_wpfind(array $q) {
 	out(array('ok' => true, 'found' => $found, 'complete' => $seen < 5000));
 }
 
+/* The app installer's apps already in some site folders ("roots", as
+   wpfind): "apps" = id => {markers: files that are all there in an app's
+   folder, skip: its own folders, never looked into}. Up to 3 folders down,
+   symlinked folders not followed, nor WordPress's and other folders that
+   never hold a site. "found": root, real, path (below the root), app. Only
+   looks: the app installer reads each one's version and settings after. */
+function v_instfind(array $q) {
+	$skip = array('wp-admin', 'wp-includes', 'wp-content', 'node_modules', 'vendor', 'cgi-bin', 'logs', 'tmp', 'cache');
+	$apps = array();
+	foreach ((array)($q['apps'] ?? array()) as $id => $a) {
+		if (!is_string($id) || !preg_match('/^[a-z][a-z0-9]{1,30}$/', $id) || !is_array($a))
+			continue;
+		$m = array_values(array_filter(array_slice((array)($a['markers'] ?? array()), 0, 10), function ($f) {
+			return is_string($f) && preg_match('#^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$#', $f) && strpos($f, '..') === false;
+		}));
+		if ($m)
+			$apps[$id] = array('markers' => $m, 'skip' => array_values(array_filter(array_slice((array)($a['skip'] ?? array()), 0, 100), 'is_string')));
+	}
+	$found = array();
+	$seen = 0;
+	foreach (array_slice((array)($q['roots'] ?? array()), 0, 200) as $root) {
+		if (!is_string($root) || ($real = real_in($root)) === false || !is_dir($real))
+			continue;
+		$queue = array(array($real, '', 0));
+		while ($queue && $seen < 5000 && count($found) < 200) {
+			list($dir, $sub, $depth) = array_shift($queue);
+			$seen++;
+			$own = $skip;
+			foreach ($apps as $id => $a) {
+				$all = true;
+				foreach ($a['markers'] as $f)
+					$all = $all && is_file($dir.'/'.$f) && !is_link($dir.'/'.$f);
+				if ($all) {
+					$found[] = array('root' => rel_of(segs($root)), 'real' => $dir, 'path' => $sub, 'app' => $id);
+					$own = array_merge($own, $a['skip']);
+				}
+			}
+			if ($depth >= 3)
+				continue;
+			foreach (@scandir($dir) ?: array() as $n) {
+				if ($n[0] === '.' || in_array($n, $own, true) || !preg_match('//u', $n))
+					continue;
+				$abs = $dir.'/'.$n;
+				if (!is_link($abs) && is_dir($abs))
+					$queue[] = array($abs, ltrim($sub.'/'.$n, '/'), $depth + 1);
+			}
+		}
+	}
+	out(array('ok' => true, 'found' => $found, 'complete' => $seen < 5000));
+}
+
 /* The database each install in "paths" (its folders) names in wp-config.php
    (in the folder, or the one above as WordPress itself looks): "dbs" =
    path => DB_NAME, or null when there is no config or it does not name one
@@ -773,17 +824,57 @@ function v_wpdbname(array $q) {
 		$dir = real_in($p);
 		if ($dir === false || !is_dir($dir) || !is_file($dir.'/wp-load.php'))
 			continue;
-		$cfg = $dir.'/wp-config.php';
-		if (!is_file($cfg) && $dir !== HOME && inside(dirname($dir)) && is_file(dirname($dir).'/wp-config.php') && !is_file(dirname($dir).'/wp-settings.php'))
-			$cfg = dirname($dir).'/wp-config.php';
-		$real = is_file($cfg) ? real_in(rel_from_abs($cfg)) : false;
-		if ($real === false || !is_file($real))
-			continue;
-		$c = preg_replace('#/\*.*?\*/#s', '', (string)@file_get_contents($real, false, null, 0, 262144));
-		if (preg_match('/^[ \t]*define\s*\(\s*([\'"])DB_NAME\1\s*,\s*([\'"])([A-Za-z0-9_$-]{1,64})\2\s*\)/m', (string)$c, $m))
+		$c = wp_config_text($dir);
+		if ($c !== null && preg_match('/^[ \t]*define\s*\(\s*([\'"])DB_NAME\1\s*,\s*([\'"])([A-Za-z0-9_$-]{1,64})\2\s*\)/m', $c, $m))
 			$dbs[$p] = $m[3];
 	}
 	out(array('ok' => true, 'dbs' => $dbs));
+}
+
+/* The wp-config.php of the install in $dir (in the folder, or the one above
+   as WordPress itself looks), without its /* *\/ comments; null = none. */
+function wp_config_text($dir) {
+	$cfg = $dir.'/wp-config.php';
+	if (!is_file($cfg) && $dir !== HOME && inside(dirname($dir)) && is_file(dirname($dir).'/wp-config.php') && !is_file(dirname($dir).'/wp-settings.php'))
+		$cfg = dirname($dir).'/wp-config.php';
+	$real = is_file($cfg) ? real_in(rel_from_abs($cfg)) : false;
+	if ($real === false || !is_file($real))
+		return null;
+	return (string)preg_replace('#/\*.*?\*/#s', '', (string)@file_get_contents($real, false, null, 0, 262144));
+}
+
+/* What the panel needs to see whether an install's database waits for its
+   WordPress update (app/functions/wordpress_dbupdate.php), for the installs
+   in "paths" (their folders): "sites" = path => {files: the $wp_db_version
+   of wp-includes/version.php, changed: that file's time, db: DB_NAME, host:
+   DB_HOST, prefix: $table_prefix, multisite}, or null when there is no
+   install or a value is not written plainly. Files are read, never run;
+   the first define at the start of a line outside a comment counts. */
+function v_wpdbver(array $q) {
+	$sites = array();
+	foreach (array_slice((array)($q['paths'] ?? array()), 0, 200) as $p) {
+		if (!is_string($p))
+			continue;
+		$sites[$p] = null;
+		$dir = real_in($p);
+		if ($dir === false || !is_dir($dir) || !is_file($dir.'/wp-load.php'))
+			continue;
+		$ver = real_in(rel_from_abs($dir.'/wp-includes/version.php'));
+		if ($ver === false || !is_file($ver) || ($c = wp_config_text($dir)) === null)
+			continue;
+		$v = (string)@file_get_contents($ver, false, null, 0, 16384);
+		$def = function ($name, $pattern) use ($c) {
+			return preg_match('/^[ \t]*define\s*\(\s*([\'"])'.$name.'\1\s*,\s*([\'"])('.$pattern.')\2\s*\)/m', $c, $m) ? $m[3] : null;
+		};
+		if (!preg_match('/^\s*\$wp_db_version\s*=\s*([0-9]{1,9})\s*;/m', $v, $fv)
+		    || ($db = $def('DB_NAME', '[A-Za-z0-9_$-]{1,64}')) === null
+		    || !preg_match('/^[ \t]*\$table_prefix\s*=\s*([\'"])([A-Za-z0-9_]{1,64})\1\s*;/m', $c, $tp))
+			continue;
+		$sites[$p] = array('files' => (int)$fv[1], 'changed' => (int)@filemtime($ver), 'db' => $db,
+		                   'host' => (string)$def('DB_HOST', '[^\'"\n]{0,255}'), 'prefix' => $tp[2],
+		                   'multisite' => (bool)preg_match('/^[ \t]*define\s*\(\s*([\'"])MULTISITE\1\s*,\s*(true|1|[\'"]true[\'"])\s*\)/mi', $c));
+	}
+	out(array('ok' => true, 'sites' => $sites));
 }
 
 /* PHP settings that name cPanel's own folders (its MultiPHP INI Editor
@@ -794,23 +885,33 @@ function v_wpdbname(array $q) {
    (folders, '' = the home folder). Also Options lines of .htaccess that
    Apache refuses here (AllowOverride Options=Indexes,MultiViews,
    SymLinksIfOwnerMatch,IncludesNOEXEC: FollowSymLinks, ExecCGI, Includes,
-   All give every page error 500). "fix": those lines are changed; the
-   file as it was is kept once beside it as <name>.from-cpanel (0600, so no
-   web server shows it). Lines already commented are not counted again. */
+   All give every page error 500). With "fpm" (the sites run PHP-FPM, so no
+   Apache here knows php_value: a bare php_value / php_flag line of a
+   .htaccess is error 500 there, while cPanel's mod_lsapi / mod_php took it)
+   the php_* lines outside any <IfModule> are moved: commented out in the
+   .htaccess and, when outside every section, written to the .user.ini of
+   the same folder (PHP-FPM reads it for that folder and the ones under it)
+   unless that file sets the key already. "fix": those lines are changed;
+   the file as it was is kept once beside it as <name>.from-cpanel (0600, so
+   no web server shows it). Lines already commented are not counted again. */
 function v_cpini(array $q) {
 	$fix = !empty($q['fix']);
 	$skip = array('mail', 'logs', 'tmp', 'etc', '.cache', '.trash', '.cpanel', '.cagefs', 'node_modules', 'vendor', '.git',
 	              'softaculous_backups', 'backup-restores', 'wp-backups', 'cache');
 	$cp = '#/(var|opt|usr/local)/cpanel/|/opt/alt/#';
+	$fpm = !empty($q['fpm']);
+	$max_dirs = 250000;
 	$files = array();
 	$dirs = 0;
 	$visited = array();
 	foreach (array_slice((array)($q['roots'] ?? array('')), 0, 200) as $root) {
 		if (!is_string($root) || ($real = real_in($root)) === false || !is_dir($real))
 			continue;
+		/* a list read by index: array_shift() renumbers the whole queue each time */
 		$queue = array(array($real, 0));
-		while ($queue && $dirs < 30000) {
-			list($dir, $depth) = array_shift($queue);
+		for ($qi = 0; isset($queue[$qi]) && $dirs < $max_dirs; $qi++) {
+			list($dir, $depth) = $queue[$qi];
+			unset($queue[$qi]);
 			if (isset($visited[$dir]))
 				continue;
 			$visited[$dir] = true;
@@ -822,14 +923,34 @@ function v_cpini(array $q) {
 				$text = (string)@file_get_contents($f);
 				$lines = preg_split('/(?<=\n)/', $text);
 				$hits = array();
+				$to_ini = array();
+				$sections = array();
 				foreach ($lines as $i => $l) {
 					$t = rtrim($l, "\r\n");
+					if ($name === '.htaccess') {
+						if (preg_match('/^\s*<\s*([A-Za-z]+)[\s>]/', $t, $x)) {
+							$sections[] = strtolower($x[1]);
+							continue;
+						}
+						if (preg_match('/^\s*<\/\s*[A-Za-z]+\s*>/', $t)) {
+							array_pop($sections);
+							continue;
+						}
+					}
 					$ok = $name === '.user.ini'
 						? preg_match('/^\s*[A-Za-z0-9_.]+\s*=\s*(.*)$/', $t, $m)
 						: preg_match('/^\s*php_(?:admin_)?(?:value|flag)\s+\S+\s+(.*)$/i', $t, $m);
 					if ($ok && preg_match($cp, $m[1])) {
 						$hits[] = trim($t);
 						$lines[$i] = $c.' reqad: cPanel folder, not on this server: '.ltrim($l);
+						continue;
+					}
+					if ($ok && $fpm && $name === '.htaccess' && !in_array('ifmodule', $sections, true)) {
+						$ini = $sections ? null : cpini_ini_line($t);
+						$hits[] = trim($t).($ini !== null ? '  (moved to .user.ini)' : '  (no PHP module here reads it)');
+						if ($ini !== null)
+							$to_ini[$ini[0]] = $ini[1];
+						$lines[$i] = '# reqad: '.($ini !== null ? 'moved to .user.ini' : 'not read by PHP-FPM').': '.ltrim($l);
 						continue;
 					}
 					/* Options Apache does not let .htaccess set here (every page
@@ -868,6 +989,9 @@ function v_cpini(array $q) {
 						else
 							@chmod($bak, 0600);
 					}
+					/* the settings first: the .htaccess lines go only once they are kept */
+					if ($e['error'] === '' && $to_ini)
+						$e['error'] = cpini_user_ini_add($dir, $to_ini);
 					if ($e['error'] === '') {
 						/* written in place: the file keeps its owner and mode */
 						if (@file_put_contents($f, implode('', $lines)) === false)
@@ -890,7 +1014,173 @@ function v_cpini(array $q) {
 			}
 		}
 	}
-	out(array('ok' => true, 'files' => $files, 'complete' => $dirs < 30000));
+	out(array('ok' => true, 'files' => $files, 'complete' => $dirs < $max_dirs));
+}
+
+/* A .htaccess php_value / php_flag line as a .user.ini [key, value], or
+   null when it cannot be one (a value with a quote inside). */
+function cpini_ini_line($t) {
+	if (!preg_match('/^\s*php_(?:admin_)?(value|flag)\s+([A-Za-z0-9_.]+)\s+(.*?)\s*$/i', $t, $m))
+		return null;
+	$v = $m[3];
+	if (strlen($v) >= 2 && $v[0] === '"' && substr($v, -1) === '"')
+		$v = substr($v, 1, -1);
+	if (strpos($v, '"') !== false || preg_match('/[\x00-\x1f]/', $v))
+		return null;
+	if (strcasecmp($m[1], 'flag') === 0)
+		$v = preg_match('/^(on|1|true|yes)$/i', $v) ? 'On' : 'Off';
+	elseif (!preg_match('/^[A-Za-z0-9._\/:+-]+$/', $v))
+		$v = '"'.$v.'"';
+	return array($m[2], $v);
+}
+
+/* Adds key = value lines to the .user.ini of $dir (made when missing; a key
+   it sets already stays as it is). '' = done, else why not. */
+function cpini_user_ini_add($dir, array $set) {
+	$f = $dir.'/.user.ini';
+	if (is_link($f) || (file_exists($f) && (!is_file($f) || fileowner($f) !== MY_UID)))
+		return 'its folder\'s .user.ini is not a plain file of the account';
+	$text = is_file($f) ? (string)@file_get_contents($f) : '';
+	foreach (preg_split('/\n/', $text) as $l)
+		if (preg_match('/^\s*([A-Za-z0-9_.]+)\s*=/', $l, $m))
+			unset($set[$m[1]]);
+	if (!$set)
+		return '';
+	$bak = $f.'.from-cpanel';
+	if ($text !== '' && !file_exists($bak) && !is_link($bak)) {
+		if (!@copy($f, $bak))
+			return 'a copy of its .user.ini could not be made';
+		@chmod($bak, 0600);
+	}
+	$add = ($text !== '' && substr($text, -1) !== "\n" ? "\n" : '')
+	      ."; reqad: from the php_value / php_flag lines of .htaccess (PHP-FPM reads them here)\n";
+	foreach ($set as $k => $v)
+		$add .= $k.' = '.$v."\n";
+	if (@file_put_contents($f, $add, FILE_APPEND) === false)
+		return 'its .user.ini could not be written';
+	return '';
+}
+
+/* The .htaccess files under "roots" (folders of sites) that hold access
+   rules (Require, Deny / Allow from, Auth*, a referer check), for a front
+   server that serves some files itself and must send such folders to the one
+   reading .htaccess (Hosting Pro, Apache behind nginx). With "up", also the
+   ones in the folders above each root, up to the home folder (Apache applies
+   them to the site too). Symlinked folders are not followed. Answer: files
+   [{dir (relative to the home folder, '' = home), up, text (at most 64 KB)}],
+   roots (each root => its real folder, symlinks followed, as dir names it),
+   complete (false when a limit cut the walk short). */
+/* Logs in ~/logs grown past `max` bytes keep only their newest `keep` bytes
+   (from a line start), in place: PHP-FPM and the web server write with
+   O_APPEND, so their next line lands at the new end. Done in place because
+   the account may be at its disk quota (a copy could not be written). Only
+   regular *.log / error_log files right in ~/logs; `dry` only reports. */
+function v_logtrim(array $q) {
+	$max = max(1048576, (int)($q['max'] ?? 52428800));
+	$keep = max(65536, min((int)($q['keep'] ?? 5242880), intdiv($max, 2)));
+	$dry = !empty($q['dry']);
+	$dir = HOME.'/logs';
+	$done = array();
+	if (is_link($dir) || !is_dir($dir)) {
+		out(array('ok' => true, 'files' => $done));
+		return;
+	}
+	foreach ((array)@scandir($dir) as $name) {
+		if (!preg_match('/^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.log|error_log)$/', $name))
+			continue;
+		$f = $dir.'/'.$name;
+		clearstatcache(true, $f);
+		if (is_link($f) || !is_file($f) || ($size = (int)@filesize($f)) <= $max)
+			continue;
+		$row = array('file' => 'logs/'.$name, 'before' => $size, 'after' => $size, 'error' => '');
+		if ($dry) {
+			$row['after'] = $keep;
+			$done[] = $row;
+			continue;
+		}
+		$fh = @fopen($f, 'r+b');
+		if (!$fh) {
+			$row['error'] = 'cannot be opened for writing';
+			$done[] = $row;
+			continue;
+		}
+		flock($fh, LOCK_EX);
+		$size = (int)fstat($fh)['size'];
+		fseek($fh, max(0, $size - $keep));
+		$tail = (string)stream_get_contents($fh, $keep);
+		if (($nl = strpos($tail, "\n")) !== false && $nl < strlen($tail) - 1)
+			$tail = substr($tail, $nl + 1);
+		$head = '['.date('d-M-Y H:i:s e').'] reqad: this log had grown to '.round($size / 1048576)
+			.' MB; older lines were removed, the newest '.round(strlen($tail) / 1048576, 1)." MB kept.\n";
+		/* written through an O_APPEND handle of the same file, so a line a
+		   writer appends between the truncate and this write is not overwritten */
+		$ah = @fopen($f, 'ab');
+		if (!$ah || !ftruncate($fh, 0)) {
+			$row['error'] = 'cannot be shortened';
+		} else {
+			fwrite($ah, $head.$tail);
+			fflush($ah);
+			$row['after'] = (int)fstat($ah)['size'];
+		}
+		if ($ah)
+			fclose($ah);
+		flock($fh, LOCK_UN);
+		fclose($fh);
+		$done[] = $row;
+	}
+	out(array('ok' => true, 'files' => $done));
+}
+
+function v_htaccess(array $q) {
+	$keys = '/^[ \t]*(Require|Deny|Allow|Auth[A-Za-z]*|AuthUserFile|RewriteCond[ \t]+%\{HTTP_REFERER\})\b/mi';
+	$files = array();
+	$seen = array();
+	$reals = array();
+	$walked = array();
+	$dirs = 0;
+	$take = function ($dir, $up) use (&$files, &$seen, $keys) {
+		$f = $dir.'/.htaccess';
+		if (isset($seen[$f]) || is_link($f) || !is_file($f) || !is_readable($f))
+			return;
+		$seen[$f] = true;
+		$text = (string)@file_get_contents($f, false, null, 0, 65536);
+		if (preg_match($keys, $text) && preg_match('//u', rel_from_abs($dir)))
+			$files[] = array('dir' => rel_from_abs($dir), 'up' => $up, 'text' => $text);
+	};
+	foreach (array_slice((array)($q['roots'] ?? array()), 0, 200) as $root) {
+		if (!is_string($root) || ($real = real_in($root)) === false || !is_dir($real))
+			continue;
+		$reals[$root] = rel_from_abs($real);
+		if (!empty($q['up']))
+			for ($d = dirname($real); inside($d); $d = dirname($d)) {
+				$take($d, true);
+				if ($d === HOME)
+					break;
+			}
+		/* a site inside another site's folder is walked once (both answers
+		   name its files); the list is read by index, as array_shift()
+		   renumbers the whole queue each time */
+		$queue = array(array($real, 0));
+		for ($qi = 0; isset($queue[$qi]) && $dirs < 250000 && count($files) < 3000; $qi++) {
+			list($dir, $depth) = $queue[$qi];
+			unset($queue[$qi]);
+			if (isset($walked[$dir]) && $walked[$dir] <= $depth)
+				continue;
+			$walked[$dir] = $depth;
+			$dirs++;
+			$take($dir, false);
+			if ($depth >= 20)
+				continue;
+			foreach (@scandir($dir) ?: array() as $n) {
+				if ($n === '.' || $n === '..' || ($n[0] === '.' && $n !== '.well-known') || !preg_match('//u', $n))
+					continue;
+				$abs = $dir.'/'.$n;
+				if (!is_link($abs) && is_dir($abs))
+					$queue[] = array($abs, $depth + 1);
+			}
+		}
+	}
+	out(array('ok' => true, 'files' => $files, 'roots' => $reals, 'complete' => $dirs < 250000 && count($files) < 3000));
 }
 
 /* A one-time sign-in file for the install at "path" (its folder): bytes on
@@ -924,7 +1214,13 @@ function v_wplogin(array $q) {
 	out(array('ok' => true, 'file' => $mu.'/'.$name));
 }
 
-/* ---- a new WordPress (core's wordpress_install()) ------------------------------------ */
+/* ---- a new WordPress (core's wordpress_install()) or app (core's installer_install()) -- */
+
+/* the hidden folder a new site is put together in: .reqad-wp-<hex> (WordPress),
+   .reqad-inst-<hex> (the app installer); nginx serves no dot-folder */
+function is_stage_name($n) {
+	return is_string($n) && (bool)preg_match('/^\.reqad-(wp|inst)-[a-f0-9]{12}$/D', $n);
+}
 
 /* the page a new site starts with (scripts/templates/default-template.html) */
 function is_placeholder($abs) {
@@ -942,7 +1238,7 @@ function is_placeholder($abs) {
 function v_wpprep(array $q) {
 	$s = segs($q['path'] ?? '');
 	$stage = (string)($q['stage'] ?? '');
-	if ($s === false || !$s || !preg_match('/^\.reqad-wp-[a-f0-9]{12}$/', $stage))
+	if ($s === false || !$s || !is_stage_name($stage))
 		fail('Malformed request.');
 	$keep = array_flip(array_filter((array)($q['keep'] ?? array()), 'is_string'));
 	$dir = HOME;
@@ -965,7 +1261,7 @@ function v_wpprep(array $q) {
 	}
 	$busy = $placeholders = array();
 	foreach (scandir($dir) ?: array() as $n) {
-		if ($n === '.' || $n === '..' || isset($keep[$n]) || $n === '.well-known' || preg_match('/^\.reqad-wp-[a-f0-9]{12}$/', $n))
+		if ($n === '.' || $n === '..' || isset($keep[$n]) || $n === '.well-known' || is_stage_name($n))
 			continue;
 		if ($n === 'cgi-bin' && is_dir($dir.'/'.$n) && count(scandir($dir.'/'.$n) ?: array()) <= 2)
 			continue;
@@ -980,8 +1276,8 @@ function v_wpprep(array $q) {
 		fail('The folder is not empty: {names}.', 'notempty', array('args' => array('names' => implode(', ', array_slice($busy, 0, 8)).(count($busy) > 8 ? ', …' : '')), 'names' => array_slice($busy, 0, 50)));
 	}
 	/* a stage left by an install that was cut off */
-	foreach (glob($dir.'/.reqad-wp-*') ?: array() as $old)
-		if (is_dir($old) && !is_link($old) && filemtime($old) < time() - 3600)
+	foreach (array_merge(glob($dir.'/.reqad-wp-*') ?: array(), glob($dir.'/.reqad-inst-*') ?: array()) as $old)
+		if (is_stage_name(basename($old)) && is_dir($old) && !is_link($old) && filemtime($old) < time() - 3600)
 			run(array('/usr/bin/rm', '-rf', '--one-file-system', '--', $old));
 	if (!@mkdir($dir.'/'.$stage, 0755))
 		fail('You cannot write in this folder (no permission).', 'perm');
@@ -992,7 +1288,7 @@ function v_wpprep(array $q) {
    nothing else is overwritten), then remove the empty stage. */
 function v_wpplace(array $q) {
 	$st = real_in($q['stage'] ?? '');
-	if ($st === false || !is_dir($st) || is_link($st) || !preg_match('/^\.reqad-wp-[a-f0-9]{12}$/', basename($st)))
+	if ($st === false || !is_dir($st) || is_link($st) || !is_stage_name(basename($st)))
 		fail('Malformed request.');
 	$dir = dirname($st);
 	$names = array_values(array_diff(scandir($st) ?: array(), array('.', '..')));
@@ -1007,6 +1303,345 @@ function v_wpplace(array $q) {
 			fail('{name} could not be moved in place.', 'perm', array('args' => array('name' => $n)));
 	@rmdir($st);
 	out(array('ok' => true, 'moved' => count($names)));
+}
+
+/*
+ * Unpack an app's package into its empty stage (core's installer_install()).
+ * The bytes come on stdin - root downloaded them into a cache this account
+ * cannot read - and must have the "sha256" core names; they are unpacked
+ * here with unzip / tar AS this account, then the archive file goes.
+ * "strip": the one folder the package keeps everything in (nextcloud/,
+ * drupal-11.2.0/), whose content moves up into the stage.
+ */
+function v_instunpack(array $q) {
+	$st = real_in($q['stage'] ?? '');
+	$kind = (string)($q['kind'] ?? '');
+	$size = (int)($q['size'] ?? 0);
+	$sha = strtolower((string)($q['sha256'] ?? ''));
+	$strip = (string)($q['strip'] ?? '');
+	$inner = (string)($q['inner'] ?? '');
+	if ($st === false || !is_dir($st) || is_link($st) || !preg_match('/^\.reqad-inst-[a-f0-9]{12}$/D', basename($st))
+	    || !in_array($kind, array('zip', 'tgz', 'tbz', 'txz'), true) || $size <= 0 || $size > 1073741824
+	    || !preg_match('/^[a-f0-9]{64}$/D', $sha) || ($strip !== '' && !good_name($strip))
+	    || ($inner !== '' && (!preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.zip$/D', $inner) || $strip !== '')))
+		fail('Malformed request.');
+	if (count(scandir($st) ?: array()) > 2)
+		fail('The folder to unpack into is not empty.', 'notempty');
+	$arc = $st.'/.reqad-archive.'.$kind;
+	$err = write_into($arc, STDIN, $size);
+	if ($err !== '')
+		fail($err, 'write');
+	if (!hash_equals($sha, (string)hash_file('sha256', $arc))) {
+		@unlink($arc);
+		fail('The package is not the one expected (its checksum differs).', 'checksum');
+	}
+	if ($kind === 'zip')
+		$argv = array('/usr/bin/unzip', '-q', '-n', $arc, '-d', $st);
+	else
+		$argv = array('/usr/bin/tar', '-x', '-f', $arc, '-C', $st, '--no-same-owner', '--no-same-permissions',
+		              '--'.array('tgz' => 'gzip', 'tbz' => 'bzip2', 'txz' => 'xz')[$kind]);
+	list($rc, $o) = run($argv, $st);
+	@unlink($arc);
+	if ($rc !== 0)
+		fail(strpos($o, 'quota') !== false || strpos($o, 'space') !== false
+		     ? 'There is not enough disk space to unpack it (your package\'s limit, or the server is full).'
+		     : 'The package could not be unpacked: {reason}', 'archive', array('args' => array('reason' => substr($o, 0, 500))));
+	/* inner: the app is a second zip inside the package (PrestaShop's prestashop.zip beside
+	   its unpacking script); the rest of the package is left out */
+	if ($inner !== '') {
+		$iz = $st.'/'.$inner;
+		if (!is_file($iz) || is_link($iz))
+			fail('The package does not hold {name}.', 'archive', array('args' => array('name' => $inner)));
+		$tmp = $st.'/.reqad-inner.zip';
+		if (!@rename($iz, $tmp))
+			fail('{name} could not be moved in place.', 'perm', array('args' => array('name' => $inner)));
+		foreach (array_diff(scandir($st) ?: array(), array('.', '..', '.reqad-inner.zip')) as $n)
+			if (!inst_rm($st.'/'.$n))
+				fail('{name} could not be moved in place.', 'perm', array('args' => array('name' => $n)));
+		list($rc, $o) = run(array('/usr/bin/unzip', '-q', '-n', $tmp, '-d', $st), $st);
+		@unlink($tmp);
+		if ($rc !== 0)
+			fail(strpos($o, 'quota') !== false || strpos($o, 'space') !== false
+			     ? 'There is not enough disk space to unpack it (your package\'s limit, or the server is full).'
+			     : 'The package could not be unpacked: {reason}', 'archive', array('args' => array('reason' => substr($o, 0, 500))));
+	}
+	if ($strip !== '') {
+		$top = array_values(array_diff(scandir($st) ?: array(), array('.', '..')));
+		/* strip_drop: the package has more beside that folder (OpenCart: its docs and tools), left out */
+		if (($top !== array($strip) && (empty($q['strip_drop']) || !in_array($strip, $top, true))) || !is_dir($st.'/'.$strip) || is_link($st.'/'.$strip))
+			fail('The package does not hold the folder {name}.', 'archive', array('args' => array('name' => $strip)));
+		foreach ($top as $n)
+			if ($n !== $strip && !inst_rm($st.'/'.$n))
+				fail('{name} could not be moved in place.', 'perm', array('args' => array('name' => $n)));
+		$inner = $st.'/'.$strip;
+		foreach (array_diff(scandir($inner) ?: array(), array('.', '..')) as $n)
+			if (!@rename($inner.'/'.$n, $st.'/'.$n))
+				fail('{name} could not be moved in place.', 'perm', array('args' => array('name' => $n)));
+		@rmdir($inner);
+	}
+	/* a package's own top-level .htaccess etc. stay; only count what is there */
+	out(array('ok' => true, 'entries' => count(scandir($st) ?: array()) - 2));
+}
+
+/* ---- app installer updates (core's installer_update_run()) ---------------------------- */
+
+/* an app's folder (real, inside the home folder, not the home itself) */
+function inst_dir($rel) {
+	$d = real_in((string)$rel);
+	if ($d === false || $d === HOME || !is_dir($d))
+		fail('The app\'s folder is not in your home folder.', 'path');
+	return $d;
+}
+
+/* --exclude rules for rsync: paths below the folder ("sites/default/files"), anchored */
+function inst_excludes(array $paths) {
+	$out = array('--exclude=/.reqad-inst-*', '--exclude=/.reqad-wp-*', '--exclude=/.well-known/');
+	foreach (array_slice($paths, 0, 500) as $p) {
+		$sg = is_string($p) ? segs(rtrim($p, '/')) : false;
+		if ($sg)
+			$out[] = '--exclude=/'.addcslashes(rel_of($sg), '?[\\').(substr((string)$p, -1) === '/' ? '/' : '');
+	}
+	return $out;
+}
+
+function inst_rsync_fail($rc, $o) {
+	return strpos($o, 'Disk quota') !== false || strpos($o, 'No space') !== false
+		? 'There is not enough disk space (your package\'s limit, or the server is full).' : 'rsync stopped ('.$rc.'): '.substr($o, -400);
+}
+
+/* A hidden stage (.reqad-inst-<hex>) in an app's folder, where its new
+   version is unpacked (instunpack) before instsync copies it over. */
+function v_inststage(array $q) {
+	$dir = inst_dir($q['path'] ?? '');
+	$stage = (string)($q['stage'] ?? '');
+	if (!preg_match('/^\.reqad-inst-[a-f0-9]{12}$/D', $stage))
+		fail('Malformed request.');
+	foreach (glob($dir.'/.reqad-inst-*') ?: array() as $old)
+		if (is_stage_name(basename($old)) && is_dir($old) && !is_link($old) && filemtime($old) < time() - 3600)
+			run(array('/usr/bin/rm', '-rf', '--one-file-system', '--', $old));
+	if (!@mkdir($dir.'/'.$stage, 0755))
+		fail('You cannot write in this folder (no permission).', 'perm');
+	out(array('ok' => true, 'stage' => rel_from_abs($dir).'/'.$stage));
+}
+
+/*
+ * Copy an app's folder into app-backups/<name>/files before an update
+ * (rsync -rlpt: links stay links, permissions kept; no owner or group). skip:
+ * paths left out (other sites' folders and installs in it, uploads the update
+ * never touches, caches). prefix + keep: of the folders app-backups/<prefix>-*
+ * only the newest "keep" stay.
+ */
+function v_instbackup(array $q) {
+	$dir = inst_dir($q['path'] ?? '');
+	$name = (string)($q['name'] ?? '');
+	$prefix = (string)($q['prefix'] ?? '');
+	$keep = max(1, min(10, (int)($q['keep'] ?? 2)));
+	if (!preg_match('/^[a-z0-9][a-z0-9.-]{0,150}-\d{8}-\d{6}$/D', $name) || strpos($name, $prefix.'-') !== 0 || $prefix === '')
+		fail('Malformed request.');
+	$top = HOME.'/app-backups';
+	if (!is_dir($top) && !is_link($top))
+		@mkdir($top, 0700);
+	if (is_link($top) || !is_dir($top))
+		fail('The folder app-backups could not be made.', 'perm');
+	$bk = $top.'/'.$name;
+	if (exists_l($bk) || !@mkdir($bk, 0700))
+		fail('The backup folder could not be made.', 'perm');
+	$argv = array_merge(array('/usr/bin/rsync', '-rlpt', '--no-specials', '--no-devices'), inst_excludes((array)($q['skip'] ?? array())),
+	                    array($dir.'/', $bk.'/files/'));
+	list($rc, $o) = run($argv);
+	/* 24: files vanished meanwhile (caches) */
+	if ($rc !== 0 && $rc !== 24) {
+		run(array('/usr/bin/chmod', '-R', 'u+w', '--', $bk));
+		run(array('/usr/bin/rm', '-rf', '--one-file-system', '--', $bk));
+		fail('The files could not be copied: {reason}', 'copy', array('args' => array('reason' => inst_rsync_fail($rc, $o))));
+	}
+	/* files/ keeps the folder's own mode (instrestore gives it back to the folder); app-backups/<name> is 0700 */
+	$old = array();
+	foreach (scandir($top) ?: array() as $n)
+		if (strpos($n, $prefix.'-') === 0 && preg_match('/-\d{8}-\d{6}$/D', $n) && is_dir($top.'/'.$n) && !is_link($top.'/'.$n))
+			$old[] = $n;
+	rsort($old);
+	/* u+w first: an app keeps folders read-only (Drupal's sites/default), and rm cannot empty those */
+	foreach (array_slice($old, $keep) as $n) {
+		run(array('/usr/bin/chmod', '-R', 'u+w', '--', $top.'/'.$n));
+		run(array('/usr/bin/rm', '-rf', '--one-file-system', '--', $top.'/'.$n));
+	}
+	out(array('ok' => true, 'backup' => rel_from_abs($bk)));
+}
+
+/*
+ * The new version in "stage" (a .reqad-inst-<hex> folder in "to") copied over
+ * the app's folder "to" (rsync -rlt -O: files, links and times; existing
+ * files keep their permissions, so the folder keeps its group and mode):
+ *   exclude     paths never written or deleted (config files, uploads,
+ *               other sites' folders in it)
+ *   replace     folders made exactly like the new version's (Drupal's core/
+ *               and vendor/: files gone from the release go)
+ *   delete      true: the whole folder made like the new version, but for
+ *               "exclude" and "keep_extra" (Nextcloud)
+ *   keep_extra  folders whose entries the new version does not have stay
+ *               (apps/ and themes/ an account added)
+ * The stage stays; core deletes it.
+ */
+function v_instsync(array $q) {
+	$to = inst_dir($q['to'] ?? '');
+	$st = real_in($q['stage'] ?? '');
+	if ($st === false || is_link($st) || !is_dir($st) || dirname($st) !== $to || !preg_match('/^\.reqad-inst-[a-f0-9]{12}$/D', basename($st)))
+		fail('Malformed request.');
+	$ex = array_values(array_filter((array)($q['exclude'] ?? array()), 'is_string'));
+	foreach (array_slice((array)($q['keep_extra'] ?? array()), 0, 20) as $k) {
+		$sg = is_string($k) ? segs($k) : false;
+		if (!$sg || !is_dir($to.'/'.rel_of($sg)) || is_link($to.'/'.rel_of($sg)))
+			continue;
+		$k = rel_of($sg);
+		foreach (scandir($to.'/'.$k) ?: array() as $n)
+			if ($n !== '.' && $n !== '..' && !exists_l($st.'/'.$k.'/'.$n))
+				$ex[] = $k.'/'.$n;
+	}
+	$replace = array();
+	foreach (array_slice((array)($q['replace'] ?? array()), 0, 20) as $r) {
+		$sg = is_string($r) ? segs($r) : false;
+		if ($sg && count($sg) === 1 && is_dir($st.'/'.$sg[0]) && !is_link($st.'/'.$sg[0]))
+			$replace[] = $sg[0];
+	}
+	$base = array('/usr/bin/rsync', '-rlt', '-O', '--no-specials', '--no-devices', '--stats');
+	$runs = array();
+	if (!empty($q['delete']))
+		$runs[] = array_merge($base, array('--delete'), inst_excludes($ex), array($st.'/', $to.'/'));
+	else {
+		$runs[] = array_merge($base, inst_excludes(array_merge($ex, array_map(function ($r) { return $r.'/'; }, $replace))), array($st.'/', $to.'/'));
+		foreach ($replace as $r) {
+			if (is_link($to.'/'.$r) || (exists_l($to.'/'.$r) && !is_dir($to.'/'.$r)))
+				fail('{name} in the app\'s folder is not a folder.', 'path', array('args' => array('name' => $r)));
+			$runs[] = array_merge($base, array('--delete'), array($st.'/'.$r.'/', $to.'/'.$r.'/'));
+		}
+	}
+	$files = 0;
+	foreach ($runs as $argv) {
+		list($rc, $o) = run($argv);
+		if ($rc !== 0)
+			fail('The new files could not be copied in place: {reason}', 'copy', array('args' => array('reason' => inst_rsync_fail($rc, $o))));
+		if (preg_match('/Number of regular files transferred: ([\d,]+)/', $o, $m))
+			$files += (int)str_replace(',', '', $m[1]);
+	}
+	out(array('ok' => true, 'files' => $files));
+}
+
+/*
+ * Put an app's folder back as app-backups/<name>/files kept it (an update
+ * that failed): rsync -rlpt --delete, but for "exclude" (what the backup left
+ * out, which stays as it is).
+ */
+function v_instrestore(array $q) {
+	$to = inst_dir($q['to'] ?? '');
+	$name = (string)($q['name'] ?? '');
+	if (!preg_match('/^[a-z0-9][a-z0-9.-]{0,150}-\d{8}-\d{6}$/D', $name))
+		fail('Malformed request.');
+	$src = HOME.'/app-backups/'.$name.'/files';
+	if (is_link(HOME.'/app-backups') || is_link(HOME.'/app-backups/'.$name) || is_link($src) || !is_dir($src))
+		fail('The backup {name} is no longer there.', 'missing', array('args' => array('name' => $name)));
+	$argv = array_merge(array('/usr/bin/rsync', '-rlpt', '-O', '--delete', '--no-specials', '--no-devices'),
+	                    inst_excludes(array_values(array_filter((array)($q['exclude'] ?? array()), 'is_string'))), array($src.'/', $to.'/'));
+	list($rc, $o) = run($argv);
+	if ($rc !== 0 && $rc !== 24)
+		fail('The files could not be put back: {reason}', 'copy', array('args' => array('reason' => inst_rsync_fail($rc, $o))));
+	out(array('ok' => true));
+}
+
+/* Delete $abs (a folder with all in it, made writable first: apps keep
+   read-only folders, and rm cannot empty those). Gone or not. */
+function inst_rm($abs) {
+	if (is_dir($abs) && !is_link($abs)) {
+		run(array('/usr/bin/chmod', '-R', 'u+w', '--', $abs));
+		run(array('/usr/bin/rm', '-rf', '--one-file-system', '--', $abs));
+	} else
+		@unlink($abs);
+	return !exists_l($abs);
+}
+
+/* $n (a name at the top of an app's folder) is the app's: it matches one of
+   the patterns in $own (fnmatch: '*' = everything), or is a stage of ours */
+function inst_own($n, array $own) {
+	if (is_stage_name($n))
+		return true;
+	foreach ($own as $p)
+		if (fnmatch($p, $n))
+			return true;
+	return false;
+}
+
+/* What is in $dir goes, but for the paths in $keep (relative to the app's
+   folder; their own folders are walked into, never deleted) and, at the top,
+   names that match none of the patterns in $own (not the app's) */
+function inst_rm_except($dir, $rel, array $keep, array $own, array &$errors) {
+	if (!is_writable($dir))
+		@chmod($dir, (fileperms($dir) & 07777) | 0700);
+	foreach (scandir($dir) ?: array() as $n) {
+		if ($n === '.' || $n === '..')
+			continue;
+		$r = $rel === '' ? $n : $rel.'/'.$n;
+		if (isset($keep[$r]) || ($rel === '' && !inst_own($n, $own)))
+			continue;
+		$abs = $dir.'/'.$n;
+		$inner = false;
+		foreach ($keep as $k => $_)
+			if (strpos($k, $r.'/') === 0) {
+				$inner = true;
+				break;
+			}
+		if ($inner && is_dir($abs) && !is_link($abs))
+			inst_rm_except($abs, $r, $keep, $own, $errors);
+		elseif (!inst_rm($abs))
+			$errors[] = $r;
+	}
+}
+
+/*
+ * Remove an app of the app installer (core's installer_remove()): what is in
+ * its folder "path" goes - at the top only the names matching "own" (the
+ * app's own files and folders, fnmatch patterns; default '*') - but for
+ * "keep" (paths in it at any depth: other sites' folders and installs,
+ * which stay) and, at the top of a site
+ * ("site": true), .well-known and an empty cgi-bin. "whole": the folder
+ * itself goes too once it is empty (an app in a folder of a site). "also":
+ * more paths (relative to the home folder) deleted whole - the app's data
+ * folder, its backups in app-backups; with no "path", only those. Answer:
+ * gone (the folder itself went), errors (paths that could not be deleted).
+ */
+function v_instremove(array $q) {
+	$errors = array();
+	$gone = false;
+	$dir = '';
+	if ((string)($q['path'] ?? '') !== '')
+		$gone = inst_remove_folder($q, $dir, $errors);
+	foreach (array_slice((array)($q['also'] ?? array()), 0, 50) as $p) {
+		$e = entry(is_string($p) ? $p : '');
+		if ($e === false || !exists_l($e[0]))
+			continue;
+		if (is_protected($e[0]) || $e[0] === $dir || !inst_rm($e[0]))
+			$errors[] = (string)$p;
+	}
+	out(array('ok' => true, 'gone' => $gone, 'errors' => array_slice($errors, 0, 20)));
+}
+
+function inst_remove_folder(array $q, &$dir, array &$errors) {
+	$dir = inst_dir($q['path'] ?? '');
+	if (is_protected($dir) && !empty($q['whole']))
+		fail('Malformed request.');
+	$keep = array();
+	foreach (array_slice((array)($q['keep'] ?? array()), 0, 500) as $k) {
+		$sg = is_string($k) ? segs(rtrim($k, '/')) : false;
+		if ($sg)
+			$keep[rel_of($sg)] = true;
+	}
+	if (!empty($q['site'])) {
+		$keep['.well-known'] = true;
+		if (is_dir($dir.'/cgi-bin') && count(scandir($dir.'/cgi-bin') ?: array()) <= 2)
+			$keep['cgi-bin'] = true;
+	}
+	$own = array_values(array_filter(array_slice((array)($q['own'] ?? array('*')), 0, 200), 'is_string'));
+	inst_rm_except($dir, '', $keep, $own, $errors);
+	return !empty($q['whole']) && !$errors && count(scandir($dir) ?: array()) <= 2 && @rmdir($dir);
 }
 
 /*
@@ -1431,22 +2066,42 @@ function v_wpperms(array $q) {
  *   q.keep    where replaced and deleted files go, relative to the home
  *             (overwrite / replace), e.g. backup-restores/files-20261018-1200
  *   q.job     the restore's number (names the stage folder)
+ *   q.preview true = a dry run: unpack, say what WOULD change (nothing is
+ *             changed) and leave the stage for the restore that follows,
+ *             marked with .reqad-preview (BK_PREVIEW_TTL; bkdiscard or the
+ *             next restore removes it)
+ *   q.reuse   the preview's job: its stage is used instead of the archive
+ *             (root then sends nothing on stdin); answers code 'stale' when
+ *             it is gone, and root sends the archive after all
+ *
+ * The answer: added, replaced, deleted, folders (mail: folders made again),
+ * bytes (of what comes back), kept, and what changes: items [[add|change|
+ * delete, path relative to the home, size]] (files, at most BK_ITEMS; more =
+ * the ones left out) or boxes [[folder, added, replaced, deleted]] (mail).
  *
  * Kept safe in replace mode: filesystems mounted below the place, folders
  * holding .nobackup or CACHEDIR.TAG and the backup's own exclusion rules
  * (excludes.txt in the archive): they were never in the backup, so they are
  * not "added since".
  */
-function bk_stage($job) {
+define('BK_PREVIEW_TTL', 7200);
+define('BK_ITEMS', 1000);
+
+function bk_job($job) {
 	if (!is_int($job) && !ctype_digit((string)$job))
 		fail('Malformed request.');
-	foreach (array(HOME.'/.reqad', HOME.'/.reqad/restore-'.(int)$job) as $d) {
+	return HOME.'/.reqad/restore-'.(int)$job;
+}
+
+function bk_stage($job) {
+	$stage = bk_job($job);
+	foreach (array(HOME.'/.reqad', $stage) as $d) {
 		if (is_link($d))
 			fail('{name} is a link: it is not followed.', 'path', array('args' => array('name' => rel_from_abs($d))));
 		if (!is_dir($d) && !mkdir($d, 0700))
 			fail('A folder for the restore could not be made in your home folder (no permission, or the disk is full).', 'perm');
 	}
-	return HOME.'/.reqad/restore-'.(int)$job;
+	return $stage;
 }
 
 function bk_rmtree($dir) {
@@ -1454,8 +2109,31 @@ function bk_rmtree($dir) {
 		run(array('/usr/bin/rm', '-rf', '--one-file-system', '--', $dir));
 }
 
-/* make the folders of $rel (relative to the home) that are missing, never through a link */
-function bk_mkdirs(array $segs) {
+/* stages nothing uses any more: a run that died, a preview older than
+   BK_PREVIEW_TTL (one restore of an account runs at a time, so no other one
+   is being filled now) */
+function bk_cleanup(array $keep) {
+	if (is_link(HOME.'/.reqad') || !is_dir(HOME.'/.reqad'))
+		return;
+	foreach (scandir(HOME.'/.reqad') ?: array() as $n) {
+		if (!preg_match('/^restore-([0-9]+)$/', $n, $m) || in_array((int)$m[1], $keep, true))
+			continue;
+		$d = HOME.'/.reqad/'.$n;
+		$mk = $d.'/.reqad-preview';
+		if (!is_link($d) && is_dir($d) && !(is_file($mk) && !is_link($mk) && filemtime($mk) > time() - BK_PREVIEW_TTL))
+			bk_rmtree($d);
+	}
+}
+
+/* bkdiscard {job}: remove a preview's stage */
+function v_bkdiscard(array $q) {
+	bk_rmtree(bk_job($q['job'] ?? ''));
+	out(array('ok' => true));
+}
+
+/* the folders of $segs (relative to the home), never through a link; made
+   when missing unless $make is false (a preview) */
+function bk_mkdirs(array $segs, $make = true) {
 	$cur = HOME;
 	foreach ($segs as $s) {
 		$cur .= '/'.$s;
@@ -1464,13 +2142,14 @@ function bk_mkdirs(array $segs) {
 		if (!is_dir($cur)) {
 			if (file_exists($cur))
 				fail('{name} is a file now, not a folder.', 'path', array('args' => array('name' => rel_from_abs($cur))));
+			if (!$make)
+				continue;
 			if (!mkdir($cur, 0755))
 				fail('The folder {name} could not be made (no permission).', 'perm', array('args' => array('name' => rel_from_abs($cur))));
 		}
 	}
 	return $cur;
 }
-
 /* rsync protect rules for a replace into $dst (absolute): what the backup never had */
 function bk_protect($dst, $stage, $root, array $segs) {
 	$rules = array();
@@ -1528,9 +2207,11 @@ function bk_protect($dst, $stage, $root, array $segs) {
 
 /* mail: the messages of the backup's folders that are not in the mailbox now
    (a message keeps the first part of its file name for life; the flags after
-   ":" change), and the folders that are gone; never the indexes */
-function bk_mail_merge($src, $dst) {
+   ":" change), and the folders that are gone; never the indexes. $dry: only
+   count. Returns array(added, folders made, boxes [[folder, added, 0, 0]]). */
+function bk_mail_merge($src, $dst, $dry = false) {
 	$added = $folders = 0;
+	$boxes = array();
 	$dirs = array('');
 	foreach (scandir($src) ?: array() as $n)
 		if ($n !== '.' && $n !== '..' && $n[0] === '.' && is_dir($src.'/'.$n) && !is_link($src.'/'.$n) && is_dir($src.'/'.$n.'/cur'))
@@ -1540,46 +2221,91 @@ function bk_mail_merge($src, $dst) {
 		$to = $dst.($f !== '' ? '/'.$f : '');
 		if (is_link($to))
 			continue;
+		$n_box = 0;
 		if (!is_dir($to)) {
-			if (!mkdir($to, 0700))
-				fail('The folder {name} could not be made (no permission, or the disk is full).', 'perm', array('args' => array('name' => $f)));
+			if (!$dry) {
+				if (!mkdir($to, 0700))
+					fail('The folder {name} could not be made (no permission, or the disk is full).', 'perm', array('args' => array('name' => $f)));
+				if (is_file($from.'/maildirfolder'))
+					@touch($to.'/maildirfolder');
+			}
 			$folders++;
-			if (is_file($from.'/maildirfolder'))
-				@touch($to.'/maildirfolder');
 		}
-		foreach (array('cur', 'new', 'tmp') as $sub)
-			if (!is_dir($to.'/'.$sub))
-				@mkdir($to.'/'.$sub, 0700);
+		if (!$dry)
+			foreach (array('cur', 'new', 'tmp') as $sub)
+				if (!is_dir($to.'/'.$sub))
+					@mkdir($to.'/'.$sub, 0700);
 		$have = array();
 		foreach (array('cur', 'new') as $sub)
-			foreach (scandir($to.'/'.$sub) ?: array() as $n)
+			foreach (is_dir($to.'/'.$sub) ? (scandir($to.'/'.$sub) ?: array()) : array() as $n)
 				if ($n[0] !== '.')
 					$have[strtok($n, ':')] = true;
 		foreach (array('cur', 'new') as $sub)
 			foreach (scandir($from.'/'.$sub) ?: array() as $n) {
 				if ($n[0] === '.' || isset($have[strtok($n, ':')]) || !is_file($from.'/'.$sub.'/'.$n) || is_link($from.'/'.$sub.'/'.$n))
 					continue;
-				if (!@rename($from.'/'.$sub.'/'.$n, $to.'/'.$sub.'/'.$n) && !@copy($from.'/'.$sub.'/'.$n, $to.'/'.$sub.'/'.$n))
-					fail('Messages could not be put back (no permission, or the disk is full).', 'copy');
-				@chmod($to.'/'.$sub.'/'.$n, 0600);
+				if (!$dry) {
+					if (!@rename($from.'/'.$sub.'/'.$n, $to.'/'.$sub.'/'.$n) && !@copy($from.'/'.$sub.'/'.$n, $to.'/'.$sub.'/'.$n))
+						fail('Messages could not be put back (no permission, or the disk is full).', 'copy');
+					@chmod($to.'/'.$sub.'/'.$n, 0600);
+				}
 				$have[strtok($n, ':')] = true;
 				$added++;
+				$n_box++;
 			}
+		if ($n_box)
+			$boxes[] = array(bk_box_name($f), $n_box, 0, 0);
 	}
 	/* folders the mail apps show: the backup's subscriptions added to today's */
-	if (is_file($src.'/subscriptions') && !is_link($dst.'/subscriptions')) {
+	if (!$dry && is_file($src.'/subscriptions') && !is_link($dst.'/subscriptions')) {
 		$now = is_file($dst.'/subscriptions') ? file($dst.'/subscriptions', FILE_IGNORE_NEW_LINES) : array();
 		$all = array_values(array_unique(array_merge($now ?: array(), file($src.'/subscriptions', FILE_IGNORE_NEW_LINES) ?: array())));
 		if (count($all) !== count($now ?: array()))
 			@file_put_contents($dst.'/subscriptions', implode("\n", array_filter($all, 'strlen'))."\n");
 	}
-	return array($added, $folders);
+	return array($added, $folders, $boxes);
+}
+
+/* a Maildir++ folder as mail apps name it: '' -> INBOX, ".Sent" -> Sent, ".a.b" -> a/b */
+function bk_box_name($f) {
+	return $f === '' ? 'INBOX' : str_replace('.', '/', substr($f, 1));
+}
+
+/* What rsync did (or would do): counts + the list. $prefix = where its names
+   start, relative to the home. */
+function bk_changes($o, $kind, $prefix) {
+	$c = array('added' => 0, 'replaced' => 0, 'deleted' => 0, 'bytes' => 0);
+	$items = $boxes = array();
+	$more = 0;
+	foreach (push_lines($o) as $r) {
+		$del = strpos($r[0], '*deleting') === 0;
+		if ($del ? substr($r[2], -1) === '/' : substr($r[0], 1, 1) !== 'f')
+			continue;                    // folders: their files count
+		$op = $del ? 'delete' : (substr($r[0], 2, 9) === '+++++++++' ? 'add' : 'change');
+		if ($kind === 'mail') {
+			/* only the messages count */
+			if (!preg_match('#^(?:(\.[^/]+)/)?(?:cur|new)/[^/]+$#', $r[2], $m))
+				continue;
+			$b = bk_box_name($m[1] ?? '');
+			if (!isset($boxes[$b]))
+				$boxes[$b] = array($b, 0, 0, 0);
+			$boxes[$b][$op === 'add' ? 1 : ($op === 'change' ? 2 : 3)]++;
+		} elseif (count($items) < BK_ITEMS)
+			$items[] = array($op, ($prefix !== '' ? $prefix.'/' : '').$r[2], $del ? 0 : $r[1]);
+		else
+			$more++;
+		$c[$op === 'add' ? 'added' : ($op === 'change' ? 'replaced' : 'deleted')]++;
+		if (!$del)
+			$c['bytes'] += $r[1];
+	}
+	return $c + array('items' => $items, 'more' => $more, 'boxes' => array_values($boxes));
 }
 
 function v_bkrestore(array $q) {
 	$root = (string)($q['root'] ?? '');
 	$kind = (string)($q['kind'] ?? '');
 	$mode = (string)($q['mode'] ?? '');
+	$preview = !empty($q['preview']);
 	if (!preg_match('/^backup-[a-z][a-z0-9]{0,31}$/', $root) || !in_array($kind, array('files', 'mail'), true)
 	    || !in_array($mode, $kind === 'mail' ? array('missing', 'replace') : array('missing', 'overwrite', 'replace'), true))
 		fail('Malformed request.');
@@ -1600,63 +2326,95 @@ function v_bkrestore(array $q) {
 			fail('Malformed request.');
 		$keep = rel_of($k);
 	}
-
-	$stage = bk_stage($q['job'] ?? '');
 	$member = $root.'/homedir'.($rel !== '' ? '/'.$rel : '');
-	$argv = array('/usr/bin/tar', '-x', '-z', '-f', '-', '-C', $stage, '-p', '--no-same-owner', '--warning=no-timestamp');
-	if ($rel === '')
-		foreach (array('mail', '.reqad', 'backup-restores') as $x)
-			$argv[] = '--exclude='.$root.'/homedir/'.$x;
-	$argv[] = $member;
-	if ($mode === 'replace' && $kind === 'files')
-		$argv[] = $root.'/excludes.txt';
-	$p = proc_open($argv, array(0 => array('pipe', 'r'), 1 => array('file', '/dev/null', 'w'), 2 => array('pipe', 'w')), $pipes, $stage);
-	if (!is_resource($p)) {
-		bk_rmtree($stage);
-		fail('The backup could not be unpacked (tar did not start).', 'tar');
-	}
-	stream_set_blocking($pipes[2], false);
-	$err = '';
-	while (!feof(STDIN)) {
-		$buf = fread(STDIN, 1048576);
-		if ($buf === false || $buf === '')
-			break;
-		if (@fwrite($pipes[0], $buf) === false)
-			break;               // tar stopped: its message says why
+	$mark = json_encode(array('kind' => $kind, 'member' => $member));
+
+	$reuse = isset($q['reuse']) && $q['reuse'] !== '' && $q['reuse'] !== null ? bk_job($q['reuse']) : '';
+	if ($reuse !== '') {
+		/* the preview's stage, when it is still there and holds this */
+		$mk = $reuse.'/.reqad-preview';
+		if (is_link(HOME.'/.reqad') || is_link($reuse) || !is_dir($reuse) || is_link($mk) || !is_file($mk)
+		    || filemtime($mk) <= time() - BK_PREVIEW_TTL || (string)file_get_contents($mk) !== $mark) {
+			bk_rmtree($reuse);
+			fail('The preview is gone: the backup is read again.', 'stale');
+		}
+		@unlink($mk);
+		$stage = $reuse;
+		bk_cleanup(array((int)$q['reuse']));
+	} else {
+		$stage = bk_stage($q['job'] ?? '');
+		bk_cleanup(array((int)$q['job']));
+		$argv = array('/usr/bin/tar', '-x', '-z', '-f', '-', '-C', $stage, '-p', '--no-same-owner', '--warning=no-timestamp');
+		if ($rel === '')
+			foreach (array('mail', '.reqad', 'backup-restores') as $x)
+				$argv[] = '--exclude='.$root.'/homedir/'.$x;
+		$argv[] = $member;
+		/* the backup's exclusions: a replace needs them (a preview may be followed by one) */
+		if ($kind === 'files')
+			$argv[] = $root.'/excludes.txt';
+		$p = proc_open($argv, array(0 => array('pipe', 'r'), 1 => array('file', '/dev/null', 'w'), 2 => array('pipe', 'w')), $pipes, $stage);
+		if (!is_resource($p)) {
+			bk_rmtree($stage);
+			fail('The backup could not be unpacked (tar did not start).', 'tar');
+		}
+		stream_set_blocking($pipes[2], false);
+		$err = '';
+		while (!feof(STDIN)) {
+			$buf = fread(STDIN, 1048576);
+			if ($buf === false || $buf === '')
+				break;
+			if (@fwrite($pipes[0], $buf) === false)
+				break;               // tar stopped: its message says why
+			$err .= (string)stream_get_contents($pipes[2]);
+		}
+		fclose($pipes[0]);
+		stream_set_blocking($pipes[2], true);
 		$err .= (string)stream_get_contents($pipes[2]);
+		fclose($pipes[2]);
+		$rc = proc_close($p);
+		$src = $stage.'/'.$member;
+		$found = file_exists($src) || is_link($src);
+		/* tar says 2 when one of the names was not in the archive: excludes.txt is often missing */
+		if (!$found) {
+			bk_rmtree($stage);
+			if (strpos($err, 'Not found in archive') !== false || $rc === 0 || $rc === 2)
+				fail($kind === 'mail' ? 'This mailbox has no messages in that backup.' : 'There is nothing at {path} in that backup.', 'missing', array('args' => array('path' => '~/'.$rel)));
+			fail(strpos($err, 'quota') !== false || strpos($err, 'No space') !== false
+			     ? 'There is not enough disk space to unpack it (your package\'s limit, or the server is full).'
+			     : 'The backup could not be unpacked: {reason}', 'tar', array('args' => array('reason' => substr(trim($err), -400))));
+		}
+		if ($rc !== 0 && strpos($err, 'Not found in archive') === false && (strpos($err, 'quota') !== false || strpos($err, 'No space') !== false || strpos($err, 'Unexpected EOF') !== false)) {
+			bk_rmtree($stage);
+			fail(strpos($err, 'Unexpected EOF') !== false ? 'The backup archive ended too early (it may be damaged): nothing was changed.'
+			     : 'There is not enough disk space to unpack it (your package\'s limit, or the server is full).', 'tar');
+		}
 	}
-	fclose($pipes[0]);
-	stream_set_blocking($pipes[2], true);
-	$err .= (string)stream_get_contents($pipes[2]);
-	fclose($pipes[2]);
-	$rc = proc_close($p);
 	$src = $stage.'/'.$member;
-	$found = file_exists($src) || is_link($src);
-	/* tar says 2 when one of the names was not in the archive: excludes.txt is often missing */
-	if (!$found) {
+	if (!file_exists($src) && !is_link($src)) {
 		bk_rmtree($stage);
-		if (strpos($err, 'Not found in archive') !== false || $rc === 0 || $rc === 2)
-			fail($kind === 'mail' ? 'This mailbox has no messages in that backup.' : 'There is nothing at {path} in that backup.', 'missing', array('args' => array('path' => '~/'.$rel)));
-		fail(strpos($err, 'quota') !== false || strpos($err, 'No space') !== false
-		     ? 'There is not enough disk space to unpack it (your package\'s limit, or the server is full).'
-		     : 'The backup could not be unpacked: {reason}', 'tar', array('args' => array('reason' => substr(trim($err), -400))));
-	}
-	if ($rc !== 0 && strpos($err, 'Not found in archive') === false && (strpos($err, 'quota') !== false || strpos($err, 'No space') !== false || strpos($err, 'Unexpected EOF') !== false)) {
-		bk_rmtree($stage);
-		fail(strpos($err, 'Unexpected EOF') !== false ? 'The backup archive ended too early (it may be damaged): nothing was changed.'
-		     : 'There is not enough disk space to unpack it (your package\'s limit, or the server is full).', 'tar');
+		fail('The preview is gone: the backup is read again.', 'stale');
 	}
 
 	$isdir = is_dir($src) && !is_link($src);
 	$dst_segs = $isdir ? $segs : array_slice($segs, 0, -1);
-	$dst = bk_mkdirs($dst_segs);
+	$dst = bk_mkdirs($dst_segs, !$preview);
+	$done = function (array $a) use ($preview, $stage, $mark) {
+		if ($preview)
+			/* kept for the restore that follows: marked last, so a half-made stage is never used */
+			@file_put_contents($stage.'/.reqad-preview', $mark);
+		else
+			bk_rmtree($stage);
+		out(array('ok' => true) + $a);
+	};
 	if ($kind === 'mail' && $mode === 'missing') {
-		list($added, $folders) = bk_mail_merge($src, $dst);
-		bk_rmtree($stage);
-		out(array('ok' => true, 'added' => $added, 'folders' => $folders, 'replaced' => 0, 'deleted' => 0, 'kept' => ''));
+		list($added, $folders, $boxes) = bk_mail_merge($src, $dst, $preview);
+		$done(array('added' => $added, 'folders' => $folders, 'replaced' => 0, 'deleted' => 0, 'bytes' => 0, 'kept' => '',
+		            'items' => array(), 'more' => 0, 'boxes' => $boxes));
 		return;
 	}
 	$rs = array('/usr/bin/rsync', '-rlpt', '--out-format=%i %l %n');
+	if ($preview)
+		$rs[] = '--dry-run';
 	if ($mode === 'missing')
 		$rs[] = '--ignore-existing';
 	else {
@@ -1666,37 +2424,24 @@ function v_bkrestore(array $q) {
 	if ($mode === 'replace') {
 		$rs[] = '--delete';
 		if ($kind === 'files')
-			$rs = array_merge($rs, bk_protect($dst, $stage, $root, $segs));
+			$rs = array_merge($rs, is_dir($dst) ? bk_protect($dst, $stage, $root, $segs) : array());
 		else
 			/* the mailbox's own indexes stay (left out both ways); dovecot rebuilds them after */
 			foreach (array('dovecot.*', 'dovecot-*') as $x)
 				$rs[] = '--exclude='.$x;
 	}
+	/* a single file: only it (rsync of a file into its folder touches nothing else) */
 	$rs[] = $isdir ? $src.'/' : $src;
 	$rs[] = $dst.'/';
 	list($rc, $o) = run($rs);
-	bk_rmtree($stage);
-	$added = $replaced = $deleted = 0;
-	foreach (push_lines($o) as $r) {
-		/* mail: only the messages count */
-		if ($kind === 'mail' && !preg_match('#(^|/)(cur|new)/[^/]+$#', $r[2]))
-			continue;
-		if (strpos($r[0], '*deleting') === 0) {
-			if (substr($r[2], -1) !== '/')
-				$deleted++;
-		} elseif (substr($r[0], 1, 1) === 'f') {
-			if (substr($r[0], 2, 9) === '+++++++++')
-				$added++;
-			else
-				$replaced++;
-		}
-	}
-	if ($rc !== 0 && $rc !== 24)
+	$ch = bk_changes($o, $kind, rel_of($dst_segs));
+	if ($rc !== 0 && $rc !== 24) {
+		bk_rmtree($stage);
 		fail(strpos($o, 'quota') !== false || strpos($o, 'No space') !== false
 		     ? 'There is not enough disk space to put it all back (your package\'s limit, or the server is full). {n} files were put back.'
-		     : 'Not everything could be put back: {reason}', 'copy', array('args' => array('reason' => substr($o, -400), 'n' => $added + $replaced)));
-	out(array('ok' => true, 'added' => $added, 'replaced' => $replaced, 'deleted' => $deleted, 'folders' => 0,
-	          'kept' => $mode !== 'missing' && ($replaced || $deleted) ? $keep : ''));
+		     : 'Not everything could be put back: {reason}', 'copy', array('args' => array('reason' => substr($o, -400), 'n' => $ch['added'] + $ch['replaced'])));
+	}
+	$done(array('folders' => 0, 'kept' => !$preview && $mode !== 'missing' && ($ch['replaced'] || $ch['deleted']) ? $keep : '') + $ch);
 }
 
 /* ---- SSH keys (app/functions/ssh.php) ------------------------------------------------- */
@@ -1995,11 +2740,12 @@ function v_kill(array $q) {
 $verbs = array('list' => 'v_list', 'stat' => 'v_stat', 'read' => 'v_read', 'save' => 'v_save', 'upload' => 'v_upload',
                'download' => 'v_download', 'mkdir' => 'v_mkdir', 'create' => 'v_create', 'rename' => 'v_rename',
                'copy' => 'v_copy', 'chmod' => 'v_chmod', 'delete' => 'v_delete', 'compress' => 'v_compress', 'extract' => 'v_extract',
-               'usage' => 'v_usage', 'tail' => 'v_tail', 'cronruns' => 'v_cronruns', 'wpfind' => 'v_wpfind', 'wpdbname' => 'v_wpdbname', 'wplogin' => 'v_wplogin',
-               'wpprep' => 'v_wpprep', 'wpplace' => 'v_wpplace', 'wpperms' => 'v_wpperms', 'wpclone' => 'v_wpclone',
+               'usage' => 'v_usage', 'tail' => 'v_tail', 'cronruns' => 'v_cronruns', 'wpfind' => 'v_wpfind', 'instfind' => 'v_instfind', 'wpdbname' => 'v_wpdbname', 'wpdbver' => 'v_wpdbver', 'wplogin' => 'v_wplogin',
+               'wpprep' => 'v_wpprep', 'wpplace' => 'v_wpplace', 'wpperms' => 'v_wpperms', 'wpclone' => 'v_wpclone', 'instunpack' => 'v_instunpack',
+               'inststage' => 'v_inststage', 'instbackup' => 'v_instbackup', 'instsync' => 'v_instsync', 'instrestore' => 'v_instrestore', 'instremove' => 'v_instremove',
                'wppushdiff' => 'v_wppushdiff', 'wppush' => 'v_wppush', 'wppushundo' => 'v_wppushundo',
-               'bkrestore' => 'v_bkrestore', 'sshkeys' => 'v_sshkeys', 'sshkeysput' => 'v_sshkeysput', 'appfacts' => 'v_appfacts',
-               'cpini' => 'v_cpini',
+               'bkrestore' => 'v_bkrestore', 'bkdiscard' => 'v_bkdiscard', 'sshkeys' => 'v_sshkeys', 'sshkeysput' => 'v_sshkeysput', 'appfacts' => 'v_appfacts',
+               'cpini' => 'v_cpini', 'htaccess' => 'v_htaccess', 'logtrim' => 'v_logtrim',
                'kill' => 'v_kill');
 if (!isset($verbs[$req['verb']]))
 	fail('Unknown request.');

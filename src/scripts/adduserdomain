@@ -7,7 +7,7 @@ if(php_sapi_name() != "cli" || posix_getuid() != 0) {
 
 if(!isset($argc) || $argc==1) {
     echo "Create an user and configure the main domain.\n";
-    echo "Usage: ".$argv[0]." --user=USERNAME --domain=EXAMPLE.TLD [--password=PASSWORD] [--quota=1024]\n";
+    echo "Usage: ".$argv[0]." --user=USERNAME --domain=EXAMPLE.TLD [--password=PASSWORD]\n";
     exit;
 }
 
@@ -22,7 +22,7 @@ require_once(__DIR__.'/../public_html/modules/functions.php');
 $user       = '';
 $domain     = '';
 $password   = '';
-$disk_quota = 1024;
+$disk_quota = 0;   // a Hosting Pro package sets the real limit
 $ini = parse_ini_file(__DIR__.'/../etc/server-software.ini');
 
 for($i=1;$i<=($argc+1);$i++) {
@@ -33,19 +33,11 @@ for($i=1;$i<=($argc+1);$i++) {
         $domain = $argp[1]; 
     if($argp[0]=='--password')
         $password = $argp[1]; 
-	if($argp[0]=='--quota')
-        $disk_quota = (int)($argp[1]); 
 }
-// quota disabled, set 0 (unlimited) so on usage will display entire disk
-if($ini["quota"]==0)
-	$disk_quota = 0;
 
 if($user=='' || $domain=='') {
     echo "Create an user and configure the main domain.\n";
-	if($ini["quota"]==0)
-    	echo "Usage: ".$argv[0]." --user=USERNAME --domain=EXAMPLE.TLD [--password=PASSWORD]\n";
-	else
-    	echo "Usage: ".$argv[0]." --user=USERNAME --domain=EXAMPLE.TLD [--password=PASSWORD] [--quota=1024 MB (default)>]\n";
+    echo "Usage: ".$argv[0]." --user=USERNAME --domain=EXAMPLE.TLD [--password=PASSWORD]\n";
     exit;
 }
 

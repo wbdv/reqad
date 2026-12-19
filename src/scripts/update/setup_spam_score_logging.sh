@@ -21,7 +21,7 @@
 #
 #   X-Spam-Status: Yes, score=7.6      X-Spam-Score: 76   (score x 10)
 #   X-Spam-Bar: ++++++                 X-Spam-Flag: YES
-#   X-Spam-Report / X-Ham-Report       X-Spam-Subject: ***SPAM*** <subject>
+#   X-Spam-Report / X-Ham-Report       X-Spam-Subject: <tag> <subject> (only with a tag set)
 #
 #   main.log:  SpamAssassin as <account> detected message as spam (7.6)
 #
@@ -112,7 +112,7 @@ cat > "$BLOCK" <<'BLOCK_END'
   #
   #   X-Spam-Status: Yes, score=7.6      X-Spam-Score: 76   (score x 10)
   #   X-Spam-Bar: ++++++                 X-Spam-Level: ****** (X-Spam-Flag: YES)
-  #   X-Spam-Report / X-Ham-Report       X-Spam-Subject: ***SPAM*** <subject>
+  #   X-Spam-Report / X-Ham-Report       X-Spam-Subject: <tag> <subject> (only with a tag set)
   #
   # Both verdicts also reach /var/log/exim/main.log as
   #   SpamAssassin as <account> detected message as (NOT) spam (<score>)
@@ -149,7 +149,6 @@ cat > "$BLOCK" <<'BLOCK_END'
 
   # Over threshold: tag as spam and log the score.
   warn    condition  = ${if eq{$acl_m_spam}{yes}{yes}{no}}
-          add_header = X-Spam-Subject: ***SPAM*** $h_Subject:
           add_header = X-Spam-Status: Yes, score=$spam_score
           add_header = X-Spam-Score: $spam_score_int
           add_header = X-Spam-Bar: $spam_bar
@@ -157,6 +156,17 @@ cat > "$BLOCK" <<'BLOCK_END'
           add_header = X-Spam-Report: ${sg{${from_utf8:${sg{$spam_report}{\N\n \n\N}{\n}}}}{[[:^ascii:]]}{_}}
           add_header = X-Spam-Flag: YES
           log_message = SpamAssassin as $acl_m_sauser detected message as spam ($spam_score)
+
+  # Subject tag (Email > SpamAssassin > Subject tag; _SCORE_ = the score).
+  # SpamAssassin's own rewrite_header never reaches the message here, because
+  # exim only asks spamd for the score. setup_spam_subject_tag.sh copies the
+  # tag into this file, and the system filter moves X-Spam-Subject into the
+  # Subject. No file = subjects stay as they are. Raw subject ($rh_), so an
+  # encoded subject stays encoded.
+  warn    condition  = ${if and{{eq{$acl_m_spam}{yes}}{exists{/etc/exim/spam_subject_tag}}}}
+          set acl_m_spamtag = ${readfile{/etc/exim/spam_subject_tag}{}}
+          condition  = ${if !eq{$acl_m_spamtag}{}}
+          add_header = X-Spam-Subject: ${sg{$acl_m_spamtag}{_SCORE_}{$spam_score}} ${sg{$rh_Subject:}{\N^[ \t]+\N}{}}
 
   # Under threshold: same headers, ham verdict, still logged.
   warn    condition  = ${if eq{$acl_m_spam}{yes}{no}{yes}}

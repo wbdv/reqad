@@ -125,7 +125,7 @@ function wordpress_perms(array $c, $fix = false) {
 function wordpress_cron_line(array $c) {
 	global $ini;
 	$v = wp_site_php_version($ini, $c['domain']);
-	return '*/2 * * * * '.cron_php_bin($v).' /usr/local/bin/wp cron event run --due-now --path='.escapeshellarg($c['docroot'])
+	return '*/2 * * * * '.cron_php_bin($v).' /usr/bin/wp cron event run --due-now --path='.escapeshellarg($c['docroot'])
 	     .' >> /home/'.$c['user'].'/logs/cron.log 2>&1 '.$c['cron_marker'];
 }
 

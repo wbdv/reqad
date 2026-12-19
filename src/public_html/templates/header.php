@@ -23,6 +23,24 @@
 */ ?>
 	<link href="./dist/fonts/fonts.css" rel="stylesheet"/>
     <style>
+        /* Tabler turns on smooth scrolling (html and :root); jump straight to anchors instead */
+        html:root { scroll-behavior: auto; }
+        /* Header load (#hdr-load in #pagehead): kept in <head> so it is styled from the first paint */
+        .hdr-load { display: flex; align-items: center; gap: 0 .3rem; height: 34px; padding-right: 1.25rem; margin-right: 1.25rem;
+                    border-right: 1px solid #e3e6ea; font-size: .75rem; white-space: nowrap; text-decoration: none !important;
+                    font-variant-numeric: tabular-nums; }
+        .hdr-load .hdr-load-k { color: #c3c8cf; transition: color .2s; }
+        .hdr-load .hdr-load-v { color: #a9afb8; font-weight: 500; transition: color .2s; }
+        .hdr-load .hdr-load-s { color: #d3d7dc; padding: 0 .1rem; transition: color .2s; }
+        .hdr-load .hdr-load-t { color: #b9bec6; min-width: .7rem; transition: color .2s; }
+        .hdr-load-busy .hdr-load-v:first-of-type { color: #f2b25c; }
+        .hdr-load-high .hdr-load-v:first-of-type { color: #e88282; }
+        .hdr-load:hover .hdr-load-k, .hdr-load:focus-visible .hdr-load-k { color: #656d77; }
+        .hdr-load:hover .hdr-load-v, .hdr-load:focus-visible .hdr-load-v { color: #232e3c; }
+        .hdr-load:hover .hdr-load-s, .hdr-load:focus-visible .hdr-load-s { color: #9aa0ac; }
+        .hdr-load:hover .hdr-load-t, .hdr-load:focus-visible .hdr-load-t { color: #656d77; }
+        .hdr-load-busy:hover .hdr-load-v:first-of-type { color: #f59f00; }
+        .hdr-load-high:hover .hdr-load-v:first-of-type { color: #d63939; }
         .navbar-dark .dropdown-item.active, .navbar-dark .dropdown-item:active { color: #FFF; background-color:transparent; }
         @media (min-width:992px) {
 			#pagehead { margin-top: -14.5px; display: block; border-top:15px solid #475d7a; position:fixed !important; height: 75px; width:calc(100% - 240px); z-index: 10; background-color: rgba(255,255,255,0.9); }
@@ -33,6 +51,8 @@
             .navbar-expand-lg { border-top:15px solid #475d7a; }
             .top27 { margin-top:27px; }
         }
+        /* pages with wide tables ($page_wide) use more of a big screen */
+        @media (min-width:1400px) { .container-xl.container-wide { max-width: 1460px; } }
         .navbar-dark {
             background: #35465c !important;
         }
@@ -340,6 +360,9 @@
                       <li><a class="dropdown-item <?php if($route=='autoresponders') echo 'active'; ?>" href="/autoresponders/">Autoresponders</a>
                       <li><a class="dropdown-item <?php if($route=='email-filters') echo 'active'; ?>" href="/email-filters/">Email Filters</a>
                       <li><a class="dropdown-item <?php if($route=='spam-filters') echo 'active'; ?>" href="/spam-filters/">Spam Filters</a>
+<? if(feature_enabled($ini, 'mailinglists')) { ?>
+                      <li><a class="dropdown-item <?php if($route=='mailing-lists') echo 'active'; ?>" href="/mailing-lists/">Mailing Lists</a>
+<? } ?>
 <? /*
                       <li><a class="dropdown-item" href="">Anti-Spam Settings</a>
 */ ?>
@@ -380,6 +403,9 @@
                   </span>
                 </a>
               </li>
+<? /* DNS Zones only when Settings > DNS Settings names a provider (the page itself
+     still answers /dns/ with "No DNS provider is set up") */ ?>
+<? if (function_exists('dns_managed') && dns_managed()) { ?>
               <li class="nav-item">
                 <a class="nav-link <?=($route=='dns'?'active':'');?>" href="dns/" >
                   <span class="nav-link-icon d-md-none d-lg-inline-block"><svg xmlns="http://www.w3.org/2000/svg" class="icon icon-tabler icon-tabler-server" width="44" height="44" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"> <path stroke="none" d="M0 0h24v24H0z" fill="none"/> <rect x="3" y="4" width="18" height="8" rx="3" /> <rect x="3" y="12" width="18" height="8" rx="3" /> <line x1="7" y1="8" x2="7" y2="8.01" /> <line x1="7" y1="16" x2="7" y2="16.01" /> </svg>
@@ -389,6 +415,7 @@
                   </span>
                 </a>
               </li>
+<? } ?>
               <li class="nav-item">
                 <a class="nav-link <?=($route=='cron'?'active':'');?>" href="cron/">
                   <span class="nav-link-icon d-md-none d-lg-inline-block"><svg xmlns="http://www.w3.org/2000/svg" class="icon icon-tabler icon-tabler-clock-bolt" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"> <path stroke="none" d="M0 0h24v24H0z" fill="none"/> <path d="M20.984 12.53a9 9 0 1 0 -7.552 8.355" /> <path d="M12 7v5l3 3" /> <path d="M19 16l-2 3h4l-2 3" /> </svg>
@@ -445,6 +472,17 @@
                   </span>
                   <span class="nav-link-title">
                     Wordpress Toolkit
+                  </span>
+                </a>
+              </li>
+<? } ?>
+<? if (function_exists('installer_apps') && feature_enabled($ini, 'app_installer')) { ?>
+			  <li class="nav-item">
+                <a class="nav-link <?=($route=='app-installer'?'active':'');?>" href="app-installer/" >
+                  <span class="nav-link-icon d-md-none d-lg-inline-block"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-apps"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M4 4m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" /><path d="M4 14m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" /><path d="M14 14m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z" /><path d="M14 7l6 0" /><path d="M17 4l0 6" /></svg>
+                  </span>
+                  <span class="nav-link-title">
+                    App Installer
                   </span>
                 </a>
               </li>
@@ -625,12 +663,52 @@
         </div>
       </aside>
       <header id="pagehead" class="navbar navbar-expand-md navbar-light d-none d-lg-flex d-print-none">
-        <div class="container-xl">
+        <div class="container-xl<?=!empty($page_wide) ? ' container-wide' : '';?>">
           <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar-menu">
             <span class="navbar-toggler-icon"></span>
           </button>
-          <div class="navbar-nav flex-row order-md-last">
-            <div class="nav-item dropdown d-none d-md-flex me-3">
+          <div class="navbar-nav flex-row order-md-last ms-auto">
+            <div class="nav-item dropdown d-none d-md-flex flex-row flex-nowrap align-items-center me-3">
+<?php if(header_load_on()):
+      /* Load next to the logo (Settings > Dashboard, on by default): faint
+         until pointed at, refreshed every 15 s, opens the Processes page.
+         Desktop only - #pagehead is hidden below lg; the dashboard's Load
+         average card links there on small screens. */
+      $hl = server_load();
+      $hl_trend = array('up' => array('&#8599;', 'Going up: the last minute is busier than the last 15'),
+                        'down' => array('&#8600;', 'Going down: the last minute is quieter than the last 15'),
+                        '' => array('', '')); ?>
+              <a href="/processes/" id="hdr-load" class="hdr-load hdr-load-<?=$hl['level']?>" data-cores="<?=(int)$hl['cores']?>"
+                 title="Load average over 1, 5 and 15 minutes, <?=(int)$hl['cores']?> CPU<?=$hl['cores'] == 1 ? '' : 's'?>. Click for the processes.">
+                <span class="hdr-load-k">Load:</span>
+                <span class="hdr-load-v"><?=server_load_fmt($hl['load'][0])?></span><span class="hdr-load-s">/</span><span class="hdr-load-v"><?=server_load_fmt($hl['load'][1])?></span><span class="hdr-load-s">/</span><span class="hdr-load-v"><?=server_load_fmt($hl['load'][2])?></span>
+                <span class="hdr-load-t" title="<?=$hl_trend[$hl['trend']][1]?>"><?=$hl_trend[$hl['trend']][0]?></span>
+              </a>
+              <script>
+              (function () {
+                var box = document.getElementById('hdr-load');
+                var trend = { up: ['↗', <?=json_encode($hl_trend['up'][1])?>], down: ['↘', <?=json_encode($hl_trend['down'][1])?>], '': ['', ''] };
+                function show(r) {
+                  var v = box.querySelectorAll('.hdr-load-v'), t = box.querySelector('.hdr-load-t'), tr = trend[r.trend] || trend[''];
+                  for (var i = 0; i < 3; i++) v[i].textContent = Number(r.load[i]).toFixed(2);
+                  t.textContent = tr[0];
+                  t.title = tr[1];
+                  box.className = 'hdr-load hdr-load-' + r.level;
+                }
+                function poll() {
+                  if (document.hidden || !window.CSRF) return;
+                  var body = new URLSearchParams({ action: 'ajax-load' });
+                  fetch('/', { method: 'POST', body: body, credentials: 'same-origin', headers: { 'X-CSRF-Token': window.CSRF } })
+                    .then(function (r) { return r.ok ? r.json() : null; })
+                    .then(function (r) { if (r && r.load) show(r); })
+                    .catch(function () {});
+                }
+                setInterval(poll, 15000);
+                document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(); });
+                window.hdrLoadShow = show;     // the Processes page passes its own reads on
+              })();
+              </script>
+<?php endif; ?>
               <img src="./images/reqad.svg" width="80" height="30" alt="Reqad" class="navbar-brand-image">
 <!--
               <a href="#" class="nav-link px-0" data-bs-toggle="dropdown" tabindex="-1" aria-label="Show notifications">
@@ -685,4 +763,4 @@
         </div>
       </header>
       <div class="content">
-        <div class="container-xl">
+        <div class="container-xl<?=!empty($page_wide) ? ' container-wide' : '';?>">

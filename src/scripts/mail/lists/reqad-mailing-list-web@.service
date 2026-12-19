@@ -1,0 +1,22 @@
+# Reqad mailing lists: one request of the list pages (see
+# reqad-mailing-list-web.socket). Runs as reqadlist, never root; sends mail
+# (confirmations, welcome / goodbye) with sendmail, so no NoNewPrivileges
+# (exim's sendmail is setuid) and /var/spool stays writable.
+[Unit]
+Description=Reqad mailing lists: one web page request
+CollectMode=inactive-or-failed
+
+[Service]
+User=reqadlist
+Group=reqadlist
+UMask=0007
+ExecStart=/usr/local/bin/reqad-mailing-list web
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+SyslogLevel=warning
+LogLevelMax=notice
+RuntimeMaxSec=300
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes

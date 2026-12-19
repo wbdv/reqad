@@ -1,6 +1,6 @@
 #!/bin/bash
 
-VERSION='0.1.6 - Oct 30, 2026'
+VERSION='0.1.8 - Dec 13, 2026'
 
 # Merged from install-el8.sh (0.0.27) + install-el9.sh (0.0.30). One script for
 # every Enterprise Linux release; EL-specific bits are switched on ${EL} below.
@@ -47,6 +47,18 @@ case "$(echo "${WITH_EMAIL}" | tr '[:upper:]' '[:lower:]')" in
     1|true|yes|y|on) WITH_EMAIL=1 ;;
     *) WITH_EMAIL=0 ;;
 esac
+
+# WordPress Toolkit and the app installer are on unless left out:
+# WITH_WPTOOLKIT / WITH_APP_INSTALLER = false|no|0 (unset = on). Only their
+# switches in server-software.ini; wp-cli comes with the reqad rpm either way.
+yes_unless_no() {
+    case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in
+        0|false|no|n|off) echo 0 ;;
+        *) echo 1 ;;
+    esac
+}
+WITH_WPTOOLKIT=$(yes_unless_no "${WITH_WPTOOLKIT}")
+WITH_APP_INSTALLER=$(yes_unless_no "${WITH_APP_INSTALLER}")
 
 IP=`ip address show | grep 'scope global' | grep 'inet ' | head -n 1 | awk {'print $2'} | awk -F/ {'print $1'}`
 HOSTNAME=`hostnamectl status | grep 'Static hostname:' | awk {'print $3'}`
@@ -209,6 +221,24 @@ else
 	    (dnf install -y ${MISSING}) >> ./install_reqad.log 2>&1
 	    echo -e "[ ${GREEN}DONE${NC} ]"
 	fi
+fi
+
+# geolite2-country / geolite2-city are the distro's GeoLite2 copies, frozen at
+# December 2019 (MaxMind no longer lets distributions ship newer ones). Nothing
+# needs them: ipcalc and php-maxminddb only recommend them. Reqad keeps its own
+# DB-IP Lite copy up to date (/var/lib/reqad/geoip, also for nginx's geoip2
+# module), so take them out and keep dnf from pulling them back in.
+if ! grep -q '^exclude=.*geolite2' /etc/dnf/dnf.conf; then
+    if grep -q '^exclude=' /etc/dnf/dnf.conf; then
+        sed -i 's/^exclude=.*/&,geolite2-*/' /etc/dnf/dnf.conf
+    else
+        echo "exclude=geolite2-*" >> /etc/dnf/dnf.conf
+    fi
+fi
+if rpm -q --quiet geolite2-country || rpm -q --quiet geolite2-city; then
+    echo -n "Remove the outdated GeoLite2 files  ";
+    (dnf -y remove geolite2-country geolite2-city) >> ./install_reqad.log 2>&1
+    echo -e "[ ${GREEN}DONE${NC} ]"
 fi
 
 if [ ! -f "/root/.vimrc" ]; then
@@ -376,6 +406,7 @@ rm -rf csf*
 echo "exe:/usr/sbin/nginx
 exe:/usr/sbin/httpd
 exe:/usr/sbin/mysqld
+exe:/usr/sbin/mariadbd
 exe:/usr/libexec/mysqld
 exe:/usr/bin/redis-server
 exe:/usr/sbin/exim
@@ -470,7 +501,12 @@ if ! reqad_ok; then
 	# A leftover panel nginx from a removed package would keep 2087 busy
 	rpm -q --quiet reqad || (systemctl stop reqad) >> ./install_reqad.log 2>&1
 
-	(dnf install -y https://rpms.remirepo.net/enterprise/remi-release-${EL}.rpm) >> ./install_reqad.log 2>&1
+	# remi-release-<EL>.rpm is built for the newest minor release (it requires
+	# redhat-release >= 9.9, say), so a server still on 9.8 takes remi-release-9.8
+	REMI_VER=$(. /etc/os-release 2>/dev/null; echo "${VERSION_ID}")
+	case "${REMI_VER}" in "${EL}".*) ;; *) REMI_VER="${EL}" ;; esac
+	(dnf install -y "https://rpms.remirepo.net/enterprise/remi-release-${REMI_VER}.rpm" \
+		|| dnf install -y "https://rpms.remirepo.net/enterprise/remi-release-${EL}.rpm") >> ./install_reqad.log 2>&1
 	(dnf install -y https://repo.reqad.net/el${EL}/RPMS/x86_64/reqad-repo-1.0.2-1.el${EL}.noarch.rpm) >> ./install_reqad.log 2>&1
 
 	# dnf modularity only exists on EL8; mariadb/mysql ship as plain packages from EL9 on.
@@ -524,6 +560,22 @@ else
 fi
 echo
 
+#==[ country database ]=======================================
+# DB-IP Lite (/var/lib/reqad/geoip): countries in the visitor stats, site logs
+# and ModSecurity's Blocked list, and nginx's geoip2 module when it is used.
+# The nightly cron only gets it at 04:41; fetch it now so countries work from
+# the start. --auto: nothing to do when this month's file is already there.
+if [ -x /usr/local/reqad/bin/reqad ]; then
+    echo -n "Country database (DB-IP Lite)       ";
+    if (/usr/local/reqad/bin/reqad stats geoip --auto --quiet) >> ./install_reqad.log 2>&1 \
+       && [ -s /var/lib/reqad/geoip/dbip-country-lite.mmdb ]; then
+        echo -e "[ ${GREEN}DONE${NC} ]"
+    else
+        # not fatal: the nightly cron tries again
+        echo -e "[ ${YELLOW}LATER${NC} ]"
+    fi
+fi
+
 #==[ firmware ]===============================================
 # kernel-core asks for linux-firmware, so every kernel update would bring the
 # blobs back. On a KVM guest reqad-firmware-stub (reqad repo, hence only now)
@@ -539,6 +591,7 @@ case "${VIRT}" in
 	    (dnf -y install reqad-firmware-stub) >> ./install_reqad.log 2>&1
 	    if rpm -q --quiet reqad-firmware-stub; then
 	        sed -i -e '/^exclude=linux-firmware$/d' \
+	               -e 's/^exclude=linux-firmware,/exclude=/' \
 	               -e 's/^\(exclude=.*\),linux-firmware\b/\1/' /etc/dnf/dnf.conf
 	        echo -e "[ ${GREEN}DONE${NC} ]"
 	    else
@@ -546,6 +599,35 @@ case "${VIRT}" in
 	    fi
 	fi ;;
 esac
+
+#==[ panel features ]=========================================
+# ini_switch KEY 0|1: set a [reqad] switch in server-software.ini, adding the
+# key right under [reqad] when the file does not have it yet.
+ini_switch() {
+	local ini=/usr/local/reqad/etc/server-software.ini
+	[ -f "${ini}" ] || return 0
+	if grep -q "^$1=" "${ini}"; then
+		sed -i "s/^$1=.*/$1=$2/" "${ini}"
+	else
+		sed -i "/^\[reqad\]/a $1=$2" "${ini}"
+	fi
+}
+
+echo -n "WordPress Toolkit                   ";
+ini_switch wptoolkit "${WITH_WPTOOLKIT}"
+if [ "${WITH_WPTOOLKIT}" == "1" ]; then
+	echo -e "[ ${GREEN}ON${NC} ]"
+else
+	echo -e "[ ${YELLOW}OFF${NC} ]"
+fi
+
+echo -n "App installer                       ";
+ini_switch app_installer "${WITH_APP_INSTALLER}"
+if [ "${WITH_APP_INSTALLER}" == "1" ]; then
+	echo -e "[ ${GREEN}ON${NC} ]"
+else
+	echo -e "[ ${YELLOW}OFF${NC} ]"
+fi
 
 install_email() {
 	if [ "${WITH_EMAIL}" == "1" ]; then
@@ -571,9 +653,9 @@ if [ "${TEMPLATE}" == "nginx_php-fpm" ]
 	/usr/local/reqad/scripts/install/install-monit.sh
 fi
 
-if [ "${TEMPLATE}" == "apache_modphp" ]
+if [ "${TEMPLATE}" == "apache_modphp" ] || [ "${TEMPLATE}" == "apache_phpfpm" ]
 	then
-	/usr/local/reqad/scripts/install/install-apache-modphp.sh && \
+	APACHE_TEMPLATE="${TEMPLATE}" /usr/local/reqad/scripts/install/install-apache-modphp.sh && \
 	/usr/local/reqad/scripts/install/install-mariadb.sh && \
 	install_email && \
 	/usr/local/reqad/scripts/install/install-wp-cli.sh && \

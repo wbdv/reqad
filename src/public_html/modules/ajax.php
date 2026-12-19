@@ -41,11 +41,68 @@
 		exit;
 	}
 
+	/* App Installer (templates/app-installer.php): every request of the page, by op. */
+	if(isset($_POST["action"]) && $_POST["action"] === 'ajax-installer') {
+		include(__DIR__.'/installer_admin.php');
+		exit;
+	}
+
+	/* Backup > Local backup (templates/backup-local.php): every request of the tab, by op. */
+	if(isset($_POST["action"]) && $_POST["action"] === 'ajax-backup-local') {
+		include(__DIR__.'/backup_local_admin.php');
+		exit;
+	}
+
+	/* Databases > Import (templates/databases.php): uploads, start, progress, stop, by op. */
+	if(isset($_POST["action"]) && $_POST["action"] === 'ajax-db-import') {
+		include(__DIR__.'/db_import_admin.php');
+		exit;
+	}
+
+	/* WP Toolkit site page, Update tab (templates/wp-site.php): every request of the tab, by op. */
+	if(isset($_POST["action"]) && $_POST["action"] === 'ajax-wp-update') {
+		include(__DIR__.'/wp_update_admin.php');
+		exit;
+	}
+
+	/* Email > Mailing Lists (templates/mailing-lists.php): every request of the page, by op. */
+	if(isset($_POST["action"]) && $_POST["action"] === 'ajax-mailing-lists') {
+		include(__DIR__.'/mailing_lists_admin.php');
+		exit;
+	}
+
 	/* Progress for a running whole-server restore. Read-only: it parses
 	   log/restore_server.status, which restore_server.sh appends to. */
 	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-restore-server-status') {
 		header('Content-Type: application/json');
 		echo json_encode(restore_server_status());
+		exit;
+	}
+
+	/* The load box in the page header (templates/header.php), every 15 s */
+	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-load') {
+		header('Content-Type: application/json');
+		header('Cache-Control: no-store');
+		echo json_encode(server_load());
+		exit;
+	}
+
+	/* Processes page (templates/processes.php): the list, Stop, Stop all of
+	   an account's processes */
+	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-processes') {
+		header('Content-Type: application/json');
+		header('Cache-Control: no-store');
+		echo json_encode(processes_list(), JSON_INVALID_UTF8_SUBSTITUTE);
+		exit;
+	}
+	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-process-stop') {
+		header('Content-Type: application/json');
+		echo json_encode(process_stop($_POST['pid'] ?? 0, (string)($_POST['start'] ?? '')));
+		exit;
+	}
+	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-processes-stop-user') {
+		header('Content-Type: application/json');
+		echo json_encode(processes_stop_user((string)($_POST['user'] ?? '')));
 		exit;
 	}
 
@@ -97,7 +154,11 @@
 
 	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-check-email-fixing' && isset($_POST["domain"])) {
         $domain = trim($_POST["domain"]);
-		$output = trim(shell_exec("dig +short NS $domain | head -n 1 | sed 's/\.$//'"));
+		if (!valid_domain($domain))
+			$domain = '';   // used in shell commands below: the lookups find nothing
+		// the first name server that answers for the zone (the resolver may
+		// still list ones that are gone after a move), else the resolver
+		$output = $domain === '' ? '' : mail_dns_auth_ns($domain, mail_dns_short(shell_exec('dig +time=3 +tries=1 +short NS '.escapeshellarg($domain).' 2>/dev/null')));
 		if($output=='') 
 			$nameserver = '';
 		else
@@ -134,7 +195,7 @@
 					$output = shell_exec("/usr/sbin/ip address show | grep 'scope global' | grep 'inet ' | awk {'print \$2'} | awk -F/ {'print \$1'}");
 					$local_ips = array_map('trim', explode("\n", trim($output)));
 
-					$output = trim(shell_exec("dig +short NS $domain | head -n 1 | sed 's/\.$//'"));
+					$output = mail_dns_auth_ns($domain, mail_dns_short(shell_exec('dig +time=3 +tries=1 +short NS '.escapeshellarg($domain).' 2>/dev/null')));
 					if($output=='') 
 						$nameserver = '';
 					else
@@ -319,7 +380,7 @@
             exit;
         }
         $acct_user = preg_replace('/[^a-z0-9]/', '', trim($_POST["user"]));
-        $which = (($_POST["file"] ?? '') === 'fpm') ? 'fpm' : 'nginx';
+        $which = account_config_which($_POST["file"] ?? '');
         $res = $db->query('SELECT domain FROM accounts WHERE user="'.$db->escapeString($acct_user).'"');
         $acct = $res ? $res->fetchArray(SQLITE3_ASSOC) : false;
         if(!$acct) {
@@ -336,7 +397,7 @@
     if(isset($_POST["action"]) && $_POST["action"] == 'ajax-config-versions' && isset($_POST["user"]) && isset($_POST["file"])) {
         header('Content-Type: application/json');
         $acct_user = preg_replace('/[^a-z0-9]/', '', trim($_POST["user"]));
-        $which = (($_POST["file"] ?? '') === 'fpm') ? 'fpm' : 'nginx';
+        $which = account_config_which($_POST["file"] ?? '');
         $res = $db->query('SELECT domain FROM accounts WHERE user="'.$db->escapeString($acct_user).'"');
         $acct = $res ? $res->fetchArray(SQLITE3_ASSOC) : false;
         if(!$acct) {
@@ -529,16 +590,39 @@
     }
 
     /* ===================== Terminal =====================
-       wetty is started with a fixed command and gets no per-request context,
-       so the target user is handed off through a one-shot root-owned file.
-       scripts/terminal_target.sh re-validates the user (accounts table, plus
-       root_access for root), so this endpoint only forwards the request. */
-    if(isset($_POST["action"]) && $_POST["action"] == 'ajax-terminal-target' && isset($_POST["user"])) {
+       ajax-terminal-open {user, cols, rows}: a single-use ticket (60 s) for ONE
+       WebSocket to the terminal service (bin/reqad-terminal, nginx
+       /terminal/ws inside `location /`). The root helper checks the user
+       again (root only while root_access is on; accounts from the accounts
+       table, SFTP-only refused). With the web login the ticket carries this
+       session: logging out, being signed out or going idle ends the shell.
+       ajax-terminal-ping: a terminal in use keeps the session from going idle. */
+    if(isset($_POST["action"]) && $_POST["action"] == 'ajax-terminal-open' && isset($_POST["user"])) {
         header('Content-Type: application/json');
-        $u = trim($_POST["user"]);
+        $u = trim((string)$_POST["user"]);
         if(!preg_match('/^[a-z_][a-z0-9_-]{0,31}$/', $u)) { echo json_encode(array('error' => 'Invalid user.')); exit; }
-        $out = trim((string)shell_exec('sudo '._PATH.'/scripts/terminal_target.sh set '.escapeshellarg($u).' 2>&1'));
-        if($out !== 'OK') { echo json_encode(array('error' => str_replace('Error: ', '', $out))); exit; }
+        $sid = '';
+        if(auth_web_enabled()) {
+            $s = auth_session_current();
+            if(!$s) { echo json_encode(array('error' => 'Your panel session has ended. Log in again.')); exit; }
+            $sid = (string)$s['id'];
+        }
+        $by = preg_replace('/[^A-Za-z0-9_.@-]/', '', (string)auth_user());
+        $cmd = 'sudo -n '._PATH.'/bin/reqad-terminal ticket --user '.escapeshellarg($u)
+             .' --cols '.(int)($_POST['cols'] ?? 80).' --rows '.(int)($_POST['rows'] ?? 24)
+             .' --session '.escapeshellarg($sid).' --idle '.(60 * (int)auth_cfg('auth-idle-minutes'))
+             .' --by '.escapeshellarg(substr($by, 0, 64)).' 2>&1';
+        $out = trim((string)shell_exec($cmd));
+        if(!preg_match('/^[0-9a-f]{64}$/', $out)) {
+            echo json_encode(array('error' => $out !== '' ? str_replace('Error: ', '', $out) : 'The terminal could not start.'));
+            exit;
+        }
+        error_log(date("Y-m-d H:i:s").substr((string)microtime(), 1, 8)." ".$_SERVER["REMOTE_ADDR"]." ".auth_user()." terminal as $u\n", 3, '../log/route_log');
+        echo json_encode(array('ok' => true, 'ticket' => $out));
+        exit;
+    }
+    if(isset($_POST["action"]) && $_POST["action"] == 'ajax-terminal-ping') {
+        header('Content-Type: application/json');
         echo json_encode(array('ok' => true));
         exit;
     }
@@ -547,8 +631,8 @@
         $dbname = trim($_POST["dbname"]);
         /* This gate was valid_domain() -- a database name is not a domain, and
            the check that matters is the one create_database.php enforces. */
-        if(!valid_mysql_identifier($dbname)) {
-			echo "Database name may only contain letters, numbers and underscores.";
+        if(!valid_mysql_db_name($dbname)) {
+			echo "Database name may only contain letters, numbers, underscores and dashes.";
 			exit;
 		}
 		if(in_array($dbname, mysql_rows('SHOW DATABASES'))) {
@@ -794,7 +878,7 @@
 				   certificate for a domain that has none here. */
 				$certinfo = local_ssl_cert_info($domain);
 				if($certinfo === false) {
-					echo '<span class="badge bg-red text-red-fg">no certificate installed on this server</span>|-|-|-|0';
+					echo '<span class="badge border bg-red-lt">no certificate installed on this server</span>|-|-|-|0';
 					exit;
 				}
 				$sslcert['serialnumber']=$certinfo['serialNumber'];
@@ -806,7 +890,7 @@
 					$sslcert['domains'] = $domain;
 				if(ssl_is_self_signed($certinfo)) {
 					$sslcert['cert'] 	=  '-'; 
-					$sslcert['ca'] 	=  '<span class="badge bg-orange text-orange-fg">self-signed certifiate</span>';
+					$sslcert['ca'] 	=  '<span class="badge border bg-orange-lt">self-signed certificate</span>';
 				} else {
 					$sslcert['cert'] 	=  substr($certinfo['issuer']['CN'], 0, 20);
 					$sslcert['ca'] 	=  $certinfo['issuer']['O'];
@@ -820,7 +904,9 @@
 				else
 					$sslcert['expire'].=' (expired)';
 
-				echo $sslcert['domains'].'|'.$sslcert['cert'].'|'.$sslcert['ca'].'|'.$sslcert['expire'].'|'.$expdays;
+				/* certbot's lineage (the row's Details button) and how it is doing: running | failed | '' */
+				list($cb_name, $cb_status) = ssl_certbot_row($certinfo);
+				echo $sslcert['domains'].'|'.$sslcert['cert'].'|'.$sslcert['ca'].'|'.$sslcert['expire'].'|'.$expdays.'|'.$cb_name.'|'.$cb_status;
             } else {
 				echo "Error: Domain name does not exists on this server.";
 			}
@@ -855,7 +941,7 @@
 					$sslcert['domains'] = $domain;
 				if(ssl_is_self_signed($certinfo)) {
 					$sslcert['cert'] 	=  '-'; 
-					$sslcert['ca'] 	=  'self-signed certifiate';
+					$sslcert['ca'] 	=  'self-signed certificate';
 				} else {
 					$sslcert['cert'] 	=  substr($certinfo['issuer']['CN'], 0, 20);
 					$sslcert['ca'] 	=  $certinfo['issuer']['O'];
@@ -870,10 +956,10 @@
 					echo '<div style="padding:10px;border:1px solid #CCC;vertical-align:baseline"><img src="images/digicert.svg" style="float:left;margin:15px 25px 35px 5px;" width="100" alt="Let\'s Encrypt"> <h3>'.$sslcert['cert'].' by '.$sslcert['ca'].'</h3>Common name: '.$sslcert['domains'].'<br>Expire on: '.$sslcert['expire'].'<br>Serial number: '.$sslcert['serialnumber'].'</div>';
 				} else if($sslcert['ca']=="Sectigo Limited") {
 					echo '<div style="padding:10px;border:1px solid #CCC;vertical-align:baseline"><img src="images/sectigo.svg" style="float:left;margin:15px 25px 35px 5px;" width="100" alt="Let\'s Encrypt"> <h3>'.$sslcert['cert'].' by '.$sslcert['ca'].'</h3>Common name: '.$sslcert['domains'].'<br>Expire on: '.$sslcert['expire'].'<br>Serial number: '.$sslcert['serialnumber'].'</div>';
-				} else if($sslcert['ca']!="self-signed certifiate") {
+				} else if($sslcert['ca']!="self-signed certificate") {
 					echo '<div style="padding:10px;border:1px solid #CCC;vertical-align:baseline"><img src="images/ssl.svg" style="float:left;margin:15px 25px 35px 5px;" width="100" alt="Let\'s Encrypt"> <h3>'.$sslcert['cert'].' by '.$sslcert['ca'].'</h3>Common name: '.$sslcert['domains'].'<br>Expire on: '.$sslcert['expire'].'<br>Serial number: '.$sslcert['serialnumber'].'</div>';
 				} else {
-					echo '<!--self-signed--><div style="padding:20px 20px 10px 20px;border:1px solid #FAA;vertical-align:baseline;" class="bg-red-lt"><div style="float:left;width:20px;height:20px;margin-right:10px;"><svg xmlns="http://www.w3.org/2000/svg" class="icon icon-tabler icon-tabler-alert-triangle" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="#c13333" fill="none" stroke-linecap="round" stroke-linejoin="round"> <path stroke="none" d="M0 0h24v24H0z" fill="none"></path> <path d="M10.24 3.957l-8.422 14.06a1.989 1.989 0 0 0 1.7 2.983h16.845a1.989 1.989 0 0 0 1.7 -2.983l-8.423 -14.06a1.989 1.989 0 0 0 -3.4 0z"></path> <path d="M12 9v4"></path> <path d="M12 17h.01"></path> </svg></div> <h3>self-signed certifiate - not trusted by browsers</h3></div>';
+					echo '<!--self-signed--><div style="padding:20px 20px 10px 20px;border:1px solid #FAA;vertical-align:baseline;" class="bg-red-lt"><div style="float:left;width:20px;height:20px;margin-right:10px;"><svg xmlns="http://www.w3.org/2000/svg" class="icon icon-tabler icon-tabler-alert-triangle" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="#c13333" fill="none" stroke-linecap="round" stroke-linejoin="round"> <path stroke="none" d="M0 0h24v24H0z" fill="none"></path> <path d="M10.24 3.957l-8.422 14.06a1.989 1.989 0 0 0 1.7 2.983h16.845a1.989 1.989 0 0 0 1.7 -2.983l-8.423 -14.06a1.989 1.989 0 0 0 -3.4 0z"></path> <path d="M12 9v4"></path> <path d="M12 17h.01"></path> </svg></div> <h3>self-signed certificate - not trusted by browsers</h3></div>';
 				}
             } else {
 				echo "Error: Domain name does not exists on this server.";
@@ -883,6 +969,92 @@
             echo 'Error: Domain name is wrong, please check what you typed.';
         }
         exit;
+	}
+
+	/* SSL page > Generate CSR: key + CSR made and saved by ssl_csr_generate(). JSON. */
+	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-ssl-csr') {
+		header('Content-Type: application/json');
+		/* extra SAN names: one per line, or separated by commas / spaces */
+		$extra = isset($_POST["extra"]) ? preg_split('/[\s,;]+/', (string)$_POST["extra"], -1, PREG_SPLIT_NO_EMPTY) : array();
+		$r = ssl_csr_generate(isset($_POST["domain"]) ? $_POST["domain"] : '', $extra);
+		if(!isset($r['error']))
+			route_log("generated CSR ".$r['csr_file']);
+		echo json_encode($r);
+		exit;
+	}
+
+	/* SSL page: the site's certificate when certbot renews it (app/functions/ssl_renew.php):
+	   op state = how its last renewal went (why it failed) and whether one runs now;
+	   op renew = renew just this one in the background (reqad ssl certbot-renew). JSON. */
+	/* SSL page > Details of a certbot certificate. op: details | check
+	   (method, names[]) | renew | save (method, names[]) | output (run,
+	   offset) | state. Everything a run does happens in the unit
+	   reqad-certbot-<lineage> (ssl_certbot_job_start). */
+	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-ssl-certbot') {
+		header('Content-Type: application/json');
+		$domain = strtolower(trim((string)($_POST["domain"] ?? '')));
+		if(!valid_domain($domain) || !ssl_domain_exists($db, $ini, $domain)) {
+			echo json_encode(result_error('Domain name does not exist on this server.'));
+			exit;
+		}
+		$op = (string)($_POST["op"] ?? 'state');
+		$method = (string)($_POST["method"] ?? '');
+		$names = isset($_POST["names"]) && is_array($_POST["names"]) ? array_slice(array_map('strval', $_POST["names"]), 0, 120) : array();
+		$fmt = function($t) { return $t ? date('j M Y H:i', (int)$t) : ''; };
+		/* Add or replace SSL: can Let's Encrypt check the domain through this server (it must point here)? */
+		if($op === 'points') {
+			$acct = scope_domain_owner($domain);
+			$p = domain_points(array($domain), $acct)[$domain] ?? array('ips' => array(), 'here' => false);
+			echo json_encode(result_ok('', array('here' => (bool)$p['here'], 'ips' => $p['ips'],
+				'note' => domain_points_note($acct, $domain, $p), 'free' => $acct !== '' ? ssl_free_error($acct) : '')), JSON_UNESCAPED_SLASHES);
+			exit;
+		}
+		if($op === 'check') {
+			echo json_encode(result_ok('', ssl_certbot_check($domain, $method, $names)), JSON_UNESCAPED_SLASHES);
+			exit;
+		}
+		if($op === 'save') {
+			echo json_encode(ssl_certbot_update_start($domain, $method, $names), JSON_UNESCAPED_SLASHES);
+			exit;
+		}
+		/* Add or replace SSL > Let's Encrypt for a site certbot keeps nothing of yet (DNS-01) */
+		if($op === 'new-plan') {
+			echo json_encode(result_ok('', ssl_certbot_new_plan($domain, $method)), JSON_UNESCAPED_SLASHES);
+			exit;
+		}
+		if($op === 'new') {
+			echo json_encode(ssl_certbot_new_start($domain, $method, $names), JSON_UNESCAPED_SLASHES);
+			exit;
+		}
+		$s = ($op === 'details') ? ssl_certbot_details($domain) : ssl_certbot_site($domain);
+		if($op === 'renew') {
+			echo json_encode($s['renewable'] ? ssl_certbot_renew_start($s['lineage'], !empty($_POST["force"]))
+			                                 : result_error("certbot does not renew this site's certificate, so it cannot be renewed here. Issue a new one with Add or replace."));
+			exit;
+		}
+		if($op === 'output') {
+			/* a first certificate (ssl_certbot_new) writes under the domain's name before certbot keeps it */
+			$lineage = $s['renewable'] ? $s['lineage'] : (!empty($_POST["new"]) && ssl_certbot_name_ok($domain) ? $domain : '');
+			if($lineage === '') {
+				echo json_encode(result_error("certbot does not keep this site's certificate."));
+				exit;
+			}
+			$o = ssl_certbot_output($lineage, ssl_certbot_run_id((string)($_POST["run"] ?? '')), (int)($_POST["offset"] ?? 0));
+			if($o['run'])
+				$o['run']['when'] = $fmt($o['run']['t'] ?? 0);
+			echo json_encode(result_ok('', $o), JSON_UNESCAPED_SLASHES);
+			exit;
+		}
+		foreach(array('from', 'until') as $k)
+			if(!empty($s[$k]))
+				$s[$k.'_when'] = date('j M Y', (int)$s[$k]);
+		if($s['last'])
+			$s['last']['when'] = $fmt($s['last']['t']);
+		if($s['run'])
+			$s['run']['when'] = $fmt($s['run']['t'] ?? 0);
+		$s['days'] = $s['until'] ? (int)floor(($s['until'] - time()) / 86400) : null;
+		echo json_encode(result_ok('', $s), JSON_UNESCAPED_SLASHES);
+		exit;
 	}
 
 	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-ssl-getkey' && isset($_POST["domain"])) {
@@ -913,12 +1085,13 @@
 	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-wp-install' && isset($_POST["domain"])) {
         $domain = trim($_POST["domain"]);
         if(valid_domain($domain)) {
-            $results = $db->query('SELECT * FROM accounts WHERE domain="'.$domain.'"');
-            if ($row = $results->fetchArray()) {
+            /* the account's main domain or one of its addon domains / subdomains */
+            $wp_acct = wp_domain_account($db, $ini, $domain);
+            if ($wp_acct !== '') {
 				/* why the site cannot take a WordPress (PHP off, deployed, ...); an
 				   occupied folder is reported by the install itself (it looks as the account) */
 				$why = '';
-				foreach (wordpress_install_targets($row["user"]) as $t)
+				foreach (wordpress_install_targets($wp_acct) as $t)
 					if ($t['domain'] === strtolower($domain))
 						$why = $t['blocked'];
 				echo $why === '' ? "OK" : "Error: $why";
@@ -968,34 +1141,33 @@
 	}
 
 	// WP Toolkit site page — Performance tab state (kept for the toggle round trip).
-	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-wp-manage-status' && isset($_POST["user"])) {
+	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-wp-manage-status' && (isset($_POST["site"]) || isset($_POST["user"]))) {
 		header('Content-Type: application/json');
-		$user = preg_replace('/[^a-z0-9]/', '', trim($_POST["user"]));
-		$st = wp_manage_status($db, $ini, $user);
+		$st = wp_manage_status($db, $ini, (string)($_POST["site"] ?? $_POST["user"]));
 		if($st === null) { echo json_encode(array('error' => 'Unknown WordPress site.')); exit; }
 		echo json_encode(array('ok' => true, 'status' => $st));
 		exit;
 	}
 
 	// WP Toolkit site page — enable/disable one Performance option for one site.
-	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-wp-manage-toggle' && isset($_POST["user"]) && isset($_POST["option"])) {
+	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-wp-manage-toggle' && (isset($_POST["site"]) || isset($_POST["user"])) && isset($_POST["option"])) {
 		header('Content-Type: application/json');
-		$user   = preg_replace('/[^a-z0-9]/', '', trim($_POST["user"]));
 		$option = trim($_POST["option"]);
 		$enable = (isset($_POST["enable"]) && ($_POST["enable"] === '1' || $_POST["enable"] === 'true'));
 
 		// Resolve the site server-side (never trust a client-supplied domain/path).
-		$row = wp_site_row($db, $user);
+		$row = wp_site_row($db, (string)($_POST["site"] ?? $_POST["user"]));
 		if(!$row) { echo json_encode(array('error' => 'Unknown WordPress site.')); exit; }
+		$user = $row['user'];
 
-		error_log(date("Y-m-d H:i:s").substr((string)microtime(), 1, 8)." ".$_SERVER["REMOTE_ADDR"]." ".auth_user()." wp-manage-toggle $option=".($enable?'on':'off')." user=$user\n", 3, '../log/route_log');
+		error_log(date("Y-m-d H:i:s").substr((string)microtime(), 1, 8)." ".$_SERVER["REMOTE_ADDR"]." ".auth_user()." wp-manage-toggle $option=".($enable?'on':'off')." user=$user site=".$row['domain'].($row['path'] !== '' ? '/'.$row['path'] : '')."\n", 3, '../log/route_log');
 
 		/* the same as the account panel's WordPress Toolkit (app/functions/wordpress_tools.php) */
 		if(!in_array($option, array('nginx_cache', 'wp_cron', 'indexing', 'maintenance'), true)) { echo json_encode(array('error' => 'Unknown option.')); exit; }
 		$t = wordpress_tool_set($row, $option, $enable);
 		$r = array('error' => $t['ok'] ? '' : $t['error'], 'success' => $t['ok'] ? $t['message'] : '', 'log' => (string)($t['data']['log'] ?? ''));
 
-		$st = wp_manage_status($db, $ini, $user);
+		$st = wp_manage_status($db, $ini, wp_site_row($db, (string)$row['id']));
 		echo json_encode(array(
 			'ok'      => ($r['error'] === ''),
 			'error'   => $r['error'],
@@ -1008,15 +1180,15 @@
 
 	/* WP Toolkit site page — everything the page shows, from one wp-cli probe:
 	   header cards, Performance switches and Security checkboxes. */
-	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-wp-site-status' && isset($_POST["user"])) {
+	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-wp-site-status' && (isset($_POST["site"]) || isset($_POST["user"]))) {
 		header('Content-Type: application/json');
-		$user = trim($_POST["user"]);
-		$row  = valid_username($user) ? wp_site_row($db, $user) : false;
+		$row  = wp_site_row($db, (string)($_POST["site"] ?? $_POST["user"]));
 		if(!$row) { echo json_encode(array('error' => 'Unknown WordPress site.')); exit; }
+		$wp_key  = wp_site_key($row);
 		$docroot = wp_site_docroot($row['user'], $row['path'] ?? '', $row['domain']);
-		$probe = wp_site_probe($row['user'], $docroot);
+		$probe = wp_site_probe($row['user'], $docroot, $wp_key, $row);
 		list($wp_versions, ) = wp_stable_versions();
-		$shot = wp_screenshot_file($row['user']);
+		$shot = wp_screenshot_file($wp_key);
 		echo json_encode(array(
 			'ok'          => true,
 			'probe_error' => $probe['error'],
@@ -1024,11 +1196,11 @@
 				'wp_status'   => $wp_versions[$probe['wp_version'] ?? ''] ?? '',
 				'php_version' => wp_site_php_version($ini, $row['domain']),
 				'screenshot'  => is_file($shot) ? filemtime($shot) : 0,
-				'pagespeed'   => wp_pagespeed_cached($row['user']),
+				'pagespeed'   => wp_pagespeed_cached($wp_key),
 				'psi_key'     => wp_pagespeed_key() !== '',
 				'chromium'    => wp_chromium_bin() !== '',
 			),
-			'performance' => wp_manage_status($db, $ini, $row['user'], $probe),
+			'performance' => wp_manage_status($db, $ini, $row, $probe),
 			'security'    => wp_security_status($ini, $row, $probe),
 			'allow_ips'   => wp_sec_allowed_ips($row['domain']),
 		));
@@ -1036,16 +1208,16 @@
 	}
 
 	// WP Toolkit site page — apply the Security tab (the full set of ticked boxes).
-	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-wp-security-apply' && isset($_POST["user"])) {
+	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-wp-security-apply' && (isset($_POST["site"]) || isset($_POST["user"]))) {
 		header('Content-Type: application/json');
-		$user = trim($_POST["user"]);
-		$row  = valid_username($user) ? wp_site_row($db, $user) : false;
+		$row  = wp_site_row($db, (string)($_POST["site"] ?? $_POST["user"]));
 		if(!$row) { echo json_encode(array('error' => 'Unknown WordPress site.')); exit; }
+		$user = $row['user'];
 		$want = array_values(array_intersect(array_keys(wp_security_options()), (array)($_POST["on"] ?? array())));
-		error_log(date("Y-m-d H:i:s").substr((string)microtime(), 1, 8)." ".$_SERVER["REMOTE_ADDR"]." ".auth_user()." wp-security-apply user=$user on=".implode(',', $want)."\n", 3, '../log/route_log');
+		error_log(date("Y-m-d H:i:s").substr((string)microtime(), 1, 8)." ".$_SERVER["REMOTE_ADDR"]." ".auth_user()." wp-security-apply user=$user site=".$row['domain'].($row['path'] !== '' ? '/'.$row['path'] : '')." on=".implode(',', $want)."\n", 3, '../log/route_log');
 		$r = wp_security_apply($ini, $row, $want, $_POST["login_slug"] ?? '', ($_POST["regen_keys"] ?? '') === '1',
 			preg_split('/[\s,]+/', (string)($_POST["allow_ips"] ?? ''), -1, PREG_SPLIT_NO_EMPTY));
-		$probe = wp_site_probe($row['user'], wp_site_docroot($row['user'], $row['path'] ?? '', $row['domain']));
+		$probe = wp_site_probe($row['user'], wp_site_docroot($row['user'], $row['path'] ?? '', $row['domain']), wp_site_key($row), $row);
 		echo json_encode(array(
 			'ok'       => empty($r['error']),
 			'error'    => implode("\n", $r['error']),
@@ -1062,34 +1234,35 @@
 	   via Google) run in the background; see wp_bg_job_run(). The page starts
 	   one with ajax-wp-job and polls ajax-wp-job-status. */
 	if(isset($_POST["action"]) && ($_POST["action"] == 'ajax-wp-job' || $_POST["action"] == 'ajax-wp-job-status')
-	   && isset($_POST["user"]) && in_array($_POST["kind"] ?? '', array('screenshot', 'pagespeed'), true)) {
-		$user = trim($_POST["user"]);
+	   && (isset($_POST["site"]) || isset($_POST["user"])) && in_array($_POST["kind"] ?? '', array('screenshot', 'pagespeed'), true)) {
 		$kind = $_POST["kind"];
-		$row  = valid_username($user) ? wp_site_row($db, $user) : false;
+		$row  = wp_site_row($db, (string)($_POST["site"] ?? $_POST["user"]));
 		if(!$row) { header('Content-Type: application/json'); echo json_encode(array('error' => 'Unknown WordPress site.')); exit; }
+		$user   = $row['user'];
+		$wp_key = wp_site_key($row);
 		$path = trim((string)($row['path'] ?? ''), '/');
 		$url  = 'https://'.$row['domain'].'/'.($path !== '' ? $path.'/' : '');
 
 		if($_POST["action"] == 'ajax-wp-job') {
 			error_log(date("Y-m-d H:i:s").substr((string)microtime(), 1, 8)." ".$_SERVER["REMOTE_ADDR"]." ".auth_user()." wp-job $kind user=$user\n", 3, '../log/route_log');
-			wp_bg_job_run($kind, $row['user'], function () use ($kind, $row, $url) {
+			wp_bg_job_run($kind, $wp_key, function () use ($kind, $row, $url, $wp_key) {
 				if($kind === 'screenshot')
-					return wp_screenshot_make($row['user'], $url);
-				list($err, ) = wp_pagespeed_run($row['user'], $url);   // also saves the screenshot
+					return wp_screenshot_make($row['user'], $url, $wp_key);
+				list($err, ) = wp_pagespeed_run($wp_key, $url);   // also saves the screenshot
 				return $err;
 			});
 			exit;
 		}
 
 		header('Content-Type: application/json');
-		$shot = wp_screenshot_file($row['user']);
-		$j = wp_bg_job_get($kind, $row['user']);
+		$shot = wp_screenshot_file($wp_key);
+		$j = wp_bg_job_get($kind, $wp_key);
 		echo json_encode(array(
 			'ok'         => true,
 			'running'    => !empty($j['running']),
 			'error'      => (string)($j['error'] ?? ''),
 			'screenshot' => is_file($shot) ? filemtime($shot) : 0,
-			'pagespeed'  => $kind === 'pagespeed' ? wp_pagespeed_cached($row['user']) : null,
+			'pagespeed'  => $kind === 'pagespeed' ? wp_pagespeed_cached($wp_key) : null,
 		));
 		exit;
 	}
@@ -1829,22 +2002,53 @@
 		$test = trim((string)shell_exec("{$ssh} echo ok 2>&1"));
 		if($test !== 'ok') { echo json_encode(['error' => 'SSH connection failed: '.$test]); exit; }
 
-		list($acct_data, $res_data) = transfer_whmapi($ssh, [
-			'listaccts want=user,domain,owner,plan,ip,ipv6,suspended,diskused,startdate,email',
-			'listresellers',
-		]);
-		/* cPanel DNSONLY has no accounts (listaccts fails), only zones: it is
-		   offered with an empty list, for its DNS zones */
+		/* the old server: another Reqad server, or cPanel */
+		$source = transfer_source($ssh);
+		if($source === '') { echo json_encode(['error' => 'Connected, but this is neither a cPanel nor a Reqad server (or the SSH user is not root).']); exit; }
 		$dnsonly = false;
-		if($acct_data === null) {
-			list($zone_data) = transfer_whmapi($ssh, ['listzones']);
-			if($zone_data === null) {
-				echo json_encode(['error' => 'Connected, but whmapi1 did not answer. Is this a cPanel server, and is the SSH user root?']); exit;
+		$src_info = null;
+		$resellers = [];
+		if($source === 'reqad') {
+			$r = transfer_reqad_accounts($ssh);
+			if(!$r['ok']) { echo json_encode(['error' => $r['error']]); exit; }
+			$src_accounts = $r['data']['accounts'];
+			$src_info = $r['data']['info'];
+		} else {
+			list($acct_data, $res_data) = transfer_whmapi($ssh, [
+				'listaccts want=user,domain,owner,plan,ip,ipv6,suspended,diskused,startdate,email',
+				'listresellers',
+			]);
+			/* cPanel DNSONLY has no accounts (listaccts fails), only zones: it is
+			   offered with an empty list, for its DNS zones */
+			if($acct_data === null) {
+				list($zone_data) = transfer_whmapi($ssh, ['listzones']);
+				if($zone_data === null) {
+					echo json_encode(['error' => 'Connected, but whmapi1 did not answer. Is this a cPanel server, and is the SSH user root?']); exit;
+				}
+				$dnsonly = true;
+				$acct_data = ['acct' => []];
 			}
-			$dnsonly = true;
-			$acct_data = ['acct' => []];
+			$resellers = array_values(array_filter((array)($res_data['reseller'] ?? []), 'is_string'));
+			$src_accounts = [];
+			foreach((array)($acct_data['acct'] ?? []) as $a) {
+				$u = (string)($a['user'] ?? '');
+				if(!preg_match('/^[a-z0-9][a-z0-9_.\-]{0,31}$/', $u)) continue;
+				$src_accounts[] = [
+					'user'        => $u,
+					'domain'      => strtolower((string)($a['domain'] ?? '')),
+					'owner'       => (string)($a['owner'] ?? ''),
+					'plan'        => (string)($a['plan'] ?? ''),
+					'ip'          => (string)($a['ip'] ?? ''),
+					'ipv6'        => implode(', ', array_filter((array)($a['ipv6'] ?? []), 'is_string')),
+					'suspended'   => (int)($a['suspended'] ?? 0),
+					'diskused'    => (string)($a['diskused'] ?? ''),
+					'is_reseller' => in_array($u, $resellers, true),
+					// the first contact address (a reseller's sign-in codes go there by default)
+					'email'       => (string)(array_values(array_filter(preg_split('/[\s,;]+/', strtolower((string)($a['email'] ?? '')), -1, PREG_SPLIT_NO_EMPTY),
+					                   function($e) { return filter_var($e, FILTER_VALIDATE_EMAIL) && strlen($e) <= 254; }))[0] ?? ''),
+				];
+			}
 		}
-		$resellers = array_values(array_filter((array)($res_data['reseller'] ?? []), 'is_string'));
 
 		// what is here already: an account with the same user, or a site with the same domain
 		$local_users = []; $local_domains = [];
@@ -1856,26 +2060,10 @@
 		foreach(addon_domain_list($ini) as $_d => $_a) $local_domains[strtolower($_d)] = $_a['user'];
 
 		$accounts = [];
-		foreach((array)($acct_data['acct'] ?? []) as $a) {
-			$u = (string)($a['user'] ?? '');
-			if(!preg_match('/^[a-z0-9][a-z0-9_.\-]{0,31}$/', $u)) continue;
-			$dom = strtolower((string)($a['domain'] ?? ''));
-			$accounts[] = [
-				'user'        => $u,
-				'domain'      => $dom,
-				'owner'       => (string)($a['owner'] ?? ''),
-				'plan'        => (string)($a['plan'] ?? ''),
-				'ip'          => (string)($a['ip'] ?? ''),
-				'ipv6'        => implode(', ', array_filter((array)($a['ipv6'] ?? []), 'is_string')),
-				'suspended'   => (int)($a['suspended'] ?? 0),
-				'diskused'    => (string)($a['diskused'] ?? ''),
-				'is_reseller' => in_array($u, $resellers, true),
-				// the first contact address (a reseller's sign-in codes go there by default)
-				'email'       => (string)(array_values(array_filter(preg_split('/[\s,;]+/', strtolower((string)($a['email'] ?? '')), -1, PREG_SPLIT_NO_EMPTY),
-				                   function($e) { return filter_var($e, FILTER_VALIDATE_EMAIL) && strlen($e) <= 254; }))[0] ?? ''),
-				'user_here'   => isset($local_users[$u]),
-				'domain_here' => $local_domains[$dom] ?? '',
-			];
+		foreach($src_accounts as $a) {
+			$a['user_here']   = isset($local_users[$a['user']]);
+			$a['domain_here'] = $local_domains[$a['domain']] ?? '';
+			$accounts[] = $a;
 		}
 		usort($accounts, function($x, $y) { return strcmp($x['domain'], $y['domain']); });
 
@@ -1886,6 +2074,10 @@
 			'port'      => $port,
 			'ruser'     => $ruser,
 			'dnsonly'   => $dnsonly,
+			'source'    => $source,
+			'info'      => $src_info ? ['reqad' => (string)($src_info['reqad'] ?? ''), 'hostname' => (string)($src_info['hostname'] ?? ''),
+			                            'template' => (string)($src_info['template'] ?? ''), 'php' => (string)($src_info['php'] ?? '')] : null,
+			'parts'     => transfer_job_parts($source),
 			'warning'   => trim(($dnsonly ? 'This server has no hosting accounts (cPanel DNSONLY): only its DNS zones can be copied (DNS zones button). ' : '')
 			                    .($host_known ? '' : "Host '{$server}' was not in known_hosts and has been added automatically. Verify the server fingerprint if this is the first connection.")),
 		]);
@@ -1905,7 +2097,7 @@
 		}
 		if(!$want) { echo json_encode(['error' => 'Select at least one account.']); exit; }
 
-		$r = transfer_sites($ssh, array_keys($want));
+		$r = ($_POST['source'] ?? '') === 'reqad' ? transfer_reqad_sites($ssh, array_keys($want)) : transfer_sites($ssh, array_keys($want));
 		if($r['error'] !== '') { echo json_encode(['error' => $r['error']]); exit; }
 		unset($r['error']);
 		echo json_encode($r);
@@ -1921,8 +2113,10 @@
 		if($err !== '') { echo json_encode(['error' => $err]); exit; }
 		// the versions chosen for the ones this server does not have (PHP step)
 		transfer_php_map((array)json_decode((string)($_POST['php_map'] ?? '{}'), true));
+		$reqad = ($_POST['source'] ?? '') === 'reqad';
 		if(($_POST['part'] ?? '') === 'server') {
-			list($items, $ctx) = transfer_precheck_server($ssh, (array)($_POST['pkgs'] ?? []));
+			list($items, $ctx) = $reqad ? transfer_reqad_precheck_server($ssh, array_map('strval', (array)($_POST['versions'] ?? [])))
+			                            : transfer_precheck_server($ssh, (array)($_POST['pkgs'] ?? []));
 			echo json_encode(['items' => $items, 'ctx' => $ctx]);
 			exit;
 		}
@@ -1934,7 +2128,8 @@
 			$t = (string)($s['type'] ?? '');
 			if(!valid_domain($d) || !in_array($t, ['main', 'addon', 'sub', 'parked'], true)) continue;
 			$v = (string)($s['version'] ?? '');
-			$sites[] = ['domain' => $d, 'type' => $t, 'version' => preg_match('/^\d\.\d{1,2}$/', $v) ? $v : ''];
+			$tw = strtolower((string)($s['twin'] ?? ''));
+			$sites[] = ['domain' => $d, 'type' => $t, 'version' => preg_match('/^\d\.\d{1,2}$/', $v) ? $v : '', 'twin' => valid_domain($tw) ? $tw : ''];
 		}
 		$in = (array)json_decode((string)($_POST['ctx'] ?? '{}'), true);
 		$ctx = ['ips' => [], 'ns' => [], 'free' => (float)($in['free'] ?? 0), 'scan' => !empty($in['scan']) ? 1 : 0, 'scan_for' => [],
@@ -1945,8 +2140,13 @@
 			if(is_string($n) && valid_domain($n)) $ctx['ns'][] = $n;
 		foreach((array)($in['scan_for'] ?? []) as $v => $l)
 			if(preg_match('/^\d\.\d{1,2}$/', (string)$v)) $ctx['scan_for'][$v] = array_values(array_intersect((array)$l, ['ioncube', 'sourceguardian']));
+		// extensions of the cPanel server's versions not loaded here (server check)
+		$ctx['php_missing'] = [];
+		foreach((array)($in['php_missing'] ?? []) as $v => $l)
+			if(preg_match('/^\d\.\d{1,2}$/', (string)$v))
+				$ctx['php_missing'][$v] = array_values(array_filter((array)$l, function($e) { return is_string($e) && preg_match('/^[a-z0-9_ ]{1,40}$/', $e); }));
 		$ctx['ips'] = array_values(array_unique($ctx['ips']));
-		echo json_encode(['user' => $user, 'items' => transfer_precheck_account($ssh, $user, $sites, $ctx)]);
+		echo json_encode(['user' => $user, 'items' => $reqad ? transfer_reqad_precheck_account($ssh, $user, $ctx) : transfer_precheck_account($ssh, $user, $sites, $ctx)]);
 		exit;
 	}
 
@@ -1955,8 +2155,13 @@
 		header('Content-Type: application/json');
 		$accounts = [];
 		foreach((array)json_decode((string)($_POST['accounts'] ?? '[]'), true) as $a)
-			if(is_array($a)) $accounts[] = ['user' => (string)($a['user'] ?? ''), 'domain' => (string)($a['domain'] ?? ''), 'diskused' => (string)($a['diskused'] ?? '')];
-		$r = transfer_job_start(['server' => trim($_POST['server'] ?? ''), 'port' => (int)($_POST['port'] ?? 22), 'ruser' => trim($_POST['ruser'] ?? 'root')],
+			if(is_array($a)) $accounts[] = ['user' => (string)($a['user'] ?? ''), 'domain' => (string)($a['domain'] ?? ''), 'diskused' => (string)($a['diskused'] ?? ''),
+				// a cPanel reseller: transferred first, so its accounts can be given to it
+				'reseller' => !empty($a['reseller']), 'reseller_email' => (string)($a['reseller_email'] ?? ''),
+				// parked domains that become sites of their own (for their mail)
+				'park_addon' => array_values(array_filter((array)($a['park_addon'] ?? []), 'is_string'))];
+		$r = transfer_job_start(['server' => trim($_POST['server'] ?? ''), 'port' => (int)($_POST['port'] ?? 22), 'ruser' => trim($_POST['ruser'] ?? 'root'),
+		                         'source' => ($_POST['source'] ?? '') === 'reqad' ? 'reqad' : 'cpanel'],
 		                        $accounts, array_map('strval', (array)($_POST['parts'] ?? [])),
 		                        (array)json_decode((string)($_POST['php_map'] ?? '{}'), true));
 		echo json_encode($r['ok'] ? ['id' => $r['data']['id']] : ['error' => $r['error']]);
@@ -2276,6 +2481,21 @@
             echo json_encode(array('ok' => true, 'left' => $pk_left));
             exit;
         }
+    }
+
+    /* Email accounts list: Usage, Filters and add-on cells of the rows on
+       screen (email_accounts_cells()), so the page itself shows at once. */
+    if(isset($_POST["action"]) && $_POST["action"] == 'ajax-email-rows') {
+        header('Content-Type: application/json');
+        $er_want = array();
+        foreach ((array)($_POST['emails'] ?? array()) as $er_e) {
+            $er_e = strtolower(trim((string)$er_e));
+            if ($er_e !== '' && strlen($er_e) <= 320 && strpos($er_e, '@') !== false)
+                $er_want[$er_e] = true;
+            if (count($er_want) >= 200) break;
+        }
+        echo json_encode(array('ok' => true, 'rows' => (object)email_accounts_cells($db, array_keys($er_want))));
+        exit;
     }
 
     if(isset($_POST["action"]) && $_POST["action"] == 'ajax-webmail-ticket' && isset($_POST["email"])) {

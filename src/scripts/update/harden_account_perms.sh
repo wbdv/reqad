@@ -73,6 +73,24 @@ declare -A DONE=()
 QUIET=${QUIET:-}
 out() { [ -n "$QUIET" ] || echo "$@"; }
 
+# --apply on a server already set up (every update runs it) changes nothing,
+# but used to request every site twice (the before/after check, up to 15 s a
+# site) and leave an empty restore script: minutes on a server with hundreds of
+# sites. A quiet dry run first; nothing to change = done.
+if [ "$MODE" = apply ] && [ -z "${HARDEN_PRECHECK:-}" ]; then
+    HARDEN_PRECHECK=1 bash "$0" --dry-run --quiet ${ONLY:+"--user=$ONLY"}
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        out "Nothing to change."
+        # restore scripts of earlier runs that changed nothing: header lines only
+        for f in /var/lib/reqad/perms-restore-*.sh; do
+            [ -f "$f" ] && [ ! -e "${f%.sh}" ] && [ "$(wc -l < "$f")" -le 2 ] && rm -f "$f"
+        done
+        exit 0
+    fi
+    [ "$rc" -eq 3 ] || exit "$rc"
+fi
+
 # the mode digits of a path, as 4 octal digits (special bits first)
 mode_of() { printf '%04o' "0$(stat -c '%a' "$1")"; }
 
@@ -175,13 +193,20 @@ if [ "$MODE" = apply ]; then
     chmod 0700 "$RESTORE"
 fi
 
+# addon vhosts per account, read once
+declare -A ADDON_VHOSTS=()
+while IFS= read -r line; do
+    u=${line#*Additional domain of account }; u=${u%% *}
+    ADDON_VHOSTS[$u]+="${line%%:*} "
+done < <(grep -H -o -m1 'Additional domain of account [^ ]* ' "$VHOSTS"/*.conf 2>/dev/null)
+
 # every site this run touches, for the before/after HTTP check
 SITE_LIST=''
 while IFS='|' read -r user domain; do
     [ -n "$user" ] || continue
     [ -z "$ONLY" ] || [ "$user" = "$ONLY" ] || continue
     SITE_LIST="$SITE_LIST $domain"
-    for v in $(grep -l "Additional domain of account $user " "$VHOSTS"/*.conf 2>/dev/null); do
+    for v in ${ADDON_VHOSTS[$user]:-}; do
         SITE_LIST="$SITE_LIST $(basename "$v" .conf)"
     done
 done < <($SQL "$DB" "SELECT user, domain FROM accounts ORDER BY user")
@@ -197,7 +222,7 @@ while IFS='|' read -r user domain; do
     mp=no; [ "$h" = mod_php ] && mp=yes
     harden "/home/$user/public_html" "$user" yes "$mp"
     # addon domains of this account: their own document roots
-    for v in $(grep -l "Additional domain of account $user " "$VHOSTS"/*.conf 2>/dev/null); do
+    for v in ${ADDON_VHOSTS[$user]:-}; do
         ad=$(basename "$v" .conf)
         root=$(sed -n 's/^[[:space:]]*\(root\|DocumentRoot\)[[:space:]]\+"\{0,1\}\([^";]*\)"\{0,1\};\{0,1\}.*/\2/p' "$v" | head -1)
         ah=$(handler_of "$ad")
@@ -226,6 +251,7 @@ if [ "$MODE" = dry ]; then
     out "Would change $changes director$( [ "$changes" = 1 ] && echo y || echo ies) and $pools pool$( [ "$pools" = 1 ] || echo s); $skipped left alone."
     [ "${#RELOAD[@]}" -gt 0 ] && out "Would reload: ${!RELOAD[*]}"
     out "Run with --apply to make the changes."
+    [ -n "${HARDEN_PRECHECK:-}" ] && [ $((changes + pools)) -gt 0 ] && exit 3
     exit 0
 fi
 

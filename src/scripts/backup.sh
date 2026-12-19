@@ -10,7 +10,7 @@ shift 2>/dev/null
 
 if [ "${USER}" == "" ]; then
    echo "Usage: $(basename $0) user [-w] [-m] [-d] [--stage-only DIR] [--db-max-mb N]"
-   echo "                    [--scope nightly|manual] [--no-excludes]"
+   echo "                    [--scope nightly|manual] [--no-excludes] [--archive FILE]"
    echo "  -w website (files w/o mail, config, ssl, cron, meta, DNS zone)"
    echo "  -m email   (mail folder, exim/dovecot settings, email DNS records)"
    echo "  -d databases     (-f legacy alias for -w -m)"
@@ -24,6 +24,9 @@ if [ "${USER}" == "" ]; then
    echo "  --no-excludes     ignore the exclusion rules and .nobackup markers - a full"
    echo "                    copy; filesystems mounted in the home directory are still"
    echo "                    skipped unless that is switched off on the Exclusions tab"
+   echo "  --archive FILE    write the archive there (root only, mode 0600, the staging"
+   echo "                    tree beside it) instead of ~/backup/backup_<user>_<date>.tar.gz;"
+   echo "                    exits 1 when it could not be made - reqad backup create --local"
    exit 0
 fi
 
@@ -44,6 +47,7 @@ STAGE_ONLY=''
 DB_MAX_MB=0
 SCOPE=manual
 NO_EXCLUDES=''
+ARCHIVE_TO=''
 while [ $# -gt 0 ]; do
 	case "${1}" in
 		-w) INCLUDE_WEB=1 ;;
@@ -54,6 +58,7 @@ while [ $# -gt 0 ]; do
 		--db-max-mb)  DB_MAX_MB="${2}"; shift ;;
 		--scope)      SCOPE="${2}"; shift ;;
 		--no-excludes) NO_EXCLUDES='--no-excludes' ;;
+		--archive)    ARCHIVE_TO="${2}"; shift ;;
 	esac
 	shift
 done
@@ -98,6 +103,13 @@ if [ -n "${STAGE_ONLY}" ]; then
 	# caller owns the directory and the cleanup (backup_remote.sh streams from it)
 	mkdir -p "${STAGE_ONLY}"
 	BUILD="${STAGE_ONLY}"
+elif [ -n "${ARCHIVE_TO}" ]; then
+	# the caller (reqad backup create --local) checked the folder; the staging
+	# tree holds password hashes and dumps, so it is root's alone like the archive
+	[ "$(id -u)" -eq 0 ] || { echo "--archive needs root"; exit 1; }
+	[ -e "${ARCHIVE_TO}" ] && { echo "${ARCHIVE_TO} already exists"; exit 1; }
+	BUILD=$(umask 077; mktemp -d "$(dirname "${ARCHIVE_TO}")/.build_${USER}_${DATE}.XXXXXX") \
+		|| { echo "cannot make a staging folder in $(dirname "${ARCHIVE_TO}")"; exit 1; }
 else
 	mkdir -p ~/backup/
 	BUILD=$(mktemp -d ~/backup/.build_${USER}_${DATE}.XXXXXX)
@@ -145,7 +157,7 @@ if [ ${INCLUDE_DB} -eq 1 ]; then
 	OWNED_BY_OTHERS=" $(${SQLITE} "${DB_FILE}" "SELECT dbname FROM db_owners WHERE user<>'${USER}'" 2>/dev/null | xargs) "
 	ASSIGNED=''
 	for DB in $(${SQLITE} "${DB_FILE}" "SELECT dbname FROM db_owners WHERE user='${USER}'" 2>/dev/null); do
-		[[ "${DB}" =~ ^[A-Za-z0-9_]{1,64}$ ]] || continue
+		[[ "${DB}" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$ ]] || continue
 		[ -n "$(${MYSQL} -Ns -e "SHOW DATABASES LIKE '${DB//_/\\_}'")" ] && ASSIGNED="${ASSIGNED} ${DB}"
 	done
 	DBS=''
@@ -211,6 +223,8 @@ if [ ${INCLUDE_DB} -eq 1 ]; then
 		${MYSQL} -Ns -e "SELECT DISTINCT User, Host FROM mysql.db WHERE Db LIKE '${USER}\_%' OR Db IN (${DB_IN})" | \
 		while IFS=$'\t' read -r GU GH; do
 			[ "${GU}" == "" ] && continue
+			# the panel's own short-lived logins (account panel phpMyAdmin, imports)
+			case "${GU}" in rqpma-*|rqimp-*) continue ;; esac
 			echo "-- ${GU}@${GH}" >> "${ROOT}/databases/_grants.sql"
 			${MYSQL} -Ns -e "SHOW CREATE USER '${GU}'@'${GH}'" 2>/dev/null | \
 				sed 's/^CREATE USER /CREATE USER IF NOT EXISTS /; s/$/;/' >> "${ROOT}/databases/_grants.sql"
@@ -281,6 +295,16 @@ if [ ${INCLUDE_WEB} -eq 1 ]; then
 		sudo cp -p "/var/spool/cron/${USER}" "${ROOT}/cron/crontab"
 	fi
 
+	# ---- password protected directories -------------------------------------
+	# One root-owned file per protected folder (app/functions/protect.php): the
+	# folder, the name its prompt shows and the users' password hashes.
+	# restore.sh hands them to `reqad protect import`.
+	if sudo test -d "/var/lib/reqad/protect/${USER}"; then
+		mkdir -p "${ROOT}/protect"
+		sudo find "/var/lib/reqad/protect/${USER}" -maxdepth 1 -type f -name '[0-9a-f]*' -exec cp -p {} "${ROOT}/protect/" \;
+		rmdir "${ROOT}/protect" 2>/dev/null   # none: no folder in the backup
+	fi
+
 	# ---- meta: identity + panel row needed to recreate the account on restore --
 	# (the homedir + dovecot lines hardcode the original uid/gid, so restore must
 	#  recreate the user with the same ids and the same password hash)
@@ -293,6 +317,13 @@ if [ ${INCLUDE_WEB} -eq 1 ]; then
 	# them (the server-wide '*' rules belong to the server, not the account)
 	${SQLITE} "${DB_FILE}" "SELECT 'INSERT OR IGNORE INTO backup_excludes (user,kind,pattern,scope,note,created) VALUES ('||quote(user)||','||quote(kind)||','||quote(pattern)||','||quote(scope)||','||quote(note)||','||created||');' FROM backup_excludes WHERE user='${USER}'" > "${ROOT}/meta/backup_excludes.sql" 2>/dev/null
 	[ -s "${ROOT}/meta/backup_excludes.sql" ] || rm -f "${ROOT}/meta/backup_excludes.sql"
+	# the app installer's list of the account's apps (Joomla, Drupal, Nextcloud):
+	# their files and databases are in the backup anyway; restore.sh hands the
+	# list to `reqad installer import`, so they keep their updates
+	if [ -x "${REQAD}/bin/reqad" ]; then
+		sudo "${REQAD}/bin/reqad" installer export "${USER}" > "${ROOT}/meta/app_installs.json" 2>/dev/null
+		grep -q '"app"' "${ROOT}/meta/app_installs.json" 2>/dev/null || rm -f "${ROOT}/meta/app_installs.json"
+	fi
 
 	# ---- full DNS zone dump ----------------------------------------------
 	dump_dns "${ROOT}/dns/zone.json"
@@ -349,6 +380,11 @@ backup_mail_domain() {   # $1 = domain  $2 = output folder
 	# than the artefact lets restore pick whichever backend the target machine
 	# actually runs — see autoresponder_backend() in modules/functions.php.
 	${SQLITE} "${DB_FILE}" "SELECT 'INSERT OR IGNORE INTO autoresponders (user,domain,subject,message,date_from,date_to,created_at) VALUES ('||quote(user)||','||quote(domain)||','||quote(subject)||','||quote(message)||','||quote(date_from)||','||quote(date_to)||','||quote(created_at)||');' FROM autoresponders WHERE domain='${D}'" > "${OUT}/autoresponders.sql" 2>/dev/null
+	# The formatted message (db 1057) as a separate UPDATE, for the row with the
+	# same text only: a server without the column still restores the text.
+	if [ "$(${SQLITE} "${DB_FILE}" "SELECT COUNT(*) FROM pragma_table_info('autoresponders') WHERE name='html'" 2>/dev/null)" = "1" ]; then
+		${SQLITE} "${DB_FILE}" "SELECT 'UPDATE autoresponders SET html='||quote(html)||' WHERE user='||quote(user)||' AND domain='||quote(domain)||' AND message='||quote(message)||';' FROM autoresponders WHERE domain='${D}' AND html<>''" >> "${OUT}/autoresponders.sql" 2>/dev/null
+	fi
 	[ -s "${OUT}/autoresponders.sql" ] || rm -f "${OUT}/autoresponders.sql"
 }
 
@@ -358,6 +394,21 @@ if [ ${INCLUDE_MAIL} -eq 1 ]; then
 		echo "${MD}" | grep -qE '^[a-z0-9.-]+$' || continue
 		backup_mail_domain "${MD}" "${ROOT}/email/domains/${MD}"
 	done
+
+	# ---- mailing lists ------------------------------------------------------
+	# The lists of the account's mail domains as one tar made by the list
+	# engine (settings, members, sender lists, held messages, archive);
+	# restore.sh hands it to `reqad mailing-list import`. Written through
+	# standard output so the file is this user's, like the rest of the tree.
+	if [ -x "${REQAD}/bin/reqad" ] && sudo test -f /var/lib/reqad/mailing-lists/lists.db; then
+		if sudo "${REQAD}/bin/reqad" mailing-list export "${USER}" > "${ROOT}/email/mailing-lists.tar" 2>"${BUILD}/.ml-export.err"; then
+			[ -s "${ROOT}/email/mailing-lists.tar" ] && echo "mailing lists: $(cat "${BUILD}/.ml-export.err")"
+		else
+			echo "Warning: the mailing lists were not backed up: $(cat "${BUILD}/.ml-export.err")"
+		fi
+		[ -s "${ROOT}/email/mailing-lists.tar" ] || rm -f "${ROOT}/email/mailing-lists.tar"
+		rm -f "${BUILD}/.ml-export.err"
+	fi
 
 	# ---- email DNS records (MX / SPF / DKIM / DMARC) ----------------------
 	dump_dns "${ROOT}/dns/dns-email.json" --email-only
@@ -445,6 +496,28 @@ fi
 # Create the archive — a SINGLE root folder 'backup-<user>/'
 # ===========================================================================
 ARCHIVE=~/backup/backup_${USER}_${DATE}.tar.gz
+[ -n "${ARCHIVE_TO}" ] && ARCHIVE="${ARCHIVE_TO}"
+# tar writes a .part file, renamed only when tar did not fail: a full disk or a
+# read error must not leave a half archive under the name restores look for.
+# tar exit 1 = a file changed while it was read (normal on a live server).
+ARCHIVE_PART="$(dirname "${ARCHIVE}")/.$(basename "${ARCHIVE}").part"
+ARCHIVE_RC=0
+finish_archive() {   # $1 = tar's exit code
+	if [ "$1" -gt 1 ]; then
+		sudo rm -f "${ARCHIVE_PART}"
+		echo "FAILED: tar exit $1, no archive was written"
+		ARCHIVE_RC=1
+		return
+	fi
+	if [ -n "${ARCHIVE_TO}" ]; then
+		chmod 600 "${ARCHIVE_PART}"
+	else
+		sudo chown reqad:reqad "${ARCHIVE_PART}"
+	fi
+	mv -f "${ARCHIVE_PART}" "${ARCHIVE}"
+	echo "Done!"
+	echo "Archive: ${ARCHIVE}"
+}
 if [ ${INCLUDE_HOME} -eq 1 ]; then
 	echo -e "\n${WHITE}──────────────────────────────────────────────────────────────${NC}"
 	echo -e "${WHITE}Backup homedir files${NC}"
@@ -474,18 +547,17 @@ if [ ${INCLUDE_HOME} -eq 1 ]; then
 		HOMESRC=( -C /home "${USER}/mail" )
 	fi
 
-	sudo tar czf "${ARCHIVE}" "${EXCLUDES[@]}" "${TRANSFORMS[@]}" \
+	( umask 077; sudo tar czf "${ARCHIVE_PART}" "${EXCLUDES[@]}" "${TRANSFORMS[@]}" \
 		-C "${BUILD}" "backup-${USER}" \
-		"${HOMESRC[@]}"
-	sudo chown reqad:reqad "${ARCHIVE}"
-	echo "Done!"
+		"${HOMESRC[@]}" )
+	finish_archive $?
 else
 	# no homedir (e.g. databases-only) — archive just the staged tree
 	echo -n "Creating archive $(basename ${ARCHIVE}) "
-	sudo tar czf "${ARCHIVE}" -C "${BUILD}" "backup-${USER}"
-	sudo chown reqad:reqad "${ARCHIVE}"
-	echo "Done!"
+	( umask 077; sudo tar czf "${ARCHIVE_PART}" -C "${BUILD}" "backup-${USER}" )
+	finish_archive $?
 fi
 
 # cleanup (staging tree contains root-owned files from sudo cp)
 sudo rm -rf "${BUILD}"
+exit ${ARCHIVE_RC}

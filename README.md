@@ -1,6 +1,6 @@
 <img src="src/public_html/images/reqad.svg" width="200" alt="Reqad logo" />
 
-# Reqad - open-source hosting control panel
+# Reqad - open-source hosting control panel for Rocky Linux and AlmaLinux
 
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-EL%208%20%C2%B7%209-2ea043)](https://www.reqad.com/)

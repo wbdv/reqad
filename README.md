@@ -214,6 +214,10 @@ Pick **Start installation** and it sets up the web stack, MariaDB, SSL and - if 
 for it - the mail stack. A log of the run is kept at
 `/var/tmp/reqad-install/install_reqad.log`.
 
+If the installation finishes but `https://your-server:2087/` does not open, your provider
+may filter the port in a firewall of its own (the UpCloud free trial does, for example):
+see [the provider's firewall](https://www.reqad.com/docs/installation#provider-firewall).
+
 ### Unattended
 
 Pass any option and the UI is skipped, using the defaults for anything you leave out:

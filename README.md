@@ -56,10 +56,7 @@ Each WordPress site gets its own management page:
 - **Install and discover** - one-click install with the database created automatically.
   A rescan finds existing installs, including ones in subfolders.
 - **One-click login** - opens wp-admin straight from the panel.
-- **Updates** - core, plugins and themes, with a database export before each update, and
-  optional automatic updates that roll back plugins and themes when the home page breaks.
-- **Staging** - clone a site to a staging copy, then push code and chosen settings back
-  to the live site.
+- **Updates** - core, plugins and themes, with a database export before each update.
 - **Performance** - nginx page cache, a real system cron in place of WP-Cron, a
   search-engine indexing switch, and a maintenance mode that returns HTTP 503 so search
   engines come back later.
@@ -261,8 +258,9 @@ there is nothing to reinstall or move. It is a subscription per server and is no
 of this repository.
 
 - **Account Panel** (port 2083) - a control panel for each customer: WordPress Toolkit
-  with staging, email, files, databases, domains and SSL, backups, metrics and an
-  optional AI assistant that asks before every change
+  with staging copies you can push back to the live site and automatic updates that roll
+  back plugins and themes when the home page breaks, email, files, databases, domains and
+  SSL, backups, metrics and an optional AI assistant that asks before every change
 - **Webmail Home** (port 2096) - mailbox owners set their own password, forwarding,
   autoresponder and filters
 - **Hosting Pro** - hosting packages with limits, disk and mailbox quotas, monthly

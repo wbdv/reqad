@@ -115,7 +115,9 @@ cache when content changes and adds a purge button, a cache warmer and a self-te
   line (API and MCP are off by default)
 - **Two-factor authentication and passkeys** for the panel
 - **Migration:** a transfer wizard for accounts on a cPanel® / WHM® server, transfers
-  from another Reqad server, and a copy of server settings to a new server
+  from another Reqad server, and a copy of server settings to a new server. The transfer
+  wizard is off by default: see [Migrate from cPanel](https://www.reqad.com/migrate-from-cpanel)
+  for how to turn it on.
 
 ## Security design
 

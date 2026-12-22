@@ -49,7 +49,7 @@ mailboxes or databases. Some of it is off by default and is turned on in the pan
 
 ### WordPress toolkit
 
-![Reqad WordPress toolkit](https://reqad.com/screenshots/screenshot_reqad_wptoolkit.png)
+![Reqad WordPress toolkit](wp-toolkit.jpg)
 
 Each WordPress site gets its own management page:
 

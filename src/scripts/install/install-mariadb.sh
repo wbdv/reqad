@@ -1,8 +1,10 @@
 #!/bin/bash
 
-VERSION='0.1.0 - Dec 19, 2026'
+VERSION='0.2.0 - Dec 21, 2026'
 
-MARIADB_VERSION='10.6'
+# 10.11 LTS (supported until 2028-02-16); 10.6 ended 2026-07-06. Older servers
+# move up with scripts/update/upgrade_mariadb.sh.
+MARIADB_VERSION='10.11'
 PHPMYADMIN_VERSION='5.2.3'
 
 WHITE='\033[1;37m'

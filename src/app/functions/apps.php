@@ -315,7 +315,7 @@ function nginx_fpm_root($php) {
         deny all;
     }
 '.($handler !== '' ? "\n".conf_indent($handler, '    ')."\n" : '').'
-    location ~* \.(js|css|png|jpg|jpeg|gif|ico|woff2)$ {
+    location ~* \.(js|css|png|jpg|jpeg|gif|ico|woff2|woff|webp|avif|svg)$ {
         expires max;
         log_not_found off;
     }

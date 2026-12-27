@@ -76,6 +76,37 @@ function account_contact($user) {
 	return $p ? (string)$p['email'] : '';
 }
 
+/* The main domain of $user as people read it ('' = none): one contact
+   address often gets the messages of several accounts, so every message
+   names the account by its domain as well as its user name. */
+function account_notify_domain($user) {
+	global $db;
+	$a = $db && function_exists('account_get') ? account_get($db, (string)$user) : null;
+	$domain = $a ? strtolower(trim((string)$a['domain'])) : '';
+	if ($domain !== '' && strpos($domain, 'xn--') !== false && function_exists('idn_to_utf8')) {
+		$u = idn_to_utf8($domain, 0, INTL_IDNA_VARIANT_UTS46);
+		if (is_string($u) && $u !== '')
+			$domain = $u;
+	}
+	return $domain;
+}
+
+/* "recreation.ro (recreat)", or the user name alone when it has no domain */
+function account_notify_label($user) {
+	$domain = account_notify_domain($user);
+	return $domain !== '' && $domain !== (string)$user ? $domain.' ('.$user.')' : (string)$user;
+}
+
+/* $subject with the account in it: "<subject> - <domain> (<user>)"; only
+   " (<user>)" when the subject names the main domain already (an update of
+   that site). */
+function account_notify_subject($subject, $user) {
+	$domain = account_notify_domain($user);
+	if ($domain !== '' && preg_match('/(^|[^a-z0-9.-])'.preg_quote($domain, '/').'($|[^a-z0-9-])/iu', $subject))
+		return $subject.' ('.$user.')';
+	return $subject.' - '.account_notify_label($user);
+}
+
 /* Can this server send mail at all */
 function account_notify_can_send() {
 	return function_exists('smtp_configured') && smtp_configured();
@@ -339,8 +370,8 @@ function account_contact_tell_old($user, $old, $new) {
 	$b = account_notify_brand($user);
 	$f = auth_mail_facts();
 	$what = $new !== '' ? 'was changed to '.auth_mask_email($new) : 'was removed';
-	$title = 'Your contact address '.($new !== '' ? 'was changed' : 'was removed');
-	$detail = 'The contact address of the hosting account '.$user.' '.$what.', from '.$f['Browser'].' at '.($f['IP address'] ?: 'an unknown address').', '.$f['Time']
+	$title = account_notify_subject('Your contact address '.($new !== '' ? 'was changed' : 'was removed'), $user);
+	$detail = 'The contact address of the hosting account '.account_notify_label($user).' '.$what.', from '.$f['Browser'].' at '.($f['IP address'] ?: 'an unknown address').', '.$f['Time']
 	        .'. Messages about the account no longer come here. If this was not you, someone knows your password: ask your hosting provider to set a new one right away.';
 	$html = mail_html_layout($title, '<p style="margin:0;font-size:15px;color:#232e3c;">'.htmlspecialchars($detail).'</p>'
 		.($b['panel'] !== '' ? '<p style="margin:24px 0 0;"><a href="'.htmlspecialchars($b['panel']).'" style="display:inline-block;background:#2a6099;color:#ffffff;text-decoration:none;padding:10px 18px;border-radius:4px;font-size:14px;">Open your hosting panel</a></p>' : ''),
@@ -421,8 +452,12 @@ function account_notify_send($user, $kind, $subject, array $rows, array $keys = 
 		$body .= '<p style="margin:24px 0 0;"><a href="'.htmlspecialchars($b['panel']).'" style="display:inline-block;background:#2a6099;color:#ffffff;text-decoration:none;padding:10px 18px;border-radius:4px;font-size:14px;">Open your hosting panel</a></p>';
 		$text .= 'Your hosting panel: '.$b['panel']."\n";
 	}
-	$text .= "\nYou get this because ".$to." is the contact address of the hosting account ".$user.". Choose which messages you get on the Profile page of your hosting panel.";
-	$err = send_mail($to, $subject, mail_html_layout($subject, $body, $b + array('account' => $user, 'to' => $to)), $text, '', $b['name']);
+	/* the account in the subject, the heading and the footer: one address
+	   often gets the messages of several accounts */
+	$label = account_notify_label($user);
+	$subject = account_notify_subject($subject, $user);
+	$text .= "\nYou get this because ".$to." is the contact address of the hosting account ".$label.". Choose which messages you get on the Profile page of your hosting panel.";
+	$err = send_mail($to, $subject, mail_html_layout($subject, $body, $b + array('account' => $label, 'to' => $to)), $text, '', $b['name']);
 	if ($err !== '') {
 		error_log("reqad notify: could not mail $to ($user): $err");
 		return $err;

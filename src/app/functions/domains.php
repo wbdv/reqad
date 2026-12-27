@@ -365,6 +365,8 @@ function domain_cert($domain) {
 	$cert = array('issuer' => $self ? '' : (string)($c['issuer']['O'] ?? ($c['issuer']['CN'] ?? '')), 'until' => $until,
 	              'expired' => $until < time(), 'self_signed' => $self,
 	              'lets_encrypt' => strpos((string)$c['_file'], '/etc/letsencrypt/') === 0, 'names' => $names);
+	if (!$cert['lets_encrypt'] && isset(ssl_keep_list()[strtolower($domain)]))
+		$cert['keep'] = true;	// marked: not ours to replace
 	/* how it renews (app/functions/ssl_renew.php): certbot | auto | manual | '' */
 	$cert['renew'] = ssl_renew_kind($cert);
 	$cert['renew_at'] = ssl_renew_at($cert, $cert['renew']);

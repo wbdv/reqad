@@ -1,6 +1,6 @@
 #!/bin/bash
 
-VERSION='0.0.4 - Nov 09, 2026'
+VERSION='0.0.5 - Dec 20, 2026'
 
 WHITE='\033[1;37m'
 RED='\033[0;31m'
@@ -40,7 +40,7 @@ if [ "$(systemctl is-active monit)" == "inactive" ]; then
 fi
 
 if [ "$(systemctl is-active monit)" == "inactive" ]; then
-    echo -n "Installing monit                  "
+    echo -n "Installing monit                    "
         (
                 dnf -y install monit
                 cat /usr/local/reqad/scripts/install/config/monit.txt > /etc/monit.d/custom

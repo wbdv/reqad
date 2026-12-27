@@ -366,9 +366,10 @@
             </div>
           </div>
           <div class="modal-footer">
-            <a href="#" class="btn btn-link link-secondary" data-bs-dismiss="modal">
+            <a href="#" id="ssl-cancel" class="btn btn-link link-secondary" data-bs-dismiss="modal">
               Cancel
             </a>
+            <button type="button" id="ssl-close" class="btn btn-primary" data-bs-dismiss="modal" style="display:none">Close</button>
             <button id="submit-btn" class="btn btn-primary" type="submit"><svg xmlns="http://www.w3.org/2000/svg" class="icon" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"></path><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Update SSL</button>
           </div>
         </div>
@@ -656,6 +657,9 @@ jQuery(document).ready(function () {
 				if (cbStatus === 'running')
 					setTimeout(function () { if (!follows[$row.attr('data-domain')]) cbReloadRow($row.attr('data-domain')); }, 10000);
 			}
+			/* one certbot does not keep (your own, bought, copied by a transfer): Details without its settings */
+			else if ($.trim(certinfo[7] || '') === 'own')
+				$('<button type="button" class="btn btn-sm btn-white ssl-details" title="Issuer, names and renewal">Details</button>').appendTo('#excl_' + cn2);
 			/* add-ons add their buttons (filter ssl.page) */
 			$(document).trigger('reqad:ssl-row', [$row, $row.attr('data-domain'), cn2]);
 		}).fail(function () {
@@ -723,6 +727,7 @@ jQuery(document).ready(function () {
 		var domain = cb.domain;
 		certbotAsk(domain, 'details').done(function (r) {
 			if (cb.domain !== domain) return;
+			if (r && r.ok && r.data.own) return cbRenderOwn(r.data);
 			if (!r || !r.ok || !r.data.renewable) {
 				$('#cb-loading .spinner-border').hide();
 				$('#cb-loading .cb-load-text').text(r && r.error ? r.error : 'certbot does not keep this certificate.');
@@ -736,11 +741,55 @@ jQuery(document).ready(function () {
 			$('#cb-loading .cb-load-text').text('The certificate could not be read.');
 		});
 	}
+	function cbTile(k, v, badge, tone, sub) {
+		var $s = $('<div class="cb-tile-s">');
+		if (badge) $('<span class="badge border me-1">').addClass('bg-' + tone + '-lt').text(badge).appendTo($s);
+		$s.append(document.createTextNode(sub || ''));
+		$('<div class="cb-tile">').append($('<div class="cb-tile-k">').text(k)).append($('<div class="cb-tile-v">').text(v)).append($s).appendTo('#cb-sum');
+	}
+	function cbTileUntil(d) {
+		var now = Date.now() / 1000;
+		if (d.until && d.until < now)
+			cbTile('Expired on', d.until_when, 'Expired', 'red', cbPlural(Math.floor((now - d.until) / 86400), 'day') + ' ago');
+		else if (d.until) {
+			var left = Math.floor((d.until - now) / 86400);
+			cbTile('Expires on', d.until_when, left <= 30 ? 'Expires soon' : 'Valid', left <= 30 ? 'yellow' : 'green', cbPlural(left, 'day') + ' left');
+		} else
+			cbTile('Expires on', '?', '', '', '');
+		cbTile('Issued on', d.from_when || '?', '', '', d.issuer || '');
+	}
+	function cbCovers(names) {
+		var $cov = $('#cb-covers').empty();
+		names.forEach(function (n) { $('<span class="badge border bg-blue-lt me-1 mb-1">').text(n).appendTo($cov); });
+		return $cov;
+	}
+	/* a certificate certbot does not renew: what it is and who renews it; Replace opens Add or replace */
+	function cbRenderOwn(d) {
+		cb.d = d;
+		cb.own = true;
+		$('#cb-loading, #cb-failed, #cb-settings').hide();
+		$('#cb-body').show();
+		$('#cb-sum').empty();
+		cbTileUntil(d);
+		if (d.kind === 'auto')
+			cbTile('Renewal', "Let's Encrypt", '', '', 'replaces it from ' + d.renew_days + ' days before it expires');
+		else if (d.kind === 'certbot')
+			cbTile('Renewal', 'Not set up', '', '', 'certbot has no renewal settings for it');
+		else
+			cbTile('Renewal', 'By you', '', '', 'Reqad does not renew it');
+		var $cov = cbCovers(d.names);
+		$('<div class="text-muted small mt-1">').text('File: ' + d.file).appendTo($cov);
+		var w = (d.warnings || []).slice();
+		if (d.tried) w.unshift("Getting a Let's Encrypt certificate failed on " + d.tried.when + ': ' + d.tried.e);
+		var $w = $('#cb-warn').empty().toggle(w.length > 0);
+		w.forEach(function (t) { $('<div>').text(t).appendTo($w); });
+		$('#cb-go').text('Replace').attr('title', "Install the next one, or get a Let's Encrypt certificate").prop('disabled', false);
+	}
 	function cbRender(d) {
 		cb.d = d;
 		$('#cb-loading').hide();
-		$('#cb-body').show();
-		var last = d.last, run = d.run, now = Date.now() / 1000;
+		$('#cb-body, #cb-settings').show();
+		var last = d.last, run = d.run;
 
 		/* the last attempt failed and no certificate came since */
 		$('#cb-failed, #cb-warn').hide();
@@ -756,28 +805,14 @@ jQuery(document).ready(function () {
 		}
 
 		/* summary: expires, issued, last renewal (a badge says the state), then the names */
-		var $sum = $('#cb-sum').empty();
-		var tile = function (k, v, badge, tone, sub) {
-			var $s = $('<div class="cb-tile-s">');
-			if (badge) $('<span class="badge border me-1">').addClass('bg-' + tone + '-lt').text(badge).appendTo($s);
-			$s.append(document.createTextNode(sub || ''));
-			$('<div class="cb-tile">').append($('<div class="cb-tile-k">').text(k)).append($('<div class="cb-tile-v">').text(v)).append($s).appendTo($sum);
-		};
-		if (d.until && d.until < now)
-			tile('Expired on', d.until_when, 'Expired', 'red', cbPlural(Math.floor((now - d.until) / 86400), 'day') + ' ago');
-		else if (d.until) {
-			var left = Math.floor((d.until - now) / 86400);
-			tile('Expires on', d.until_when, left <= 30 ? 'Expires soon' : 'Valid', left <= 30 ? 'yellow' : 'green', cbPlural(left, 'day') + ' left');
-		} else
-			tile('Expires on', '?', '', '', '');
-		tile('Issued on', d.from_when || '?', '', '', d.issuer || '');
+		$('#cb-sum').empty();
+		cbTileUntil(d);
 		if (last)
-			tile('Last renewal', last.when, last.result === 'renewed' ? 'Renewed' : 'Failed', last.result === 'renewed' ? 'green' : 'red',
+			cbTile('Last renewal', last.when, last.result === 'renewed' ? 'Renewed' : 'Failed', last.result === 'renewed' ? 'green' : 'red',
 			     last.by === 'hand' ? 'by hand' : 'automatic');
 		else
-			tile('Last renewal', 'Not yet', '', '', 'automatic, from 30 days before it expires');
-		var $cov = $('#cb-covers').empty();
-		d.names.forEach(function (n) { $('<span class="badge border bg-blue-lt me-1 mb-1">').text(n).appendTo($cov); });
+			cbTile('Last renewal', 'Not yet', '', '', 'automatic, from 30 days before it expires');
+		var $cov = cbCovers(d.names);
 		if (d.lineage !== d.domain) $('<div class="text-muted small mt-1">').text('certbot name: ' + d.lineage).appendTo($cov);
 
 		/* the authenticator */
@@ -980,6 +1015,12 @@ jQuery(document).ready(function () {
 	$('#cb-add').on('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); cbAdd(this.value); } });
 	$('#cb-add-wild').on('click', function (e) { e.preventDefault(); cbAdd('*'); });
 	$('#cb-go').on('click', function () {
+		if (cb.own) {
+			var own = cb.domain, el = document.getElementById('modal-certbot');
+			$(el).one('hidden.bs.modal', function () { sslReplace(own); });
+			bootstrap.Modal.getOrCreateInstance(el).hide();
+			return;
+		}
 		var domain = cb.domain, ch = cbChanged();
 		$(this).prop('disabled', true);
 		var req = ch ? certbotAsk(domain, 'save', { method: cb.method, names: cbNamesOn() })
@@ -1064,18 +1105,28 @@ jQuery(document).ready(function () {
 
 	$(document).on('click', '.ssl-replace', function (e) {
 		e.preventDefault();
-		var domain = $(this).closest('tr').attr('data-domain');
+		sslReplace($(this).closest('tr').attr('data-domain'));
+	});
+	function sslReplace(domain) {
 		if (!$('#domain option').filter(function () { return this.value === domain; }).length)
 			$('<option>').val(domain).text(domain).appendTo('#domain');
 		$('#existing, #replace, #certerror, #le-check, #le-method, #le-run').hide();
 		bootstrap.Modal.getOrCreateInstance(document.getElementById('modal-add-ssl')).show();
 		$('#domain').val(domain).trigger('change');
-	});
+	}
 
 	/* Let's Encrypt checks the domain through this server (it must point here),
 	   or through a TXT record at the DNS provider (DNS-01: certbot-new in the
 	   background, its output followed here) */
-	var leOk = null, leSeq = 0, leFor = '', lePlan = null, leRun = '', leLocked = $();
+	var leOk = null, leSeq = 0, leFor = '', lePlan = null, leRun = '', leLocked = $(), leDone = false;
+	/* once certbot installed the certificate there is nothing left to submit: only Close */
+	function leFooter(done) {
+		leDone = !!done;
+		$('#ssl-cancel, #submit-btn').toggle(!leDone);
+		$('#ssl-close').toggle(leDone);
+	}
+	$('#modal-add-ssl').on('show.bs.modal', function (e) { if (e.target === this) leFooter(false); });
+	$('input[name=ssltype]').on('change', function () { if (leDone) leFooter(false); });
 	var leDnsLabel = <?=json_encode($le_dns_label);?>;
 	function leMethod() { return $('input[name=le-method]:checked').val() === 'dns' ? 'dns' : 'http'; }
 	function leSubmit() {
@@ -1164,6 +1215,7 @@ jQuery(document).ready(function () {
 		leEnsure();
 	});
 	$('input[name=le-method]').on('change', function () {
+		leFooter(false);
 		$('#le-run').hide();
 		leCheck();
 	});
@@ -1237,6 +1289,7 @@ jQuery(document).ready(function () {
 					if (ok) {	// done: the row now shows the new certificate and its Details
 						leOk = false;
 						leFor = '';
+						leFooter(true);
 					}
 					leSubmit();
 					cbReloadRow(domain);
@@ -1250,6 +1303,7 @@ jQuery(document).ready(function () {
 	$("#domain").on("change", function(value) {
 		var domain = $(this).val();
 		leOk = null; leSeq++; leFor = ''; lePlan = null;
+		leFooter(false);
 		if (leRun) { leRun = ''; leUnlock(); }	// certbot goes on in the background; the row shows the outcome
 		$('#le-check, #le-run').hide();
 		$('#submit-btn').prop('disabled', false);
@@ -1349,9 +1403,9 @@ jQuery(document).ready(function () {
 		} else if(newcert.substr(0,27) != '-----BEGIN CERTIFICATE-----') {
 			$("#certerror").show();
 			$('#certerrormsg').html('Certificate should start with -----BEGIN CERTIFICATE-----');
-		} else if(privkey.substr(0,27) != '-----BEGIN PRIVATE KEY-----' && privkey.substr(0,31) !='-----BEGIN RSA PRIVATE KEY-----') {
+		} else if(!/-----BEGIN (RSA |EC )?PRIVATE KEY-----/.test(privkey)) {
 			$("#certerror").show();
-			$('#certerrormsg').html('Private key should start with -----BEGIN PRIVATE KEY-----');
+			$('#certerrormsg').html('Private key should be in PEM form, without a passphrase (-----BEGIN PRIVATE KEY-----)');
 		} else {
 			jQuery.ajax({
 				method: "POST",

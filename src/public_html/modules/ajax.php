@@ -743,13 +743,12 @@
 				if(in_array($user, $emails)) {
 					echo "User $user@$domain already exists in /etc/exim/domains/".$domain;
 				} else {
-					$emails = trim(shell_exec('sudo cat /etc/dovecot/users | awk -F\':\' {\'print $1\'}'));
-                    if($emails!='') {
-                        $emails = explode("\n", $emails);
-                        if(count($emails)>0 && in_array($email, $emails)) {
-                            echo "User $user@$domain already exists in /etc/dovecot/users";
-                        }
-                    }
+					/* $email was never set here, so this check never matched */
+					if (in_array(strtolower($user.'@'.$domain), mailbox_list(true), true)) {
+						echo "User $user@$domain already exists in /etc/dovecot/users";
+					} else if (function_exists('mailing_list_claims') && ($l = mailing_list_claims($user.'@'.$domain)) !== '') {
+						echo "$user@$domain is an address of the mailing list $l.";
+					}
 				}
 			}
 		}
@@ -761,15 +760,21 @@
         $domain  = trim($_POST["domain"]);
         $forward = trim($_POST["forward"]);
         $pipe 	 = trim($_POST["pipe"]);
-		if(is_file("/etc/exim/forwards/".$domain)) {
-			$existing_forwards = explode("\n", shell_exec("sudo awk -F: {'print $1'} /etc/exim/forwards/".$domain));
-			if(in_array($user, $existing_forwards))
-				echo "Error: User $user already has an forward, please edit existing one instead of adding a new one.";
-		}
-		if(!valid_forward_list($forward) && $forward!='') {
-            echo "Error: Forwarder should contain at least one email address.";
-		} else if($pipe!='' && !is_executable($pipe)) {
-            echo "Error: Pipe should point to an executable file.";
+		/* the same checks as forwarder_create() (app/functions/emails.php); the
+		   domain is checked before anything uses it */
+		$email = strtolower($user.'@'.$domain);
+		if (!valid_email_user($user) || !valid_domain($domain)) {
+			echo "Error: The address must look like name@example.com.";
+		} else if (forwarder_get($email)) {
+			echo "Error: $email already forwards. Change that forwarder instead.";
+		} else if (function_exists('mailing_list_claims') && ($l = mailing_list_claims($email)) !== '') {
+			echo "Error: $email is an address of the mailing list $l.";
+		} else if ($forward != '' && ($e = forwarder_targets($forward)[1]) !== '') {
+			echo "Error: Forwarder: $e";
+		} else if ($pipe != '' && ($e = forwarder_pipe_check($pipe)) !== '') {
+			echo "Error: Pipe: $e";
+		} else if ($forward == '' && $pipe == '') {
+			echo "Error: Forwarder: Give at least one address to forward to, or a pipe.";
 		}
 		exit;
 	}
@@ -792,67 +797,12 @@
 		exit;
 	}
 
-	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-ssl' && isset($_POST["domain"]) && isset($_POST["newcert"]) && isset($_POST["privkey"]) ) {
-        $domain = trim($_POST["domain"]);
-        $newcert = trim($_POST["newcert"]);
-        $privkey = trim($_POST["privkey"]);
-
-		$x1 = trim(shell_with_stdin("openssl x509 -in /dev/stdin -noout -modulus 2>/dev/null", $newcert));
-		$x2 = trim(shell_with_stdin("openssl rsa -in /dev/stdin -noout -modulus 2>/dev/null", $privkey));
-		/* Both empty means openssl rejected the input, not that they match. */
-		if($x1=='' || $x2=='') {
-			echo "Error: Could not read the certificate or the private key.";
-		} else if($x1!=$x2) {
-			echo "Error: Private key and certificate don't match.";
-		}
-		exit;
-	}
-
+	/* Add or replace > Use your own: the certificate, then with its private key
+	   (nothing printed = it can be installed) */
 	if(isset($_POST["action"]) && $_POST["action"] == 'ajax-ssl' && isset($_POST["domain"]) && isset($_POST["newcert"])) {
-        $domain = trim($_POST["domain"]);
-        $newcert = trim($_POST["newcert"]);
-		#echo $cert;
-		$x = trim(shell_with_stdin("openssl x509 -in /dev/stdin -noout -text 2>/dev/null | grep -E 'Issuer:|Not Before:|Not After :|Subject:|DNS:'", $newcert));
-
-		#echo 'Error: '.nl2br($x); exit;
-		
-		if($x=='') {
-			echo "Error: Cannot parse certificate.";
-			exit;
-		}
-
-		preg_match('/Issuer: C = ([A-Z]+)\, O = (.+)\, OU = (.+), CN = (.+)/', $x, $matches);
-		#print_r($matches);
-		preg_match('/Not After : (.+)/', $x, $matches);
-		#print_r($matches);
-		if(date('U', strtotime($matches[1]))-date('U') < 0) {
-			echo "Error: Certificate is expired!";
-			exit;
-		}
-		$dns = array();
-		if(preg_match('/DNS:(.+)$/', $x, $matches)==true) {
-			$x2 = explode('DNS:', $matches[1]);
-			foreach($x2 as $x3) {
-				$dns[] = str_replace(',', '', str_replace(' ', '', $x3));
-			}
-		} else if(preg_match('/CN = (.+),/', $x, $matches)==true) {
-			#echo 'Error: '.nl2br($matches[1]); exit;
-			$x2 = explode('CN = ', $matches[1]);
-			foreach($x2 as $x3) {
-				$dns[] = str_replace(',', '', str_replace(' ', '', $x3));
-			}
-			#echo 'Error: '.var_export($dns, true); exit;
-		} else {
-			echo 'Error: Certificate has no CN / DNS section.';
-			exit;
-		}
-
-		if(!in_array($domain, $dns)) {
-			echo 'Error: Certificate was issued for other domains: '.implode(', ', $dns);
-			exit;
-		}
-		#echo 'Error: '.nl2br($x);
-		#echo 'Error: #1 '.$matches[1].' #2 '.$matches[2].' #3 '.$matches[3];
+		$r = ssl_custom_check($_POST["domain"], $_POST["newcert"], isset($_POST["privkey"]) ? (string)$_POST["privkey"] : null);
+		if(!$r['ok'])
+			echo 'Error: '.htmlspecialchars($r['error']);
 		exit;
 	}
 
@@ -892,9 +842,14 @@
 					$sslcert['cert'] 	=  '-'; 
 					$sslcert['ca'] 	=  '<span class="badge border bg-orange-lt">self-signed certificate</span>';
 				} else {
-					$sslcert['cert'] 	=  substr($certinfo['issuer']['CN'], 0, 20);
-					$sslcert['ca'] 	=  $certinfo['issuer']['O'];
+					/* a CA of one's own may have only one of the two names */
+					$issuer = array_map(function($v) { return is_array($v) ? (string)reset($v) : (string)$v; }, $certinfo['issuer']);
+					$sslcert['cert'] 	=  mb_substr($issuer['CN'] ?? '-', 0, 20);
+					$sslcert['ca'] 	=  str_replace('|', '', h($issuer['O'] ?? ($issuer['CN'] ?? '-')));
 				}
+				/* the names in a certificate are its maker's text; | separates the answer's fields */
+				foreach(array('domains', 'cert') as $k)
+					$sslcert[$k] = str_replace('|', '', h($sslcert[$k]));
 				$sslcert['expire'] =  date('Y-m-d',$certinfo['validTo_time_t']);
 				$expdays = floor(($certinfo['validTo_time_t'] - strtotime('now')) / 86400)+1;
 				if($expdays>1)
@@ -906,7 +861,9 @@
 
 				/* certbot's lineage (the row's Details button) and how it is doing: running | failed | '' */
 				list($cb_name, $cb_status) = ssl_certbot_row($certinfo);
-				echo $sslcert['domains'].'|'.$sslcert['cert'].'|'.$sslcert['ca'].'|'.$sslcert['expire'].'|'.$expdays.'|'.$cb_name.'|'.$cb_status;
+				/* own: any other certificate that is not self-signed; Details without certbot's part */
+				$own = $cb_name === '' && !ssl_is_self_signed($certinfo) ? 'own' : '';
+				echo $sslcert['domains'].'|'.$sslcert['cert'].'|'.$sslcert['ca'].'|'.$sslcert['expire'].'|'.$expdays.'|'.$cb_name.'|'.$cb_status.'|'.$own;
             } else {
 				echo "Error: Domain name does not exists on this server.";
 			}
@@ -943,9 +900,13 @@
 					$sslcert['cert'] 	=  '-'; 
 					$sslcert['ca'] 	=  'self-signed certificate';
 				} else {
-					$sslcert['cert'] 	=  substr($certinfo['issuer']['CN'], 0, 20);
-					$sslcert['ca'] 	=  $certinfo['issuer']['O'];
+					$issuer = array_map(function($v) { return is_array($v) ? (string)reset($v) : (string)$v; }, $certinfo['issuer']);
+					$sslcert['cert'] 	=  h(mb_substr($issuer['CN'] ?? '-', 0, 20));
+					$sslcert['ca'] 	=  $issuer['O'] ?? ($issuer['CN'] ?? '-');
+					if($sslcert['ca'] != "Let's Encrypt")	// compared below
+						$sslcert['ca'] = h($sslcert['ca']);
 				}
+				$sslcert['domains'] = h($sslcert['domains']);
 				$sslcert['expire'] =  date('Y-m-d',$certinfo['validTo_time_t']);
 
 				#error_log(date("Y-m-d H:i:s").substr((string)microtime(), 1, 8)." ".var_export($sslcert,  true)."\n", 3, '../log/debug_log');
@@ -1044,6 +1005,11 @@
 				$o['run']['when'] = $fmt($o['run']['t'] ?? 0);
 			echo json_encode(result_ok('', $o), JSON_UNESCAPED_SLASHES);
 			exit;
+		}
+		if($op === 'details' && !$s['renewable'] && ($own = ssl_own_details($domain))['own']) {
+			$s = array_merge($s, $own);
+			if($s['tried'])
+				$s['tried']['when'] = $fmt($s['tried']['t'] ?? 0);
 		}
 		foreach(array('from', 'until') as $k)
 			if(!empty($s[$k]))

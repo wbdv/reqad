@@ -26,7 +26,7 @@ if($_POST["dns-provider"]=='cloudflare') {
 #		echo '<pre>'; print_r($cf); exit;
 		if(json_last_error() === JSON_ERROR_NONE) {
 			if($cf['success'] == 1)
-				$successmsg = 'DNS Settings saved. Clouldflare connection verified.';
+				$successmsg = 'DNS Settings saved. Cloudflare connection verified.';
 			else
 				$errmsg = 'Cloudflare error: '.$cf['errors']["0"]["message"].' ('.$cf['errors']["0"]["code"].')';
 		} else {

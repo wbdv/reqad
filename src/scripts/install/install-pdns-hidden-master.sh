@@ -72,7 +72,7 @@ pdns_conf_set "allow-axfr-ips" "$CPANEL_IP"
 
 (systemctl restart pdns) >> ./install_reqad.log 2>&1
 
-echo -n "PowerDNS hidden-master configuration  ";
+printf '%-36s' "PowerDNS hidden-master config"
 if systemctl is-active --quiet pdns; then
     echo -e "[ ${GREEN}OK${NC} ]"
     if [ "$PDNS_FRESH_INSTALL" == "1" ]; then
@@ -89,7 +89,7 @@ fi
 # Generate SSH keypair for cPanel DNS sync
 SSH_KEY="/usr/local/reqad/etc/cpanel_dns_rsa"
 
-echo -n "SSH keypair for cPanel DNS             "
+echo -n "SSH keypair for cPanel DNS          "
 if [ ! -f "$SSH_KEY" ]; then
     ssh-keygen -t rsa -b 4096 -f "$SSH_KEY" -N "" -q
     chown reqad:reqad "$SSH_KEY" "$SSH_KEY.pub"

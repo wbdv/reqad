@@ -1,6 +1,6 @@
 #!/bin/bash
 
-VERSION='0.1.8 - Dec 13, 2026'
+VERSION='0.2.2 - Dec 22, 2026'
 
 # Merged from install-el8.sh (0.0.27) + install-el9.sh (0.0.30). One script for
 # every Enterprise Linux release; EL-specific bits are switched on ${EL} below.
@@ -118,6 +118,27 @@ hostname_error() {
     fi
 }
 
+# hostname_generic NAME -> true when NAME looks like a provider's default name:
+# this server's IPv4 address in it (94-237-95-217.de-fra1.upcloud.host,
+# static.217.95.237.94.clients.your-server.de), or a domain providers give out.
+hostname_generic() {
+    local name="${1,,}" a b c d
+    name="${name%.}"
+    [ -n "${name}" ] || return 1
+    if [ -n "${IP}" ]; then
+        IFS=. read -r a b c d <<< "${IP}"
+        case "${name}" in
+            *"${a}-${b}-${c}-${d}"*|*"${d}-${c}-${b}-${a}"*|*"${a}.${b}.${c}.${d}"*|*"${d}.${c}.${b}.${a}"*) return 0 ;;
+        esac
+    fi
+    case "${name}" in
+        *.upcloud.host|*.your-server.de|*.vultrusercontent.com|*.contaboserver.net|*.linodeusercontent.com|\
+        *.compute.amazonaws.com|*.compute.internal|*.googleusercontent.com|*.cloudapp.azure.com|*.vps.ovh.net|\
+        *.hostwindsdns.com) return 0 ;;
+    esac
+    return 1
+}
+
 # Skipped when Reqad is already installed (a re-run): the name passed then.
 if ! rpm -q --quiet reqad; then
     # host comes with bind-utils, not always on a minimal install
@@ -127,9 +148,26 @@ if ! rpm -q --quiet reqad; then
 
     HOST_ERR=$(hostname_error "${HOSTNAME}")
     # A bad hostname is swapped for the reverse DNS name, but only one that passes
-    # the same check: an empty or "localhost" answer would leave it worse.
+    # the same check (an empty or "localhost" answer would leave it worse) and is
+    # not the provider's default name: mail from such a name looks like a home
+    # connection to spam filters, the admin cannot add DNS records for it, and
+    # every customer of the provider shares Let's Encrypt's weekly limit for its
+    # domain. The admin then picks a name of their own (or sets that one
+    # deliberately: an explicit hostname is only warned about below).
     if [ -n "${HOST_ERR}" ] && [ -n "${REVERSE}" ] && [ "${REVERSE}" != "${HOSTNAME}" ] \
        && [ -z "$(hostname_error "${REVERSE}")" ]; then
+        if hostname_generic "${REVERSE}"; then
+            echo -e "\n ${RED}ERROR: hostname: ${HOST_ERR}.${NC}" 1>&2
+            echo -e " The only other name this server has is ${REVERSE}, the default reverse" 1>&2
+            echo -e " DNS name of your provider. Mail sent from a name like that is often marked as" 1>&2
+            echo -e " spam, and you cannot add DNS records for it. Use a name of a domain you control:\n" 1>&2
+            echo -e "     1. In your DNS, point server.example.com (an A record) to ${IP:-the IP of this server}" 1>&2
+            echo -e "     2. hostnamectl set-hostname server.example.com" 1>&2
+            echo -e "     3. In your provider's control panel, set the reverse DNS of ${IP:-the IP} to" 1>&2
+            echo -e "        server.example.com\n" 1>&2
+            echo -e " Then run the installer again.\n" 1>&2
+            exit 1
+        fi
         echo -e "\n ${YELLOW}SET: hostname to ${REVERSE} instead of ${HOSTNAME}${NC}" 1>&2
         (hostnamectl set-hostname "${REVERSE}") >> ./install_reqad.log 2>&1
         HOSTNAME="${REVERSE}"
@@ -153,11 +191,37 @@ if ! rpm -q --quiet reqad; then
         echo -e "\n ${YELLOW}NOTE: ${HOSTNAME} does not point to ${IP} - fine behind NAT, but the" 1>&2
         echo -e " Let's Encrypt certificate for it will only work once it points to this server.${NC}" 1>&2
     fi
+
+    # The admin set the provider's default name on purpose: allowed, said loudly.
+    if hostname_generic "${HOSTNAME}"; then
+        echo -e "\n ${YELLOW}WARNING: ${HOSTNAME} looks like your provider's default name." 1>&2
+        echo -e " Mail sent from it is often marked as spam, you cannot add DNS records for it," 1>&2
+        echo -e " and its Let's Encrypt certificate may be refused (all the provider's customers" 1>&2
+        echo -e " share one weekly limit). A name of a domain you control is better: stop now" 1>&2
+        echo -e " (Ctrl+C) to change it, or the install goes on in 15 seconds.${NC}" 1>&2
+        sleep 15
+    fi
 fi
+
+# Reverse DNS: other mail servers compare the name the IP's reverse DNS gives with
+# the name this server greets them with. Only a note - many providers set it in
+# their control panel, and it can be done after the install.
+# Asked in DNS (hostname -A may answer from /etc/hosts); a private address
+# (behind NAT) has no reverse DNS of its own to set.
+REV_NOW=''
+command -v host >/dev/null 2>&1 && REV_NOW=$(host "${IP}" 2>/dev/null | awk '/domain name pointer/ {print $NF; exit}')
+REV_NOW="${REV_NOW%.}"
+case "${IP}" in ''|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) ;;
+*)  if [ "${REV_NOW,,}" != "${HOSTNAME,,}" ]; then
+    echo -e "\n ${YELLOW}NOTE: the reverse DNS of ${IP} is ${REV_NOW:-not set}, not ${HOSTNAME}." 1>&2
+    echo -e " Set it to ${HOSTNAME} in your provider's control panel (it can be done after" 1>&2
+    echo -e " the install), or mail from this server may be marked as spam.${NC}" 1>&2
+    fi ;;
+esac
 
 echo -e "${GREEN}"
 echo -e "┌──────────────────────────────────────────────────────────────────────────────┐"
-echo -e "│ All ok, proceed to instalation.                                              │"
+echo -e "│ All ok, proceed to installation.                                             │"
 echo -e "└──────────────────────────────────────────────────────────────────────────────┘\n"
 echo -ne "${NC}"
 
@@ -178,7 +242,7 @@ else
 	# dependency satisfied during this update, and nothing is re-downloaded.
 	if [ "${VIRT}" != "none" ] && rpm -q --quiet linux-firmware \
 	   && ! grep -q '^exclude=.*linux-firmware' /etc/dnf/dnf.conf; then
-	    echo -n "Virtual machine (${VIRT}), exclude linux-firmware ";
+	    printf '%-35.35s ' "Exclude linux-firmware (${VIRT} VM)"
 	    if grep -q '^exclude=' /etc/dnf/dnf.conf; then
 	        sed -i 's/^exclude=.*/&,linux-firmware/' /etc/dnf/dnf.conf
 	    else
@@ -283,7 +347,12 @@ if [[ "${SESTATUS}" != "disabled" ]]; then
 fi
 
 #=[ qemu & fstrim ]===================================================================================================
-    (dnf install -y qemu-guest-agent && systemctl enable --now qemu-guest-agent && systemctl enable --now fstrim.timer) >> ./install_reqad.log  2>&1
+# The guest agent only where the hypervisor gives it its channel: without the
+# virtio port its unit waits for a device that never comes (UpCloud, many VPS).
+if [ -e /dev/virtio-ports/org.qemu.guest_agent.0 ]; then
+    (dnf install -y qemu-guest-agent && systemctl enable --now qemu-guest-agent) >> ./install_reqad.log  2>&1
+fi
+(systemctl enable --now fstrim.timer) >> ./install_reqad.log  2>&1
 
 #=[ sysstat & vnstat ]===================================================================================================
     (systemctl enable --now sysstat.service sysstat-collect.timer sysstat-summary.timer vnstat.service) >> ./install_reqad.log  2>&1
@@ -445,7 +514,7 @@ fi
 #==[ timezone ]==============================================
 LOCALTIMEZONE=$(timedatectl show --property="Timezone" | awk -F= {'print $2'})
 if [[ "${TIMEZONE}" != "${LOCALTIMEZONE}" ]]; then
-    echo -n "Setting timezone to ${TIMEZONE}       " | cut -b 1-36 | echo -n "$(</dev/stdin)"
+    printf '%-35.35s ' "Timezone ${TIMEZONE}"
 	timedatectl set-timezone ${TIMEZONE} 
 	localectl set-locale LANG="en_GB.UTF-8"
     echo -e "[ ${GREEN}DONE${NC} ]"
@@ -465,7 +534,7 @@ if [ ! -d "/etc/letsencrypt/" ]; then
 fi
 
 if [ ! -d "/etc/letsencrypt/live/${HOSTNAME}/" ]; then
-    echo -n "Get cert for ${HOSTNAME}               " | cut -b 1-36 | echo -n "$(</dev/stdin)"
+    printf '%-35.35s ' "Get cert for ${HOSTNAME}"
     (certbot certonly -n --standalone -d ${HOSTNAME}) >> ./install_reqad.log 2>&1
     if [ -d "/etc/letsencrypt/live/${HOSTNAME}/" ]; then
         echo -e "[ ${GREEN}DONE${NC} ]"
@@ -587,7 +656,7 @@ fi
 case "${VIRT}" in
     kvm|qemu)
 	if ! rpm -q --quiet reqad-firmware-stub; then
-	    echo -n "Firmware stub (${VIRT} guest)        " | cut -b 1-36 | echo -n "$(</dev/stdin)"
+	    printf '%-35.35s ' "Firmware stub (${VIRT} guest)"
 	    (dnf -y install reqad-firmware-stub) >> ./install_reqad.log 2>&1
 	    if rpm -q --quiet reqad-firmware-stub; then
 	        sed -i -e '/^exclude=linux-firmware$/d' \
@@ -599,6 +668,22 @@ case "${VIRT}" in
 	    fi
 	fi ;;
 esac
+
+#==[ updates from the added repos ]===========================
+# The first update ran before EPEL, Remi and the reqad repo were set up, and
+# some packages came in before their newest copy could be seen: epel-release
+# from the distro's extras, reqad-repo from a fixed URL, exim (local delivery)
+# from EPEL before the reqad repo with its own build was there. Bring them up
+# to date now, before the mail stack below configures exim.
+if [ "$1" != "--skip-update" ]; then
+    echo -n "Updates from the added repos        ";
+    if (dnf -y --refresh upgrade) >> ./install_reqad.log 2>&1; then
+        echo -e "[ ${GREEN}DONE${NC} ]"
+    else
+        # not fatal: the server's own updates try again
+        echo -e "[ ${YELLOW}LATER${NC} ]"
+    fi
+fi
 
 #==[ panel features ]=========================================
 # ini_switch KEY 0|1: set a [reqad] switch in server-software.ini, adding the

@@ -331,6 +331,7 @@ function tr_certificate($u, $d, $key, $chain) {
         tr_warn($u, "$d: the certificate was not installed: $e");
         return false;
     }
+    ssl_keep_set($d, false);    // a mark left by an earlier site of this name
     tr_log($u, "$d: certificate from $issuer, valid until ".date('Y-m-d', (int)$x['validTo_time_t'])
                .(ssl_free_issuer($issuer) ? '; replaced with Let\'s Encrypt from '.date('Y-m-d', (int)$x['validTo_time_t'] - ssl_renew_days() * 86400).' once it points here.'
                                           : '; it does not renew here: renew it where it was bought.'));

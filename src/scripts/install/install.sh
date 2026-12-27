@@ -15,7 +15,7 @@
 # remote terminal. Falls back to running non-interactively if terminfo has no
 # cursor addressing (TERM unset or dumb).
 
-VERSION='0.4.2 - Dec 13, 2026'
+VERSION='0.4.4 - Dec 21, 2026'
 
 REPO="${REQAD_REPO:-https://repo.reqad.net}"
 REPO="${REPO%/}"
@@ -55,6 +55,8 @@ SKIP_UPDATE=0
 DRY_RUN=0
 INTERACTIVE=1
 SCRIPT_OVERRIDE=''
+# Newest lines of the install log at the bottom of the terminal while it runs.
+LOG_PANE=1
 
 die() {
     printf "\n ${RED}ERROR:${NC} %b\n\n" "$1" >&2
@@ -87,6 +89,7 @@ Options:
   --skip-update       skip the initial dnf update and package install
   -y, --yes           non-interactive, accept all defaults
   --dry-run           print what would run, change nothing
+  --no-log-pane       do not show the install log at the bottom of the screen
   --script PATH|URL   override the install script location (testing)
   -h, --help          this help
   -V, --version       print version
@@ -190,6 +193,7 @@ parse_args() {
             --skip-update) SKIP_UPDATE=1; saw_config=1; shift ;;
             -y|--yes)      saw_config=1; shift ;;
             --dry-run)     DRY_RUN=1; shift ;;
+            --no-log-pane) LOG_PANE=0; shift ;;
 
             --script)
                 [ $# -ge 2 ] || die "--script needs a value"
@@ -276,8 +280,8 @@ check_repo() {
         200) return 0 ;;
         401|403)
             die "${REPO} refused this machine (HTTP ${code}).
-        The repository is restricted to registered servers - ask for this
-        server's IP address to be allowlisted, then run the installer again." ;;
+        The free repository is open to every server, so this is unexpected:
+        please try again later, or write to contact@reqad.com." ;;
         000|'')
             die "cannot reach ${REPO} - check the network and DNS" ;;
         *)
@@ -1174,6 +1178,65 @@ fetch_backend() {
     echo "$dst"
 }
 
+#=[ live log pane ]====================================================================================================
+# While the install runs, the bottom part of the terminal shows the newest lines
+# of install_reqad.log. The installer's own lines keep the top part (a scroll
+# region, DECSTBM), and a background loop redraws the pane once a second between
+# save / restore cursor (ESC 7 / ESC 8), each redraw in one write. Only on a
+# terminal of at least 24 x 80; a resized terminal gets its whole screen back.
+PANE_PID=''
+PANE_TOP=0
+
+pane_start() {
+    local log=$1 size rows cols h off
+    [ "$LOG_PANE" -eq 1 ] && [ -t 1 ] || return 0
+    case ${TERM:-dumb} in dumb|unknown) return 0 ;; esac
+    size=$(stty size < "$TTY" 2>/dev/null) || return 0
+    rows=${size% *}; cols=${size#* }
+    [ "${rows:-0}" -ge 24 ] && [ "${cols:-0}" -ge 80 ] || return 0
+    h=$(( rows / 3 )); [ "$h" -gt 15 ] && h=15
+    PANE_TOP=$(( rows - h - 1 ))     # last row of the installer's part
+    off=$(( $(stat -c %s "$log" 2>/dev/null || echo 0) + 1 ))   # this run's lines only
+
+    # Push what is on the screen into the scrollback, then keep the top part.
+    printf '%*s' "$rows" '' | tr ' ' '\n'
+    printf '\033[1;%dr\033[1;1H' "$PANE_TOP"
+
+    (
+        trap 'exit 0' TERM
+        local out line i n=0 now lines=()
+        while kill -0 "$PPID" 2>/dev/null; do
+            now=$(stty size < "$TTY" 2>/dev/null)
+            [ "$now" = "$size" ] || { printf '\e7\033[r\e8'; exit 0; }
+            mapfile -t lines < <(tail -c +"$off" "$log" 2>/dev/null | tail -n "$h" \
+                | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' | tr -d '\000-\010\013-\037\177' \
+                | awk -v w=$(( cols - 1 )) '{ print substr($0, 1, w) }')
+            out=$'\e7'"$(printf '\033[%d;1H\033[2K\033[90m' $(( PANE_TOP + 1 )))"
+            line="── ${log} "
+            out+="${line}$(printf '%*s' $(( cols - ${#line} - 1 )) '' | tr ' ' '-')"$'\033[0m'
+            for (( i = 0; i < h; i++ )); do
+                out+="$(printf '\033[%d;1H\033[2K' $(( PANE_TOP + 2 + i )))${lines[i]}"
+            done
+            out+=$'\033[0m\e8'
+            printf '%s' "$out"
+            sleep 1
+        done
+    ) &
+    PANE_PID=$!
+    trap 'pane_stop; echo; exit 130' INT TERM
+}
+
+# Back to the whole screen: the pane's rows are cleared, the cursor stays where
+# the installer left it (so its last lines and the password box remain).
+pane_stop() {
+    [ -n "$PANE_PID" ] || return 0
+    kill "$PANE_PID" 2>/dev/null
+    wait "$PANE_PID" 2>/dev/null
+    PANE_PID=''
+    printf '\e7\033[r\e8\e7\033[%d;1H\033[J\e8' $(( PANE_TOP + 1 ))
+    trap - INT TERM
+}
+
 run_backend() {
     local args=()
     [ "$SKIP_UPDATE" -eq 1 ] && args+=(--skip-update)
@@ -1203,12 +1266,17 @@ run_backend() {
     [ "$WITH_WPTOOLKIT" -eq 1 ]     || off="${off} · no wp toolkit"
     [ "$WITH_APP_INSTALLER" -eq 1 ] || off="${off} · no app installer"
 
+    # The pane first: it pushes the screen into the scrollback.
+    mkdir -p "$WORKDIR" 2>/dev/null
+    pane_start "${WORKDIR}/install_reqad.log"
+
     printf "\n  ${GREEN}▶${NC} %s · %s · php %s · email %s%s · ssh %s · %s\n" \
         "$OS_PRETTY" "$TEMPLATE" "$PHP_VERSION" "$email_label" "$off" "$SSH_PORT" "$TIMEZONE"
     printf "  ${GREY}log: %s/install_reqad.log${NC}\n\n" "$WORKDIR"
 
     cd "$WORKDIR" || die "cannot enter ${WORKDIR}"
 
+    local rc
     TEMPLATE="$TEMPLATE" \
     PHP_VERSION="$PHP_VERSION" \
     WITH_EMAIL="$WITH_EMAIL" \
@@ -1217,6 +1285,9 @@ run_backend() {
     SSH_PORT="$SSH_PORT" \
     TIMEZONE="$TIMEZONE" \
         bash "$script" "${args[@]}"
+    rc=$?
+    pane_stop
+    return $rc
 }
 
 #=[ main ]=============================================================================================================

@@ -301,7 +301,7 @@ fi
 
 TEMPLATE=$(grep -e '^template=' /usr/local/reqad/etc/server-software.ini | awk -F= {'print $2'})
 if [ "${TEMPLATE}" != "${APACHE_TEMPLATE}" ]; then
-    echo -n "Updating template and services in Reqad config   ";
+    echo -n "Reqad config: template and services ";
     (
         sed -i "/^template=/d" /usr/local/reqad/etc/server-software.ini
         sed -i "/\[reqad\]/a\template=${APACHE_TEMPLATE}" /usr/local/reqad/etc/server-software.ini

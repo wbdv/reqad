@@ -96,7 +96,7 @@
 <?php msg_render(); /* flash message (PRG) — shown once, even with 0 accounts */ ?>
 
 <?	if($nb_accounts == 0 ) { ?>
-		<p style="padding:14px;">There are no email accouns created on this server.</p>
+		<p style="padding:14px;">There are no email accounts created on this server.</p>
 <? 	} else { ?>
 
 
@@ -273,9 +273,9 @@
             <div class="mb-3">
 				<div class="row">
                     <div class="col-5">
-						<input type="text" class="form-control" name="user" id="user" placeholder="user1" aria-describedby="userHelpBlock" required pattern="[A-Za-z0-9_\-\+\.]+" maxlength="64" autocomplete="off">
+						<input type="text" class="form-control" name="user" id="user" placeholder="user1" aria-describedby="userHelpBlock" required pattern="[A-Za-z0-9_+\-]+(\.[A-Za-z0-9_+\-]+)*" maxlength="64" autocomplete="off">
 						<div class="invalid-feedback" id="invalid-email">
-							Please type email address.
+							Please type the part before the @.
 						</div>
 					</div>
                     <div class="col-1">
@@ -304,6 +304,9 @@
                 <div class="mb-3" id="pwd-container">
                   <label class="form-label">Password</label>
                   <input type="text" class="form-control" name="password" id="password" autocomplete="off" aria-describedby="passwordHelpBlock" required pattern="[^ ]{8,24}" maxlength="24">
+                  <div class="invalid-feedback">
+                    The password must be 8-24 characters, without spaces.
+                  </div>
                   <div class="pwstrength_viewport_progress"></div>
                 </div>
               </div>
@@ -316,9 +319,6 @@
               <small id="passwordHelpBlock" class="form-text text-muted" style="display:block;margin-top:-8px;">
                 Your password must be 8-24 characters long, contain letters and numbers, and must not contain spaces.
               </small>
-              <div class="invalid-feedback">
-                Please enter a password.
-              </div>
             </div>
 			<br>
           </div>
@@ -372,7 +372,10 @@
               <div class="col-lg-6">
                 <div class="mb-3" id="pwd-container2">
                   <label class="form-label">New password:</label>
-                  <input type="text" class="form-control" name="password" id="password2" autocomplete="off" aria-describedby="passwordHelpBlock" pattern="[^ ]{8,24}" maxlength="24">
+                  <input type="text" class="form-control" name="password" id="password2" autocomplete="off" aria-describedby="passwordHelpBlock2" pattern="[^ ]{8,24}" maxlength="24">
+                  <div class="invalid-feedback">
+                    The password must be 8-24 characters, without spaces.
+                  </div>
                   <div class="pwstrength_viewport_progress"></div>
                 </div>
               </div>
@@ -382,13 +385,10 @@
                 <input type="button" value="Hide password" class="btn btn-white" onClick="if($(this).val()=='Hide password') { $('#password2').attr('type', 'password');$(this).val('Show password'); } else {$('#password2').attr('type', 'text');$(this).val('Hide password'); }">
                 </div>
               </div>
-              <small id="passwordHelpBlock" class="form-text text-muted" style="display:block;margin-top:-8px;">
+              <small id="passwordHelpBlock2" class="form-text text-muted" style="display:block;margin-top:-8px;">
                 Enter a new password only if you want to change the existing one.
                 Your password must be 8-24 characters long, contain letters, numbers and special characters but not spaces.
               </small>
-              <div class="invalid-feedback">
-                Please enter a password.
-              </div>
               </div>
 
             <div class="mb-1" style="margin-top:20px;">
@@ -417,7 +417,8 @@
               </small>
               <div class="mt-2" id="refuse-text-wrap" style="display:none;">
                 <label class="form-label">Text the sender gets:</label>
-                <input type="text" class="form-control" name="refuse_message" id="refuse-message" maxlength="200" placeholder="<?=h(EMAIL_REFUSE_DEFAULT);?>">
+                <input type="text" class="form-control" name="refuse_message" id="refuse-message" maxlength="200" pattern="[\x20\x21\x23\x25-\x5b\x5d-\x7e]*" placeholder="<?=h(EMAIL_REFUSE_DEFAULT);?>">
+                <div class="invalid-feedback">Only plain letters without accents, on one line, and no " \ or $.</div>
                 <small class="form-text text-muted">Plain letters without accents (mail servers answer in ASCII), up to 200 characters. Empty = "<?=h(EMAIL_REFUSE_DEFAULT);?>"</small>
               </div>
             </div>
@@ -486,10 +487,6 @@
     <div class="modal modal-blur fade" id="modal-delete-email" tabindex="-1" role="dialog" aria-hidden="true">
       <div class="modal-dialog modal-sm modal-dialog-centered" role="document">
         <div class="modal-content">
-          <div class="modal-header">
-            <h5 class="modal-title" style="font-size:16pt;margin:40px 0 15px 0;">Delete email account</h5>
-            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-          </div>
           <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
           <div class="modal-status bg-danger"></div>
           <div class="modal-body text-center py-4">
@@ -503,8 +500,8 @@
                 <div class="col"><a href="#" class="btn btn-white w-100" data-bs-dismiss="modal">
                     Cancel
                 </a></div>
-                <div class="col"><button id="submit-btn3" class="btn btn-primary" type="submit">
-					Delete account
+                <div class="col"><button id="submit-btn3" class="btn btn-danger w-100" type="submit">
+					Delete
 				</button></div>
               </div>
             </div>
@@ -689,11 +686,13 @@ jQuery(document).ready(function () {
 		event.preventDefault();
 		if ($('#create-email')[0].checkValidity() === false) {
 			event.stopPropagation();
-			if(!$('#user').is(':valid')) {
-				$('#user').focus();
-			} else if(!$('#password').is(':valid')) {
-				$('#password').focus();
-			}
+			// show the message of every wrong field (an empty one showed none)
+			var u = $('#user').val();
+			if (!$('#user').is(':valid'))
+				$('#invalid-email').text(u == '' ? 'Please type the part before the @.' : 'Use letters, numbers, dots, dashes, + and _ (no dot at the start or end, no two dots together).');
+			$('#user').removeClass('is-invalid');
+			$("#create-email").addClass('was-validated');
+			$('#create-email').find('input:invalid').first().focus();
 		} else if($('#user').is(':valid')) {
 			jQuery.ajax({
 				method: "POST",
@@ -701,7 +700,7 @@ jQuery(document).ready(function () {
 				data: { action: 'ajax-email', user: $('#user').val(), domain: $('#domain').val() }
 			}).done(function( msg ) {
 				if(msg != '') {
-					$('#invalid-email').html(msg);
+					$('#invalid-email').text(msg);
 					$('#user').addClass('is-invalid');
 					$('#user').removeClass('was-validated');
 					$("#create-email").removeClass('was-validated');
@@ -710,7 +709,7 @@ jQuery(document).ready(function () {
 					$('#user').removeClass('is-invalid');
 					$('#user').addClass('was-validated');
 					$("#create-email").addClass('was-validated');
-					$('#submit-btn').prop('disabled', true);
+					$('#submit-btn').prop('disabled', true).text('Creating ...');
 					$("#create-email").unbind('submit').submit();
 				}
 			});
@@ -723,9 +722,10 @@ jQuery(document).ready(function () {
 		// Extract info from data-bs-* attributes
 		var email = button.getAttribute('data-bs-email');
 		$('#email-edit').val(email);
-		$('#email-title').html(email);
-		$('#email-title2').html(email);
+		$('#email-title').text(email);
+		$('#email-title2').text(email);
 		$('#password2').val('');
+		$('#edit-email .is-invalid').removeClass('is-invalid');
 		// The toggle reflects what is on file; the password field stays empty and
 		// optional, so the form can be submitted to flip the toggle alone.
 		$('#login-enabled').prop('checked', button.getAttribute('data-bs-enabled') !== '0')
@@ -758,18 +758,23 @@ jQuery(document).ready(function () {
 	});
 
 	$("#edit-email").submit(function(event) {
-		console.log('submit');
 		event.preventDefault();
-		if ($('#edit-email')[0].checkValidity() === false) {
-			event.stopPropagation();
-			if(!$('#password2').is(':valid')) {
-				$('#password2').focus();
-			}
-		} else if($('#password2').is(':valid')) {
-			$('#submit-btn2').prop('disabled', true);
-			$("#edit-email").unbind('submit').submit();
+		// mark just the wrong fields that are shown (the refuse text only counts
+		// while Refuse incoming mail is on; the server ignores it otherwise)
+		var form = $('#edit-email');
+		form.find('.is-invalid').removeClass('is-invalid');
+		var bad = form.find('input:invalid').filter(':visible');
+		if (bad.length) {
+			bad.addClass('is-invalid');
+			bad.first().focus();
+			return;
 		}
+		$('#submit-btn2').prop('disabled', true);
+		form.unbind('submit').submit();
   	});
+	$('#edit-email').on('input change', '.is-invalid', function() {
+		if (this.checkValidity()) $(this).removeClass('is-invalid');
+	});
 
 	$('#modal-client-settings').on('show.bs.modal', function (event) {
 		var button = event.relatedTarget;
@@ -785,15 +790,12 @@ jQuery(document).ready(function () {
 		var button = event.relatedTarget;
 		// Extract info from data-bs-* attributes
 		var email = button.getAttribute('data-bs-email');
-		console.log(email);
 		$('#email-delete').val(email);
-		$('#email-title3').html(email);
+		$('#email-title3').text(email);
   	});
 
 	$("#delete-email").submit(function(event) {
-	//	event.preventDefault();
-	//	event.stopPropagation();
-		$('#submit-btn3').prop('disabled', true);
+		$('#submit-btn3').prop('disabled', true).text('Deleting ...');
 		$("#delete-email").unbind('submit').submit();
   	});
 

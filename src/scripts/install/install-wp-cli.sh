@@ -1,6 +1,6 @@
 #!/bin/bash
 
-VERSION='0.0.1 - Mar 05, 2025'
+VERSION='0.0.2 - Dec 20, 2026'
 
 WHITE='\033[1;37m'
 RED='\033[0;31m'
@@ -28,7 +28,7 @@ fi
 
 # The packaged wp-cli (/usr/bin/wp, rpm wp-cli from EPEL, kept current by dnf).
 # An old downloaded phar in /usr/local/bin/wp becomes a link to it.
-echo -n "Installing wp-cli                 "
+echo -n "Installing wp-cli                   "
 (
 	rpm -q wp-cli >/dev/null 2>&1 || dnf -y install wp-cli
 	bash /usr/local/reqad/scripts/update/setup_wp_cli.sh

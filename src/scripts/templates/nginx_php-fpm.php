@@ -130,7 +130,7 @@ server {
             fastcgi_pass    php-fpm-'.$user.';
         }
 
-        location ~* \.(js|css|png|jpg|jpeg|gif|ico|woff2)$ {
+        location ~* \.(js|css|png|jpg|jpeg|gif|ico|woff2|woff|webp|avif|svg)$ {
             expires max;
             log_not_found off;
         }
@@ -248,9 +248,9 @@ if($errmsg=='') {
         $IP = trim(shell_exec("/usr/sbin/ip address show | grep 'scope global' | grep 'inet ' | head -n 1 | awk {'print \$2'} | awk -F/ {'print \$1'}"));
         $domain_main = false;
         $domain_www = false;
-        if(trim(shell_exec('dig +short a '.$domain))==$IP)
+        if(dns_name_points_here($domain, $IP, 15))
             $domain_main = true;
-        if(trim(shell_exec('dig +short a www.'.$domain))==$IP)
+        if($domain_main && dns_name_points_here('www.'.$domain, $IP))
             $domain_www = true;
 
         /* Optional message-queue token (set by account_create()) — the script
@@ -268,7 +268,7 @@ if($errmsg=='') {
             //shell_exec('sudo certbot --non-interactive --nginx -d '.$domain.' >> '.__DIR__.'/../../log/debug_log 2>&1');
 			shell_exec(__DIR__.'/../obtain_letsencrypt_cert.sh '.$domain.$ssltok.' 2>/dev/null >/dev/null &');
         } else {
-            $errmsg = "Error: Cannot obtain an Let's Encrypt certificate because domain $domain does not resolve to this server IP $IP.";
+            $errmsg = "Error: Cannot obtain a Let's Encrypt certificate because domain $domain does not resolve to this server IP $IP.";
 			error_log ($errmsg."\n", 3, __DIR__.'/../../log/debug_log');
 		}
     }

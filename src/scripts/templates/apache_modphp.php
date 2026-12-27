@@ -73,9 +73,9 @@ if($errmsg=='') {
 		$IP = trim(shell_exec("/usr/sbin/ip address show | grep 'scope global' | grep 'inet ' | head -n 1 | awk {'print \$2'} | awk -F/ {'print \$1'}"));
 		$domain_main = false;
 		$domain_www = false;
-		if(trim(shell_exec('dig +short a '.$domain))==$IP)
+		if(dns_name_points_here($domain, $IP, 15))
 			$domain_main = true;
-		if(strpos(' '.$names.' ', ' www.'.$domain.' ') !== false && trim(shell_exec('dig +short a www.'.$domain))==$IP)
+		if(strpos(' '.$names.' ', ' www.'.$domain.' ') !== false && dns_name_points_here('www.'.$domain, $IP))
 			$domain_www = true;
 
 		if($domain_main && $domain_www) {
@@ -83,7 +83,7 @@ if($errmsg=='') {
 		} else if($domain_main) {
 			shell_exec('sudo certbot --non-interactive --apache -d '.$domain.' >> '.__DIR__.'/../../log/debug_log 2>&1');
         } else {
-            $errmsg = "Error: Cannot obtain an Let's Encrypt certificate because domain $domain does not resolve to this server IP $IP.";
+            $errmsg = "Error: Cannot obtain a Let's Encrypt certificate because domain $domain does not resolve to this server IP $IP.";
             error_log ($errmsg."\n", 3, __DIR__.'/../../log/debug_log');
         }
 		/* an https vhost certbot wrote to <domain>-le-ssl.conf goes back into <domain>.conf */

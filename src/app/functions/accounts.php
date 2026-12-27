@@ -464,7 +464,7 @@ function account_create($db, array $o) {
 
 	$message = "Account $user successfully created.";
 	if ($ssl_started)
-		$message .= " Please wait one minute until Let's Encrypt Certificate will be installed.";
+		$message .= " The Let's Encrypt certificate is on its way: it is installed in about a minute.";
 
 	plugin_hook('account.created', array('user' => $user, 'domain' => $domain, 'uid' => $uid, 'package' => $package, 'owner' => $owner));
 	return result_ok($message, array(
@@ -1760,12 +1760,13 @@ function account_delete($db, $user) {
 	foreach ($servers as $server)
 		$output .= shell_exec('sudo rm -f '.escapeshellarg(account_vhost_path($domain, $server)).' 2>&1');
 
-	shell_exec('sudo sed -i '.escapeshellarg('/^'.addcslashes($domain, '.').':'.$user.'$/d').' /etc/exim/userdomains');
+	/* 2>/dev/null: a server without mail (email=0) has neither file */
+	shell_exec('sudo sed -i '.escapeshellarg('/^'.addcslashes($domain, '.').':'.$user.'$/d').' /etc/exim/userdomains 2>/dev/null');
 	shell_exec('sudo rm -f '.escapeshellarg('/etc/exim/domains/'.$domain));
 	shell_exec('sudo rm -f '.escapeshellarg('/etc/exim/forwards/'.$domain));
 	shell_exec('sudo rm -f '.escapeshellarg('/etc/exim/keys/'.$domain.'.private.key'));
 	shell_exec('sudo rm -f '.escapeshellarg('/etc/exim/keys/'.$domain.'.public.key'));
-	shell_exec('sudo sed -i '.escapeshellarg('/@'.addcslashes($domain, '.').':/d').' /etc/dovecot/users');
+	shell_exec('sudo sed -i '.escapeshellarg('/@'.addcslashes($domain, '.').':/d').' /etc/dovecot/users 2>/dev/null');
 	shell_exec('sudo rm -rf '.escapeshellarg('/etc/exim/autoreply/'.$domain));
 	mail_remote_set($domain, false);
 

@@ -124,6 +124,8 @@ Usage: {$prog} account list
        {$prog} account limits --server [--cpu=%] [--memory=MB|G|auto] [--processes=N] [--db-connections=N]
        {$prog} account can-create <user|-> <resource> [--domain=DOMAIN]
        {$prog} account perms  <user> [--fix] [--keep-root]
+       {$prog} account activity <user> [--show=signin|view|change|other] [--ip=ADDRESS]
+                            [--session=HANDLE] [--limit=N] [--before=ID]
 
 create:
   --dns             Create the DNS zone at the configured DNS provider
@@ -169,6 +171,16 @@ limits:
                     one account: shows them, or with --cpu/--memory/--processes/
                     --db-connections changes them for every account that follows
                     them (--memory=auto = a quarter of the RAM, at most 2 GB)
+
+activity shows what was done in the account's panel on 2083 (newest first):
+sign-ins (also refused ones), sign-outs, pages viewed, changes, webmail /
+phpMyAdmin / terminal opened, uploads and downloads, with the address and
+browser. Kept 90 days (/var/lib/reqad/stats/activity.db). WHO is the account,
+"admin <name>" / "reseller <name>" (a "Log in as" session) or the AI assistant.
+  --show=change     Only sign-ins, pages viewed, changes or other (webmail, files)
+  --ip=ADDRESS      Only rows from this address
+  --session=HANDLE  Only one panel session (the SESSION column)
+  --limit=50        How many rows (at most 500); --before=ID the ones older than ID
 
 perms checks the owners and permissions of everything in the account's home:
 files of other users or of root, foreign groups, world-writable files,
@@ -650,6 +662,8 @@ HELP);
 function usage_ssl($prog) {
     cli_help(<<<HELP
 Usage: {$prog} ssl list  [--account=USER] [--due]
+       {$prog} ssl install <domain> --cert=FILE --key=FILE [--chain=FILE]
+                         [--auto-replace] [--force] [--dry-run] [--quiet]
        {$prog} ssl renew [--dry-run] [--domain=DOMAIN [--force]] [--max=N] [--quiet]
        {$prog} ssl mail  [--dry-run] [--domain=DOMAIN [--force]] [--max=N] [--quiet]
        {$prog} ssl webmail [--dry-run] [--domain=DOMAIN [--force]] [--max=N] [--quiet]
@@ -664,7 +678,19 @@ list            Every site's certificate: issuer, expiry and how it renews -
                 certbot (issued here, renews by itself), auto (a free one from
                 elsewhere, e.g. copied by a transfer: replaced with Let's
                 Encrypt when fewer than 30 days are left), manual (bought:
-                renew it where it was bought). --due: only those to replace now.
+                renew it where it was bought; "kept": put here with
+                'ssl install', never replaced). --due: only those to replace now.
+install         Install a certificate you got elsewhere (any authority, RSA or
+                EC key, PEM files) for a site, and for its mail names it
+                covers. Checked first: in date, names the domain, the key fits;
+                when the web server refuses it, the old one is put back. --cert:
+                the certificate, with its chain after it or in --chain; a
+                missing intermediate is fetched from its issuer. Run it again
+                after each renewal. Reqad never replaces a certificate
+                installed this way; --auto-replace: a free one may be replaced
+                with Reqad's own Let's Encrypt one when fewer than 30 days are
+                left. --force: also when it does not name the domain.
+                --dry-run: only check.
 renew           Replace the free certificates from elsewhere that expire within
                 30 days with Let's Encrypt ones, so certbot renews them from
                 then on; certificates with more time left are not touched. Only
@@ -1553,6 +1579,7 @@ function cli_spec() {
             'limits' => array('opts' => array('cpu', 'memory', 'processes', 'default', 'none', 'db-connections', 'sync-db', 'quiet', 'server'), 'arg' => 'account'),
             'can-create' => array('opts' => array('domain'),                                                           'arg' => 'account'),
             'perms'  => array('opts' => array('fix', 'keep-root', 'quiet'),                                               'arg' => 'account'),
+            'activity' => array('opts' => array('show', 'ip', 'session', 'limit', 'before'),                             'arg' => 'account'),
         ),
         'db' => array(
             'list'   => array('opts' => array('account'),                                                                 'arg' => ''),
@@ -1701,6 +1728,7 @@ function cli_spec() {
         ),
         'ssl' => array(
             'list'  => array('opts' => array('account', 'due'),                                                     'arg' => ''),
+            'install' => array('opts' => array('cert', 'key', 'chain', 'auto-replace', 'force', 'dry-run', 'quiet'), 'arg' => ''),
             'renew' => array('opts' => array('dry-run', 'domain', 'force', 'max', 'quiet'),                         'arg' => ''),
             'mail'  => array('opts' => array('dry-run', 'domain', 'force', 'max', 'quiet'),                         'arg' => ''),
             'webmail' => array('opts' => array('dry-run', 'domain', 'force', 'max', 'quiet'),                       'arg' => ''),
@@ -2984,6 +3012,28 @@ function cmd_maintenance($prog, $sub, array $pos, array $opts) {
 
 function cmd_ssl($prog, $sub, array $pos, array $opts) {
     cli_allow($opts, cli_opts('ssl', $sub));
+    if ($sub === 'install') {
+        cli_need($pos, 1, '<domain>');
+        $pem = array('cert' => '', 'key' => '', 'chain' => '');
+        foreach ($pem as $k => $x) {
+            if (!isset($opts[$k]) && $k === 'chain')
+                continue;
+            if (!is_string($opts[$k] ?? null) || $opts[$k] === '')
+                cli_die("--$k=FILE is ".($k === 'chain' ? 'the file with the chain' : 'required'));
+            $x = @file_get_contents($opts[$k], false, null, 0, 1048576);
+            if ($x === false)
+                cli_die("cannot read {$opts[$k]}", 1);
+            $pem[$k] = $x;
+        }
+        $r = ssl_custom_site_install($pos[0], $pem['cert']."\n".$pem['chain'], $pem['key'],
+                                     array('force' => !empty($opts['force']), 'dry_run' => !empty($opts['dry-run']), 'keep' => empty($opts['auto-replace'])));
+        if ($r['ok'] && !empty($opts['quiet']) && empty($opts['json'])) {
+            foreach ($r['warnings'] as $w)
+                fwrite(STDERR, "warning: $w\n");
+            exit(0);
+        }
+        cli_result($r, $opts);
+    }
     if ($sub === 'certbot-renew' || $sub === 'certbot-update' || $sub === 'certbot-new') {
         cli_need($pos, 1, $sub === 'certbot-renew' ? '<name>' : '<domain>');
         $echo = empty($opts['quiet']) && empty($opts['json']);	// certbot's lines as they come
@@ -3058,6 +3108,8 @@ function cmd_ssl($prog, $sub, array $pos, array $opts) {
                 continue;
             $c = $s['cert'];
             $how = array('certbot' => 'certbot', 'auto' => 'auto (Let\'s Encrypt)', 'manual' => 'manual', '' => '-')[$s['kind']];
+            if ($s['kind'] === 'manual' && !empty($c['keep']))
+                $how = 'manual (kept)';
             $note = $s['error'] !== '' ? 'failed '.$day($s['tried']).': '.$s['error'] : (!$s['active'] ? 'account suspended' : '');
             $rows[] = array('domain' => $s['domain'], 'account' => $s['account'],
                             'issuer' => !$c ? '(none)' : ($c['self_signed'] ? '(self-signed)' : $c['issuer']),
@@ -4576,6 +4628,38 @@ function cmd_account($prog, $sub, array $pos, array $opts) {
         if (!empty($opts['fix']))
             route_log("account permissions of {$pos[0]} fixed (cli)");
         exit($rc);
+
+    case 'activity':
+        cli_allow($opts, cli_opts('account', 'activity'));
+        cli_need($pos, 1, '<user>');
+        if (cli_scope() !== null && cli_scope() !== $pos[0])
+            cli_die("account {$pos[0]} is not yours", 1);
+        if (!account_get($db, $pos[0]))
+            cli_die("no hosting account '{$pos[0]}'", 1);
+        if (!function_exists('activity_list'))
+            cli_die('this Reqad has no activity log', 1);
+        $f = array('limit' => isset($opts['limit']) ? (int)$opts['limit'] : 50);
+        foreach (array('show' => 'group', 'ip' => 'ip', 'session' => 'sess', 'before' => 'before') as $o => $k)
+            if (isset($opts[$o]) && is_string($opts[$o]))
+                $f[$k] = $opts[$o];
+        if (isset($f['group']) && !isset(activity_groups()[$f['group']]))
+            cli_die('--show= takes signin, view, change or other', 1);
+        list($rows, $more) = activity_list($pos[0], $f);
+        $out = array();
+        foreach ($rows as $r)
+            $out[] = array('id' => $r['id'], 'time' => date('Y-m-d H:i:s', $r['ts']), 'kind' => $r['kind'], 'ok' => $r['ok'],
+                           'who' => activity_actor_label($r['actor']), 'ip' => $r['ip'], 'device' => $r['device'], 'session' => $r['sess'],
+                           'what' => activity_english($r), 'detail' => $r['detail']);
+        if (empty($opts['json']))
+            foreach ($out as &$o) {
+                $o['what'] = ($o['ok'] ? '' : '[refused] ').$o['what'].($o['detail'] !== '' ? '  ('.$o['detail'].')' : '');
+                $o['ip'] = $o['ip'] !== '' ? $o['ip'] : '-';
+                $o['session'] = $o['session'] !== '' ? $o['session'] : '-';
+            }
+        unset($o);
+        if ($more && empty($opts['json']))
+            fwrite(STDERR, 'older rows: --before='.end($out)['id']."\n");
+        cli_list($out, $opts, array('ID' => 'id', 'TIME' => 'time', 'WHO' => 'who', 'IP' => 'ip', 'SESSION' => 'session', 'WHAT' => 'what'));
 
     case 'can-create':
         cli_allow($opts, cli_opts('account', 'can-create'));

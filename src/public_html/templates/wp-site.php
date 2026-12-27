@@ -77,7 +77,7 @@
             <div class="row align-items-center">
               <div class="col" style="padding-left:22px;">
                 <div class="page-pretitle">
-                  <a href="/wp-toolkit/" class="text-muted">Wordpress Toolkit</a> / <?=h($domain);?><?=$sub !== '' ? '/'.h($sub) : '';?>
+                  <a href="/wp-toolkit/" class="text-muted">WordPress Toolkit</a> / <?=h($domain);?><?=$sub !== '' ? '/'.h($sub) : '';?>
                 </div>
                 <h2 class="page-title">
                   <span id="wp-title"><?=h(wordpress_title_garbled((string)$site['title']) ? $domain : $site['title']);?></span>

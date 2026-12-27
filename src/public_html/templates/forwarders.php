@@ -100,7 +100,7 @@
                             if(trim($email[2])=='') continue;
                             $i++;
                     ?>
-                      <tr class="forward-row" data-forward="<?=$email[1].'@'.$email[0];?>" data-idx="<?=$i;?>" style="<?=$i>$items?'display:none':'';?>">
+                      <tr class="forward-row" data-forward="<?=h($email[1].'@'.$email[0]);?>" data-idx="<?=$i;?>" style="<?=$i>$items?'display:none':'';?>">
                         <td data-label="ID">
                           <div class="d-flex">
                             <div class="flex-fill">
@@ -112,21 +112,21 @@
                           <div class="d-flex py-1 align-items-center">
                             <div class="flex-fill">
                               <div class="font-weight-medium">
-								  <?=$email[1].'@'.$email[0];?></div>
+								  <?=h($email[1].'@'.$email[0]);?></div>
                             </div>
                           </div>
                         </td>
                         <td data-label="Usage">
                           <div class="d-flex">
                             <div class="flex-fill">
-							<?=str_replace(',', ', ', str_replace(' ', '', trim($email[2])));?></div>
+							<?=h(str_replace(',', ', ', str_replace(' ', '', trim($email[2]))));?></div>
                             </div>
                           </div>
                         </td>
                         <td>
                           <div class="btn-list flex-nowrap">
-                            <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-edit-forwarder" data-bs-forwarder="<?=$email[1].'@'.$email[0];?>" data-bs-forwardto="<?=str_replace(',', ', ', str_replace(' ', '', trim($email[2])));?>">Edit</a>
-                            <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-delete-forwarder" data-bs-forwarder="<?=$email[1].'@'.$email[0];?>">Delete</a>
+                            <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-edit-forwarder" data-bs-forwarder="<?=h($email[1].'@'.$email[0]);?>" data-bs-forwardto="<?=h(str_replace(',', ', ', str_replace(' ', '', trim($email[2]))));?>">Edit</a>
+                            <a href="#" class="btn btn-white btn-md" data-bs-toggle="modal" data-bs-target="#modal-delete-forwarder" data-bs-forwarder="<?=h($email[1].'@'.$email[0]);?>">Delete</a>
                           </div>
                         </td>
                       </tr>
@@ -172,10 +172,8 @@
             <div class="mb-3">
 				<div class="row">
                     <div class="col-5">
-						<input type="text" class="form-control" name="user" id="user" placeholder="user1" aria-describedby="userHelpBlock" required pattern="[A-Za-z0-9_\-\+\.]+" maxlength="64" autocomplete="off">
-						<div class="invalid-feedback" id="invalid-forward">
-							Please type email address.
-						</div>
+						<input type="text" class="form-control" name="user" id="user" placeholder="user1" aria-describedby="userHelpBlock" maxlength="64" autocomplete="off">
+						<div class="invalid-feedback" id="invalid-forward"></div>
 					</div>
                     <div class="col-1">
 						<div class="input-group">
@@ -195,17 +193,17 @@
 					</div>
 				</div>
 				<small id="userHelpBlock" class="form-text text-muted" style="display:block;margin-top:8px;">
-					User must be 1-64 characters long, contain letters, numbers, dashes and underscores. If an email account with the same name exists on server, a copy of email will be saved local, aother one forwarded.
+					User must be 1-64 characters long, contain letters, numbers, dots, dashes and underscores. If an email account with the same name exists on the server, it keeps a copy of each message and another one is forwarded.
 				</small>
             </div>
 
             <div class="row">
               <div class="col-lg-12">
-                <div class="mb-3" id="pwd-container">
+                <div class="mb-3">
                   <label class="form-label">Forwarded to:</label>
-                  <input type="text" class="form-control" name="forward" id="forward" placeholder="otheremail@another.domain, [...]" autocomplete="off" aria-describedby="forwardHelpBlock" required pattern="[A-Za-z0-9\+\-_\.]{1,32}@[a-z0-9\-\.]{2,32}\.[a-z]{2,10}.*" maxlength="256">
+                  <input type="text" class="form-control" name="forward" id="forward" placeholder="otheremail@another.domain, [...]" autocomplete="off" aria-describedby="forwardHelpBlock" maxlength="1024">
 				  <div class="invalid-feedback" id="invalid-forward2"></div>
-				  <small id="userHelpBlock" class="form-text text-muted" style="display:block;margin-top:8px;">
+				  <small id="forwardHelpBlock" class="form-text text-muted" style="display:block;margin-top:8px;">
 					Multiple email addresses can be separated by comma.
 				  </small>
                 </div>
@@ -213,12 +211,12 @@
             </div>
 			<div class="row">
               <div class="col-lg-12">
-                <div class="mb-3" id="pwd-container">
+                <div class="mb-3">
                   <label class="form-label">Pipe to program:</label>
-                  <input type="text" class="form-control" name="pipe" id="pipe" placeholder="/full/path/to/script" autocomplete="off" aria-describedby="forwardHelpBlock" required pattern="/.*" maxlength="256">
+                  <input type="text" class="form-control" name="pipe" id="pipe" placeholder="/full/path/to/script" autocomplete="off" aria-describedby="pipeHelpBlock" maxlength="251">
 				  <div class="invalid-feedback" id="invalid-forward3"></div>
-				  <small id="userHelpBlock" class="form-text text-muted" style="display:block;margin-top:8px;">
-					Optional. The script need to be executable and will receive the emails as input (stdin).
+				  <small id="pipeHelpBlock" class="form-text text-muted" style="display:block;margin-top:8px;">
+					Optional. The script needs to be executable and receives each message as input (stdin).
 				  </small>
                 </div>
               </div>
@@ -250,10 +248,8 @@
             <div class="mb-3">
 				<div class="row">
                     <div class="col-5">
-						<input type="text" class="form-control" name="user" id="user2" placeholder="user1" aria-describedby="userHelpBlock" required pattern="[A-Za-z0-9_\-\+\.]+" maxlength="64" autocomplete="off">
-						<div class="invalid-feedback" id="invalid-forward4">
-							Please type email address.
-						</div>
+						<input type="text" class="form-control" name="user" id="user2" placeholder="user1" aria-describedby="userHelpBlock2" maxlength="64" autocomplete="off">
+						<div class="invalid-feedback" id="invalid-forward4"></div>
 					</div>
                     <div class="col-1">
 						<div class="input-group">
@@ -272,20 +268,18 @@
 						</select>
 					</div>
 				</div>
-				<small id="userHelpBlock" class="form-text text-muted" style="display:block;margin-top:8px;">
-					User must be 1-64 characters long, contain letters, numbers, dashes and underscores. If an email account with the same name exists on server, a copy of email will be saved local, aother one forwarded.
+				<small id="userHelpBlock2" class="form-text text-muted" style="display:block;margin-top:8px;">
+					User must be 1-64 characters long, contain letters, numbers, dots, dashes and underscores. If an email account with the same name exists on the server, it keeps a copy of each message and another one is forwarded.
 				</small>
             </div>
 
             <div class="row">
               <div class="col-lg-12">
-                <div class="mb-3" id="pwd-container">
+                <div class="mb-3">
                   <label class="form-label">Forwarded to:</label>
-                  <input type="text" class="form-control" name="forward" id="forward2" placeholder="otheremail@another.domain, [...]" autocomplete="off" aria-describedby="forwardHelpBlock" required pattern="[A-Za-z0-9\+\-_\.]{1,32}@[a-z0-9\-\.]{2,32}\.[a-z]{2,10}.*" maxlength="256">
-				  <div class="invalid-feedback" id="invalid-forward5">
-				  	Please add forwarders.
-				  </div>
-				  <small id="userHelpBlock" class="form-text text-muted" style="display:block;margin-top:8px;">
+                  <input type="text" class="form-control" name="forward" id="forward2" placeholder="otheremail@another.domain, [...]" autocomplete="off" aria-describedby="forwardHelpBlock2" maxlength="1024">
+				  <div class="invalid-feedback" id="invalid-forward5"></div>
+				  <small id="forwardHelpBlock2" class="form-text text-muted" style="display:block;margin-top:8px;">
 					Multiple email addresses can be separated by comma.
 				  </small>
                 </div>
@@ -294,12 +288,12 @@
 
 			<div class="row">
               <div class="col-lg-12">
-                <div class="mb-3" id="pwd-container">
+                <div class="mb-3">
                   <label class="form-label">Pipe to program:</label>
-                  <input type="text" class="form-control" name="pipe" id="pipe2" placeholder="/full/path/to/script" autocomplete="off" aria-describedby="forwardHelpBlock" pattern="/.*" maxlength="256">
+                  <input type="text" class="form-control" name="pipe" id="pipe2" placeholder="/full/path/to/script" autocomplete="off" aria-describedby="pipeHelpBlock2" maxlength="251">
 				  <div class="invalid-feedback" id="invalid-forward6"></div>
-				  <small id="userHelpBlock" class="form-text text-muted" style="display:block;margin-top:8px;">
-					Optional. The script need to be executable and will receive the emails as input (stdin).
+				  <small id="pipeHelpBlock2" class="form-text text-muted" style="display:block;margin-top:8px;">
+					Optional. The script needs to be executable and receives each message as input (stdin).
 				  </small>
                 </div>
               </div>
@@ -324,10 +318,6 @@
     <div class="modal modal-blur fade" id="modal-delete-forwarder" tabindex="-1" role="dialog" aria-hidden="true">
       <div class="modal-dialog modal-sm modal-dialog-centered" role="document">
         <div class="modal-content">
-          <div class="modal-header">
-            <h5 class="modal-title" style="font-size:16pt;margin:40px 0 15px 0;">Delete email forwarder</h5>
-            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-          </div>
           <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
           <div class="modal-status bg-danger"></div>
           <div class="modal-body text-center py-4">
@@ -341,8 +331,8 @@
                 <div class="col"><a href="#" class="btn btn-white w-100" data-bs-dismiss="modal">
                     Cancel
                 </a></div>
-                <div class="col"><button id="submit-btn3" class="btn btn-primary" type="submit">
-					Delete forwarder
+                <div class="col"><button id="submit-btn3" class="btn btn-danger w-100" type="submit">
+					Delete
 				</button></div>
               </div>
             </div>
@@ -428,58 +418,63 @@ jQuery(document).ready(function () {
 	$("#modal-create-forward").on('shown.bs.modal', function() {
 		$('#user').focus();
 	});
+	/* The checks forwarder_create() / forwarder_edit() make, so a wrong field is
+	   shown in the dialog: the address part, the addresses (comma, semicolon or
+	   space between them, at most 20), the pipe (full path of a program), and at
+	   least one address or a pipe. f = [user, forward, pipe, their feedback ids]. */
+	function fwCheck(f) {
+		var bad = {}, u = $.trim($(f[0]).val()), fw = $.trim($(f[1]).val()), pipe = $.trim($(f[2]).val());
+		if (u === '')
+			bad[0] = 'Please type the part before the @.';
+		else if (u.length > 64 || !/^[A-Za-z0-9_+\-]+(\.[A-Za-z0-9_+\-]+)*$/.test(u))
+			bad[0] = 'Use letters, numbers, dots, dashes, + and _ (no dot at the start or end, no two dots together).';
+		var list = fw.split(/[\s,;]+/).filter(function (x) { return x !== ''; });
+		for (var i = 0; i < list.length; i++)
+			if (!/^[^\s@]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}$/.test(list[i])) {
+				bad[1] = list[i] + ' is not an email address.';
+				break;
+			}
+		if (!bad[1] && list.length > 20)
+			bad[1] = 'A forwarder can send to up to 20 addresses.';
+		if (pipe !== '' && (!/^\/[A-Za-z0-9._\/+\-]{1,250}$/.test(pipe) || pipe.indexOf('/../') !== -1))
+			bad[2] = 'A pipe must be the full path of a program, like /home/user/bin/script.';
+		if (list.length === 0 && pipe === '')
+			bad[1] = 'Give at least one address to forward to, or a pipe.';
+		$(f.slice(0, 3).join(',')).removeClass('is-invalid');
+		var first = null;
+		for (var k = 0; k < 3; k++)
+			if (bad[k]) {
+				$(f[3 + k]).text(bad[k]);
+				$(f[k]).addClass('is-invalid');
+				if (first === null) first = f[k];
+			}
+		if (first !== null) $(first).focus();
+		return first === null;
+	}
+	var fwCreate = ['#user', '#forward', '#pipe', '#invalid-forward', '#invalid-forward2', '#invalid-forward3'];
+	var fwEdit   = ['#user2', '#forward2', '#pipe2', '#invalid-forward4', '#invalid-forward5', '#invalid-forward6'];
+	$('#create-forwarder, #edit-forwarder').on('input', '.is-invalid', function () { $(this).removeClass('is-invalid'); });
+
 	$("#create-forwarder").submit(function(event) {
 		event.preventDefault();
-		//if ($('#create-forwarder')[0].checkValidity() === false) {
-		if (!$('#user').is(':valid') || (!$('#forward').is(':valid') && !$('#pipe').is(':valid'))) {
-			event.stopPropagation();
-			if(!$('#user').is(':valid')) {
-				$('#user').focus();
-			} else if(!$('#forward').is(':valid') && !$('#pipe').is(':valid')) {
-				$('#forward').focus();
+		if (!fwCheck(fwCreate))
+			return;
+		jQuery.ajax({
+			method: "POST",
+			url: "./ajax-forward/",
+			data: { action: 'ajax-forward', user: $('#user').val(), domain: $('#domain').val(), forward: $('#forward').val(), pipe: $('#pipe').val() }
+		}).done(function( msg ) {
+			msg = $.trim(msg);
+			if(msg != '') {
+				// "Error: Forwarder: ..." / "Error: Pipe: ..." / anything else = the address
+				var m = /^Error: (Forwarder|Pipe): /.exec(msg), k = m ? (m[1] === 'Forwarder' ? 1 : 2) : 0;
+				$(fwCreate[3 + k]).text(msg.replace(/^Error: ((Forwarder|Pipe): )?/, ''));
+				$(fwCreate[k]).addClass('is-invalid').focus();
 			} else {
-				console.log('not valid');
-				$('#forward').is(':valid');
-				$('#pipe').is(':valid');
+				$('#submit-btn').prop('disabled', true).text('Creating ...');
+				$("#create-forwarder").unbind('submit').submit();
 			}
-		} else if($('#user').is(':valid')) {
-			jQuery.ajax({
-				method: "POST",
-				url: "./ajax-forward/",
-				data: { action: 'ajax-forward', user: $('#user').val(), domain: $('#domain').val(), forward: $('#forward').val(), pipe: $('#pipe').val() }
-			}).done(function( msg ) {
-				if(msg != '') {
-					console.log(msg.substring(0,16));
-					if(msg.substring(0,16)=='Error: Forwarder') {
-						$('#invalid-forward2').html(msg);
-						$('#forward').addClass('is-invalid');
-						$('#forward').removeClass('was-validated');
-					} else if(msg.substring(0,11)=='Error: Pipe') {
-						$('#invalid-forward3').html(msg);
-						$('#pipe').addClass('is-invalid');
-						$('#pipe').removeClass('was-validated');
-					} else {
-						$('#invalid-forward').html(msg);
-						$('#user').addClass('is-invalid');
-						$('#user').removeClass('was-validated');
-					}
-					$("#create-forwarder").removeClass('was-validated');
-				} else {
-					$('#invalid-forward').html('');
-					$('#invalid-forward2').html('');
-					$('#invalid-forward3').html('');
-					$('#user').removeClass('is-invalid');
-					$('#user').addClass('was-validated');
-					$('#forward').removeClass('is-invalid');
-					$('#forward').addClass('was-validated');
-					$('#pipe').removeClass('is-invalid');
-					$('#pipe').addClass('was-validated');
-					$("#create-forwarder").removeClass('is-invalid');
-					//$("#create-forwarder").addClass('was-validated');
-					$("#create-forwarder").unbind('submit').submit();
-				}
-			});
-		}
+		});
   	});
 
 	$('#edit-forwarder').on('show.bs.modal', function (event) {
@@ -492,7 +487,11 @@ jQuery(document).ready(function () {
 		//console.log(forwardto);
 		
 		$('#forwarder-edit').val(forwarder);
-		$('#forwarder-title').html(forwarder);
+		$('#forwarder-title').text(forwarder);
+		// the dialog is shared by every row: empty the pipe, or the last
+		// forwarder's pipe would be saved into this one
+		$('#pipe2').val('');
+		$('#user2, #forward2, #pipe2').removeClass('is-invalid');
 		const userdomain = forwarder.split('@');
 		// console.log(userdomain[0]);
 		// console.log(userdomain[1]);
@@ -513,59 +512,23 @@ jQuery(document).ready(function () {
 
 	$("#edit-forwarder").submit(function(event) {
 		event.preventDefault();
-		// Validate field by field (like the create form): the pipe is optional, so
-		// a whole-form checkValidity() would fail on an empty pipe with no branch
-		// left to report it — the click would silently do nothing.
-		var okUser  = $('#user2').is(':valid');
-		var okFwd   = $('#forward2').is(':valid');
-		var okPipe  = $('#pipe2').is(':valid');
-		var hasFwd  = $.trim($('#forward2').val()) !== '';
-		var hasPipe = $.trim($('#pipe2').val()) !== '';
-		if (!okUser || !okPipe || (!hasFwd && !hasPipe) || (hasFwd && !okFwd)) {
-			if(!okUser) {
-				$('#invalid-forward4').html('User is not corrent.');
-				$('#user2').addClass('is-invalid');
-				$('#user2').removeClass('was-validated');
-				$("#edit-forwarder").removeClass('was-validated');
-				$('#user2').focus();
-			} else if(!okPipe) {
-				$('#invalid-forward6').html('Pipe must be a full path starting with /.');
-				$('#pipe2').addClass('is-invalid');
-				$('#pipe2').removeClass('was-validated');
-				$("#edit-forwarder").removeClass('was-validated');
-				$('#pipe2').focus();
-			} else {
-				$('#invalid-forward5').html('Forward address is not corrent.');
-				$('#forward2').addClass('is-invalid');
-				$('#forward2').removeClass('was-validated');
-				$("#edit-forwarder").removeClass('was-validated');
-				$('#forward2').focus();
-			}
-			event.stopPropagation();
-		} else {
-			$('#user2, #forward2, #pipe2').removeClass('is-invalid');
-			$("#edit-forwarder").addClass('was-validated');
-			$('#submit-btn2').prop('disabled', true);
-//			console.log('submit');
-			$("#edit-forwarder").unbind('submit').submit();
-		}
+		if (!fwCheck(fwEdit))
+			return;
+		$('#submit-btn2').prop('disabled', true);
+		$("#edit-forwarder").unbind('submit').submit();
   	});
 
 	$('#delete-forwarder').on('show.bs.modal', function (event) {
-		console.log(event);
 		// Button that triggered the modal
 		var button = event.relatedTarget;
 		// Extract info from data-bs-* attributes
 		var forwarder = button.getAttribute('data-bs-forwarder');
-		console.log(forwarder);
 		$('#forwarder-delete').val(forwarder);
-		$('#forwarder-title3').html(forwarder);
+		$('#forwarder-title3').text(forwarder);
   	});
 
-	$("#delete-forward").submit(function(event) {
-	//	event.preventDefault();
-	//	event.stopPropagation();
-		$('#submit-btn3').prop('disabled', true);
+	$("#delete-forwarder").submit(function(event) {
+		$('#submit-btn3').prop('disabled', true).text('Deleting ...');
 		$("#delete-forwarder").unbind('submit').submit();
   	});
 

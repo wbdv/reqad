@@ -173,6 +173,9 @@
                     <span class="ms-auto">
                       <?php if (!$sa['installed']) { ?>
                         <span class="badge border bg-red-lt">not installed</span><?=doc_hint('email#spamassassin', 'How to install SpamAssassin');?>
+                      <?php } elseif ($spamd['active'] && ($sa_paused = (int)@filemtime(SPAMD_PAUSE_FLAG))) {
+                        /* monit paused the scan: spamd does not answer, mail goes on unchecked */ ?>
+                        <span class="badge border bg-red-lt" title="spamd does not answer, so incoming mail is delivered without a spam check until it does (since <?=h(date('Y-m-d H:i', $sa_paused));?>)">paused since <?=h(date((date('Y-m-d', $sa_paused) === date('Y-m-d')) ? 'H:i' : 'M j H:i', $sa_paused));?></span>
                       <?php } elseif ($spamd['active']) { ?>
                         <span class="badge border bg-green-lt" title="Port: <?=h($spamd['ports']);?>">running</span>
                       <?php } else { ?>
@@ -251,7 +254,11 @@
                       if      ($clam['exim_mode'] === 'deny') { $vbadge = 'bg-green-lt';  $vlabel = 'rejecting infected'; }
                       else if ($clam['exim_mode'] === 'tag')  { $vbadge = 'bg-blue-lt';   $vlabel = 'tagging only'; }
                       else                                    { $vbadge = 'bg-yellow-lt'; $vlabel = 'not wired into exim'; }
-                    ?><span class="badge border <?=$vbadge;?>"><?=$vlabel;?></span><?php if ($clam['exim_mode'] === 'disabled') echo doc_hint('email#clamav-scanning', 'What the scanning modes do');?></dd>
+                    ?><span class="badge border <?=$vbadge;?>"><?=$vlabel;?></span><?php if ($clam['exim_mode'] === 'disabled') echo doc_hint('email#clamav-scanning', 'What the scanning modes do');
+                      /* monit paused the scan: clamd does not answer, mail goes on unscanned */
+                      if ($clam['exim_mode'] !== 'disabled' && !empty($clam['paused'])) { ?>
+                        <span class="badge border bg-red-lt" title="clamd does not answer, so incoming mail is delivered without a virus scan until it does (since <?=h(date('Y-m-d H:i', $clam['paused']));?>)">paused since <?=h(date((date('Y-m-d', $clam['paused']) === date('Y-m-d')) ? 'H:i' : 'M j H:i', $clam['paused']));?></span>
+                    <?php } ?></dd>
                     <dt>Extra databases</dt>
                     <dd><?php if ($clam['third_party'] === 0) { ?><span class="badge border bg-yellow-lt ms-1">official only</span><?php } else { ?><span class="badge border bg-green-lt ms-1" title="<?php foreach ($clam['feeds'] as $f) echo h($f['name']).' ';?>">Yes</span><?php } ?></dd>
                   </dl>

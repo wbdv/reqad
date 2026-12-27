@@ -52,7 +52,7 @@ if ! systemctl is-active --quiet pdns; then
         exit
     fi
 else
-	echo -n "PowerDNS status                      ";
+	echo -n "PowerDNS status                     ";
     echo -ne "[${GREEN} RUNNING ${NC}] "
     echo -n 'pdns '
     echo -n `rpm -qi pdns | grep 'Version' | awk {'print $3'}`

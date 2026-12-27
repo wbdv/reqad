@@ -463,7 +463,7 @@ $([ -f /etc/nginx/reqad-mailing-lists.conf ] && echo "    include /etc/nginx/req
             fastcgi_pass    ${upstream};
         }
 
-        location ~* \\.(js|css|png|jpg|jpeg|gif|ico|woff2)\$ {
+        location ~* \\.(js|css|png|jpg|jpeg|gif|ico|woff2|woff|webp|avif|svg)\$ {
             expires max;
             log_not_found off;
         }
@@ -537,7 +537,7 @@ $([ -f /etc/nginx/reqad-mailing-lists.conf ] && echo "    include /etc/nginx/req
             fastcgi_pass    ${upstream};
         }
 
-        location ~* \\.(js|css|png|jpg|jpeg|gif|ico|woff2)\$ {
+        location ~* \\.(js|css|png|jpg|jpeg|gif|ico|woff2|woff|webp|avif|svg)\$ {
             expires max;
             log_not_found off;
         }

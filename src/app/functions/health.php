@@ -143,6 +143,9 @@ function health_checks() {
 		'rbl'        => array('label' => 'Server IP on mail blocklists',   'scope' => 'server',  'run' => 'health_check_rbl'),
 		'spamhaus'   => array('label' => 'Spamhaus checks on incoming mail get answers', 'scope' => 'server', 'run' => 'health_check_spamhaus'),
 		'mail_queue' => array('label' => 'Mail queue',                     'scope' => 'server',  'run' => 'health_check_mail_queue'),
+		'clamav'     => array('label' => 'Virus scanning of incoming mail: clamd answers, a hung clamd cannot stop mail', 'scope' => 'server', 'run' => 'health_check_clamav'),
+		'spamd'      => array('label' => 'Spam scanning of incoming mail: spamd answers, a hung spamd cannot hold mail up', 'scope' => 'server', 'run' => 'health_check_spamd'),
+		'smtp_out'   => array('label' => 'Outgoing mail reaches other mail servers (port 25)', 'scope' => 'server', 'run' => 'health_check_smtp_out'),
 		'mailing_lists_run' => array('label' => 'Mailing lists: delivery, list pages and the mail server\'s part', 'scope' => 'server', 'run' => 'health_check_mailing_lists_run'),
 		'webmail'    => array('label' => 'Webmail on its own port (2096)', 'scope' => 'server',  'run' => 'health_check_webmail'),
 		'http3'      => array('label' => 'HTTP/3: every site has it, UDP port 443 answers', 'scope' => 'server', 'run' => 'health_check_http3'),
@@ -438,7 +441,8 @@ function health_check_ssl() {
 		} else {
 			/* how it renews (app/functions/ssl_renew.php) */
 			$issuer = (string)($c['issuer']['O'] ?? ($c['issuer']['CN'] ?? ''));
-			$kind = ssl_renew_kind(array('issuer' => $issuer, 'lets_encrypt' => strpos((string)$c['_file'], '/etc/letsencrypt/') === 0));
+			$kind = ssl_renew_kind(array('issuer' => $issuer, 'lets_encrypt' => strpos((string)$c['_file'], '/etc/letsencrypt/') === 0,
+			                             'keep' => isset(ssl_keep_list()[strtolower($domain)])));
 			if ($kind === 'auto' && ($user === '' || ssl_free_error($user) !== ''))
 				$kind = 'manual';
 			$title = "Certificate of $what expires in $days day".($days == 1 ? '' : 's');
@@ -1206,6 +1210,97 @@ function health_check_webmail() {
 	return array();
 }
 
+/* ClamAV in exim's DATA ACL (reqad-clamav). On s10 (2026-12-24) a clamd
+   thread stuck in the kernel froze clamd: every message waited 2 minutes, then
+   the socket's backlog filled and exim's children hung in connect() until no
+   connection slot was left - all mail in and out stopped for hours. Since
+   reqad-clamav 1.0.2 monit creates CLAMAV_PAUSE_FLAG while clamd does not
+   answer and exim skips the scan meanwhile. Says: scanning paused (critical,
+   with why: stuck in the kernel = only a reboot helps), or nothing would pause
+   it (old reqad-clamav, monit missing / stopped / not reading our check). A
+   pause left behind while clamd answers (monit lost its state) is lifted here.
+   Nothing while exim does not scan. */
+function health_check_clamav() {
+	$conf = (string)@file_get_contents('/etc/exim/exim.conf');
+	if (strpos($conf, '### --- Reqad managed (clamav-scanner) --- ###') === false)
+		return array();
+	$fix = '/email/';
+	clearstatcache();
+	if (file_exists(CLAMAV_PAUSE_FLAG)) {
+		if (clamav_ping()) {
+			@unlink(CLAMAV_PAUSE_FLAG);
+		} else {
+			$since = (int)@filemtime(CLAMAV_PAUSE_FLAG);
+			$st = clamav_process_state();
+			if ($st['stuck'])
+				$why = 'A clamd thread is stuck in the kernel ('.implode(', ', $st['stuck']).'), so clamd can be neither stopped nor started again: only a reboot of the server helps. Until then mail keeps flowing, unscanned.';
+			else if (!$st['running'])
+				$why = 'clamd is not running. Start it: systemctl start clamd (its log: /var/log/clamav/clamd.log).';
+			else
+				$why = 'clamd runs but does not answer. Try: systemctl restart clamd (its log: /var/log/clamav/clamd.log); if that hangs, a reboot helps.';
+			return array(health_item('clamav', '', 'paused', 'critical', 'Virus scanning of incoming mail is paused: clamd does not answer',
+			                         'Since '.($since ? date('Y-m-d H:i', $since) : '?').' incoming mail is delivered without a virus scan, so that it is not held up. The scan starts again by itself once clamd answers. '.$why,
+			                         $fix, 'Email'));
+		}
+	}
+	$helper = '/usr/libexec/reqad/clamav-monit.sh';
+	if (!is_executable($helper))
+		return array(health_item('clamav', '', 'guard', 'warning', 'A hung virus scanner can stop all incoming mail',
+		                         'Exim scans incoming mail with ClamAV, but this reqad-clamav is older than 1.0.2: if clamd hangs, every message waits for it until the mail server takes no more connections. Update it: dnf update reqad-clamav (monit then pauses the scan while clamd does not answer).',
+		                         $fix, 'Email'));
+	$state = trim((string)shell_exec(escapeshellarg($helper).' status 2>/dev/null'));
+	$says = array(
+		'no-monit'      => 'monit is not installed, so nothing pauses the virus scan when clamd hangs (each message then waits up to 30 seconds for it). Install it: dnf install monit, then '.$helper.' install and systemctl enable --now monit.',
+		'missing'       => 'monit has no check for clamd, so nothing pauses the virus scan when clamd hangs (each message then waits up to 30 seconds for it). Add it: '.$helper.' install',
+		'monit-stopped' => 'monit is not running, so nothing pauses the virus scan when clamd hangs (each message then waits up to 30 seconds for it). Start it: systemctl enable --now monit',
+		'not-loaded'    => 'monit does not know its clamd check (/etc/monit.d/reqad-clamav), so nothing pauses the virus scan when clamd hangs. /etc/monitrc must have the line include /etc/monit.d/* - then: monit reload',
+	);
+	if (isset($says[$state]))
+		return array(health_item('clamav', '', 'guard', 'warning', 'Nothing pauses virus scanning if clamd hangs', $says[$state], $fix, 'Email'));
+	return array();
+}
+
+/* SpamAssassin in exim's DATA ACL (scripts/update/setup_spam_score_logging.sh):
+   while spamd does not answer, monit's check (setup_spamd_monit.sh) creates
+   SPAMD_PAUSE_FLAG and exim delivers without a spam scan instead of waiting.
+   Says so while it lasts, removes a flag left behind while spamd answers, and
+   warns when nothing would pause the scan. */
+function health_check_spamd() {
+	$conf = (string)@file_get_contents('/etc/exim/exim.conf');
+	if (strpos($conf, '  # SpamAssassin — inbound mail only.') === false)
+		return array();
+	$fix = '/email/';
+	clearstatcache();
+	if (file_exists(SPAMD_PAUSE_FLAG)) {
+		if (spamd_ping()) {
+			@unlink(SPAMD_PAUSE_FLAG);
+		} else {
+			$since = (int)@filemtime(SPAMD_PAUSE_FLAG);
+			$running = trim((string)shell_exec("pgrep -f 'bin/spamd( |$)' 2>/dev/null")) !== '';
+			$why = $running
+				? 'spamd runs but does not answer. Try: systemctl restart spamassassin (its lines are in /var/log/maillog).'
+				: 'spamd is not running. Start it: systemctl start spamassassin (its lines are in /var/log/maillog).';
+			return array(health_item('spamd', '', 'paused', 'critical', 'Spam scanning of incoming mail is paused: spamd does not answer',
+			                         'Since '.($since ? date('Y-m-d H:i', $since) : '?').' incoming mail is delivered without a spam check, so that it is not held up. The check starts again by itself once spamd answers. '.$why,
+			                         $fix, 'Email'));
+		}
+	}
+	$helper = _PATH.'/scripts/update/setup_spamd_monit.sh';
+	if (!is_file($helper))
+		return array();
+	$state = trim((string)shell_exec('bash '.escapeshellarg($helper).' status 2>/dev/null'));
+	$wait = ' (each message then waits up to 30 seconds for it)';
+	$says = array(
+		'no-monit'      => 'monit is not installed, so nothing pauses the spam check when spamd hangs'.$wait.'. Install it: dnf install monit, systemctl enable --now monit, then bash '.$helper,
+		'missing'       => 'monit has no check for spamd, so nothing pauses the spam check when spamd hangs'.$wait.'. Add it: bash '.$helper,
+		'monit-stopped' => 'monit is not running, so nothing pauses the spam check when spamd hangs'.$wait.'. Start it: systemctl enable --now monit',
+		'not-loaded'    => 'monit does not know its spamd check (/etc/monit.d/reqad-spamd), so nothing pauses the spam check when spamd hangs. /etc/monitrc must have the line include /etc/monit.d/* - then: monit reload',
+	);
+	if (isset($says[$state]))
+		return array(health_item('spamd', '', 'guard', 'warning', 'Nothing pauses spam scanning if spamd hangs', $says[$state], $fix, 'Email'));
+	return array();
+}
+
 function health_check_mail_queue() {
 	global $ini;
 	if (!feature_enabled($ini, 'email'))
@@ -1215,6 +1310,101 @@ function health_check_mail_queue() {
 		return array();
 	return array(health_item('mail_queue', '', 'queue', $n >= 1000 ? 'critical' : 'warning', number_format($n).' messages wait in the mail queue',
 	                         'A full queue usually means a remote server refuses our mail, or an account sends spam.', '/email/', 'Mail queue'));
+}
+
+/* Outgoing mail on port 25. Many providers block it on new servers, and then
+   every message to another domain waits in the queue ("Connection timed out")
+   until it bounces days later, while mail between mailboxes here still
+   arrives. Mail between servers only ever uses port 25 (465 / 587 are for mail
+   apps signing in to their own provider), so only the provider opening it or
+   a relay gets around it. Asks the MX hosts of a few big mail services, all at
+   once (health_smtp_out_probe()); any greeting is enough. Root runs it, so
+   csf's SMTP_BLOCK (non-root users only) is no obstacle, but its TCP_OUT is.
+   Nothing is said without DNS or without the rest of the internet, or when
+   exim.conf was given a relay by hand. */
+function health_check_smtp_out() {
+	global $ini;
+	if (!feature_enabled($ini, 'email') || !is_file('/etc/exim/exim.conf'))
+		return array();
+	$conf = (string)@file_get_contents('/etc/exim/exim.conf');
+	if (preg_match('/^[ \t]*(ROUTER_SMARTHOST[ \t]*=|smarthost[ \t]*:)/m', $conf))
+		return array();
+	$p = health_smtp_out_probe();
+	if ($p === null || $p['ok'] || !$p['online'])
+		return array();
+	$n = mq_count();
+	$sev = $n > 0 ? 'critical' : 'warning';
+	$waiting = $n > 0 ? ' '.number_format($n).($n == 1 ? ' message waits' : ' messages wait').' in the queue now.' : '';
+	$csf = '/etc/csf/csf.conf';
+	if (is_readable($csf) && preg_match('/^TCP_OUT\s*=\s*"([^"]*)"/m', (string)@file_get_contents($csf), $m)
+	    && !in_array('25', array_map('trim', explode(',', $m[1])), true))
+		return array(health_item('smtp_out', '', 'firewall', $sev, 'The firewall does not let mail out on port 25',
+		                         'Port 25 is not in TCP_OUT in '.$csf.', so this server cannot hand mail to other mail servers.'.$waiting
+		                         .' Add 25 to TCP_OUT and run csf -r.', '/email/', 'Mail queue'));
+	return array(health_item('smtp_out', '', 'blocked', $sev, 'This server cannot send mail to other servers: port 25 is blocked',
+	                         'Connections to port 25 of '.implode(', ', $p['tried']).' get no answer, while the rest of the internet answers.'
+	                         .' Mail between servers always uses port 25, so messages to other domains wait in the queue and are returned after a few days; mail between mailboxes on this server still arrives.'.$waiting
+	                         .' Many providers block port 25 on new servers: ask yours to open it (Hetzner, for one, lets you turn it on in its admin panel). Once it is open, Run queue on the mail queue page sends what waits.',
+	                         '/email/', 'Mail queue'));
+}
+
+/* Tries port 25 of the first MX host of a few big mail services (IPv4 and
+   IPv6) all at once for at most $wait seconds. array('ok' => a server
+   answered, 'online' => when none did: https to the internet works,
+   'tried' => the services' names), or null when DNS gave no addresses. */
+function health_smtp_out_probe($wait = 8, $port = 25) {
+	$services = array('gmail.com' => 'Gmail', 'outlook.com' => 'Outlook', 'yahoo.com' => 'Yahoo');
+	$addrs = array();
+	$tried = array();
+	foreach ($services as $domain => $name) {
+		$mx = @dns_get_record($domain, DNS_MX);
+		if (!$mx) continue;
+		usort($mx, function ($a, $b) { return $a['pri'] - $b['pri']; });
+		$host = rtrim($mx[0]['target'], '.');
+		$v4 = @gethostbynamel($host);
+		if ($v4) $addrs[] = $v4[0];
+		$v6 = @dns_get_record($host, DNS_AAAA);
+		if ($v6 && isset($v6[0]['ipv6'])) $addrs[] = '['.$v6[0]['ipv6'].']';
+		if ($v4 || $v6) $tried[] = $name;
+	}
+	if (!$addrs)
+		return null;
+	$socks = array();
+	foreach ($addrs as $a) {
+		$s = @stream_socket_client('tcp://'.$a.':'.(int)$port, $en, $es, $wait, STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT);
+		if ($s) {
+			stream_set_blocking($s, false);
+			$socks[] = $s;
+		}
+	}
+	$ok  = false;
+	$end = microtime(true) + $wait;
+	while ($socks && !$ok && ($left = $end - microtime(true)) > 0) {
+		$r = $socks;
+		$w = $e = null;
+		if (@stream_select($r, $w, $e, (int)$left, (int)(($left - floor($left)) * 1000000)) === false)
+			break;
+		foreach ($r as $s) {
+			$d = @fread($s, 512);
+			if (is_string($d) && $d !== '') {
+				$ok = true;   /* a greeting, even a refusal: port 25 got through */
+				break;
+			}
+			/* refused or reset: readable with nothing to read */
+			$i = array_search($s, $socks, true);
+			@fclose($s);
+			unset($socks[$i]);
+		}
+	}
+	foreach ($socks as $s)
+		@fclose($s);
+	$online = true;
+	if (!$ok) {
+		$s = @stream_socket_client('tcp://www.google.com:443', $en, $es, 5);
+		$online = (bool)$s;
+		if ($s) @fclose($s);
+	}
+	return array('ok' => $ok, 'online' => $online, 'tried' => $tried);
 }
 
 /* Root's mail without a root: alias (forwarding off in Settings): kept in

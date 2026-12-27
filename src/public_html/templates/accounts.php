@@ -135,7 +135,7 @@
 	flush();
 	ob_start();
 	if($nb_accounts == 0 ) { ?>
-		<p style="padding:14px;">There are no accouns created on this server.</p>
+		<p style="padding:14px;">There are no accounts created on this server.</p>
 <? 	} else { ?>
 
 		<style>
@@ -391,7 +391,7 @@
               <div class="col-lg-6">
                 <div class="mb-3" id="pwd-container">
                   <label class="form-label">Password</label>
-                  <input type="text" class="form-control" name="password" id="password" autocomplete="off" aria-describedby="passwordHelpBlock" required pattern="[^ ]{8,24}" maxlength="24">
+                  <input type="text" class="form-control" name="password" id="password" autocomplete="off" aria-describedby="passwordHelpBlock" required pattern="[^ :]{8,24}" maxlength="24">
                   <div class="pwstrength_viewport_progress"></div>
                 </div>
               </div>
@@ -506,7 +506,10 @@
               <div class="col-lg-6">
                 <div class="mb-3" id="pwd-container2">
                   <label class="form-label">New password:</label>
-                  <input type="text" class="form-control" name="password" id="password2" autocomplete="off" aria-describedby="passwordHelpBlock" required pattern="[^ ]{8,24}" maxlength="24">
+                  <input type="text" class="form-control" name="password" id="password2" autocomplete="off" aria-describedby="passwordHelpBlock2" pattern="[^ :]{8,24}" maxlength="24">
+                  <div class="invalid-feedback">
+                    The password must be 8-24 characters, without spaces or a colon (:).
+                  </div>
                   <div class="pwstrength_viewport_progress"></div>
                 </div>
               </div>
@@ -516,13 +519,10 @@
                 <input type="button" value="Hide password" class="btn btn-white" onClick="if($(this).val()=='Hide password') { $('#password2').attr('type', 'password');$(this).val('Show password'); } else {$('#password2').attr('type', 'text');$(this).val('Hide password'); }">
                 </div>
               </div>
-              <small id="passwordHelpBlock" class="form-text text-muted" style="display:block;margin-top:-8px;">
+              <small id="passwordHelpBlock2" class="form-text text-muted" style="display:block;margin-top:-8px;">
                 Enter a new password only if you want to change the existing one.
                 Your password must be 8-24 characters long, contain letters and numbers, and must not contain spaces.
               </small>
-              <div class="invalid-feedback">
-                Please enter a password.
-              </div>
             </div>
 
 
@@ -545,7 +545,7 @@
 						<? endforeach; ?>
 					<? endif; ?>
         		    </select>
-		            <div class="invalid-feedback" id="invalid-user">
+		            <div class="invalid-feedback" id="invalid-phpversion">
         		        Please select a php version to use on this account.
             		</div>
            		</div>
@@ -570,6 +570,9 @@
                 <div class="mb-3">
           			<label class="form-label">Contact email:</label>
 					<input type="email" class="form-control" name="contact" id="contact-edit" maxlength="254" autocomplete="off" placeholder="none">
+					<div class="invalid-feedback">
+						Please enter a valid email address, or leave it empty.
+					</div>
 				</div>
 			  </div>
               <div class="col-lg-6">
@@ -621,10 +624,6 @@
     <div class="modal modal-blur fade" id="modal-delete-account" tabindex="-1" role="dialog" aria-hidden="true">
       <div class="modal-dialog modal-sm modal-dialog-centered" role="document">
         <div class="modal-content">
-          <div class="modal-header">
-            <h5 class="modal-title" style="font-size:16pt;margin:40px 0 15px 0;">Delete account <span id="user-title"></span></h5>
-            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-          </div>
           <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
           <div class="modal-status bg-danger"></div>
           <div class="modal-body text-center py-4">
@@ -638,7 +637,7 @@
                 <div class="col"><a href="#" class="btn btn-white w-100" data-bs-dismiss="modal">
                     Cancel
                 </a></div>
-                <div class="col"><button id="submit-btn3" class="btn btn-primary" type="submit">
+                <div class="col"><button id="submit-btn3" class="btn btn-danger w-100" type="submit">
 					Delete account
 				</button></div>
               </div>
@@ -859,9 +858,13 @@ jQuery(document).ready(function () {
 		event.preventDefault();
 		if ($('#create-account')[0].checkValidity() === false) {
 			event.stopPropagation();
-			if(!$('#domain').is(':valid')) {
-				$('#domain').focus();
+			// show the messages of every field that is still wrong, not only the domain's
+			var u = $('#user').val();
+			if (!$('#user').is(':valid')) {
+				$('#invalid-user').text(u == '' ? 'Please enter a username.' : 'Username must start with a letter and be 2-16 lowercase letters and numbers.');
 			}
+			$("#create-account").addClass('was-validated');
+			$('#create-account').find(':invalid').not('form').first().focus();
 		} else {
 		if($('#domain').is(':valid')) {
 			jQuery.ajax({
@@ -923,10 +926,11 @@ jQuery(document).ready(function () {
 		else
 			var hasemail = false;
 		$('#user-edit').val(user);
-		$('#user-title').html(user);
+		$('#user-title').text(user);
 		$('#domain-edit').val(domain);
-		$('#domain-title').html(domain);
+		$('#domain-title').text(domain);
 		$('#password2').val('');
+		$('#edit-account .is-invalid').removeClass('is-invalid');
 		// Advanced settings (premium) — point the link at this account's page
 		$('#advanced-settings-link').attr('href', '/account/' + user + '/');
 	<?php if($modphp): ?>
@@ -945,9 +949,23 @@ jQuery(document).ready(function () {
   	});
 
 	$("#edit-account").submit(function(event) {
+		event.preventDefault();
+		// the password is optional here: only a typed one is checked (pattern);
+		// mark just the wrong fields, so the empty ones get no green tick
+		var form = $('#edit-account');
+		form.find('.is-invalid').removeClass('is-invalid');
+		if (form[0].checkValidity() === false) {
+			var bad = form.find('input:invalid, select:invalid');
+			bad.addClass('is-invalid');
+			bad.first().focus();
+			return;
+		}
 		$('#submit-btn2').prop('disabled', true);
-		$("#edit-account").unbind('submit').submit();
+		form.unbind('submit').submit();
   	});
+	$('#edit-account').on('input change', '.is-invalid', function() {
+		if (this.checkValidity()) $(this).removeClass('is-invalid');
+	});
 
 	$('#delete-account').on('show.bs.modal', function (event) {
 		//console.log(event);
@@ -956,13 +974,11 @@ jQuery(document).ready(function () {
 		// Extract info from data-bs-* attributes
 		var user = button.getAttribute('data-bs-user');
 		$('#user-delete').val(user);
-		$('#user-title2').html(user);
+		$('#user-title2').text(user);
   	});
 
 	$("#delete-account").submit(function(event) {
-	//	event.preventDefault();
-	//	event.stopPropagation();
-		$('#submit-btn3').prop('disabled', true);
+		$('#submit-btn3').prop('disabled', true).text('Deleting ...');
 		$("#delete-account").unbind('submit').submit();
   	});
 

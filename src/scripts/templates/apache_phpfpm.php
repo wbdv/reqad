@@ -80,16 +80,16 @@ if($errmsg=='') {
 
 	if($letsencrypt) {
 		$IP = trim(shell_exec("/usr/sbin/ip address show | grep 'scope global' | grep 'inet ' | head -n 1 | awk {'print \$2'} | awk -F/ {'print \$1'}"));
-		$domain_main = (trim(shell_exec('dig +short a '.escapeshellarg($domain))) == $IP);
+		$domain_main = dns_name_points_here($domain, $IP, 15);
 		$domain_www  = strpos(' '.$names.' ', ' www.'.$domain.' ') !== false
-		               && trim(shell_exec('dig +short a '.escapeshellarg('www.'.$domain))) == $IP;
+		               && dns_name_points_here('www.'.$domain, $IP);
 		/* the flash-message token from account_create() (hex), for the "certificate ready" toast */
 		$ssltok = isset($sslmsgtoken) && $sslmsgtoken !== '' ? ' '.$sslmsgtoken : '';
 		if($domain_main) {
 			$names = $domain.($domain_www ? ',www.'.$domain : '');
 			shell_exec(__DIR__.'/../obtain_letsencrypt_cert.sh '.escapeshellarg($names).$ssltok.' 2>/dev/null >/dev/null &');
 		} else {
-			$errmsg = "Error: Cannot obtain an Let's Encrypt certificate because domain $domain does not resolve to this server IP $IP.";
+			$errmsg = "Error: Cannot obtain a Let's Encrypt certificate because domain $domain does not resolve to this server IP $IP.";
 			error_log($errmsg."\n", 3, __DIR__.'/../../log/debug_log');
 		}
 	}

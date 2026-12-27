@@ -1771,7 +1771,8 @@ function plugin_for_action($action) {
  *   account.contact_changed [account, email, old]  account.notify_changed [account, kinds]
  *   account.notified [account, kind, to, subject]  (app/functions/notify.php: the account panel's Profile page)
  *   ssl.issued       [account, domain, names]   (a Let's Encrypt certificate, domains.php)
- *   ssl.renewed      [account, domain, was]     (a free certificate from elsewhere replaced by Let's Encrypt: was = its issuer; ssl_renew.php)
+ *   ssl.renewed      [account, domain, was]     (a free certificate from elsewhere replaced by Let's Encrypt: was = its issuer; ssl_renew.php.
+ *                                              ca digicert: reissued by the add-on; ca own: `reqad ssl install` / the SSL page's own certificate)
  *   wordpress.scanned [account, added, removed] (installs found / gone, app/functions/wordpress.php)
  *   wordpress.updated [account, domain, what, items]
  *   wordpress.installed [account, domain, path, database]
@@ -7711,7 +7712,67 @@ function clamav_summary() {
 		if (in_array($m, array('disabled', 'tag', 'deny'), true)) $out['exim_mode'] = $m;
 	}
 
+	/* since when monit has paused the scan (clamd not answering), 0 = not;
+	   /run/clamd is clamav:exim 0750, so ask as root */
+	$out['paused'] = (int)trim((string)shell_exec('sudo stat -c %Y '.escapeshellarg(CLAMAV_PAUSE_FLAG).' 2>/dev/null'));
+
 	return $out;
+}
+
+/* monit (reqad-clamav's /etc/monit.d/reqad-clamav) creates this file while
+   clamd does not answer and removes it when it does; exim's ACL skips the
+   virus scan while it is there (clamav-exim-wire.sh). */
+define('CLAMAV_PAUSE_FLAG', '/run/clamd/reqad-scan-paused');
+
+/* Does clamd answer PING within $timeout seconds? Root only (the socket is
+   clamav:exim 0660). A full listen backlog fails at once: the connect does
+   not wait. */
+function clamav_ping($timeout = 3) {
+	$fp = @stream_socket_client('unix:///run/clamd/clamd.sock', $en, $es, $timeout);
+	if (!$fp) return false;
+	stream_set_timeout($fp, $timeout);
+	$ok = @fwrite($fp, "zPING\0") === 6 && trim((string)@fread($fp, 16), "\0\r\n ") === 'PONG';
+	fclose($fp);
+	return $ok;
+}
+
+/* clamd's process: running, and the threads stuck in the kernel (state D, the
+   s10 hang: SIGKILL does nothing, systemctl stop hangs) as "thread <tid> in
+   <wchan>". Root only (another user's threads). */
+function clamav_process_state() {
+	$out = array('running' => false, 'stuck' => array());
+	$pid = (int)trim((string)@file_get_contents('/run/clamd/clamd.pid'));
+	if ($pid <= 1 || !is_dir("/proc/$pid")) {
+		$pid = (int)trim((string)shell_exec('pgrep -o -x clamd 2>/dev/null'));
+		if ($pid <= 1) return $out;
+	}
+	$out['running'] = true;
+	foreach ((array)glob("/proc/$pid/task/*", GLOB_ONLYDIR) as $t) {
+		/* "tid (comm) S ...": the state is the first field after the last ")" */
+		$stat = (string)@file_get_contents("$t/stat");
+		$rest = preg_split('/\s+/', trim((string)substr($stat, (int)strrpos($stat, ')') + 1)));
+		if (($rest[0] ?? '') !== 'D')
+			continue;
+		$w = trim((string)@file_get_contents("$t/wchan"));
+		$out['stuck'][] = 'thread '.basename($t).($w !== '' && $w !== '0' ? ' in '.$w : '');
+	}
+	return $out;
+}
+
+/* spamd: exim skips the spam scan while this file exists. monit's check
+   /etc/monit.d/reqad-spamd (scripts/update/setup_spamd_monit.sh) creates it
+   while spamd does not answer and removes it when it does. */
+define('SPAMD_PAUSE_FLAG', '/run/reqad-spamd-paused');
+
+/* Does spamd answer? Its own PING on 127.0.0.1:783 (exim's spamd_address). */
+function spamd_ping($timeout = 5) {
+	$fp = @stream_socket_client('tcp://127.0.0.1:783', $en, $es, $timeout);
+	if (!$fp) return false;
+	stream_set_timeout($fp, $timeout);
+	$ok = @fwrite($fp, "PING SPAMC/1.2\r\n\r\n") !== false
+	      && preg_match('#^SPAMD/[0-9.]+ 0 PONG#', (string)@fgets($fp, 128));
+	fclose($fp);
+	return (bool)$ok;
 }
 
 /* Is dovecot's full-text search usable?
@@ -10104,6 +10165,46 @@ function smtp_errors_trim($max = SMTP_ERRORS_MAX) {
 	return @rename($tmp, SMTP_ERRORS_LOG);
 }
 
+/* Does the A record of $name point to $ip? Asked when a new account wants a
+   Let's Encrypt certificate (scripts/templates/*.php), often a second after
+   its record was written through the DNS API. So the zone's own name servers
+   are asked first (no recursion): the system resolver may still keep a "no
+   such record" answer from an earlier lookup for up to the zone's negative
+   TTL (Cloudflare: 30 minutes). Asks again every 3 s for up to $wait seconds,
+   then falls back to the resolver (a zone whose servers do not answer us). */
+function dns_name_points_here($name, $ip, $wait = 0) {
+	$name = strtolower(rtrim((string)$name, '.'));
+	if (!preg_match('/^[a-z0-9_]([a-z0-9_.-]*[a-z0-9])?$/', $name) || !filter_var($ip, FILTER_VALIDATE_IP))
+		return false;
+	$dig = function ($args) {
+		return (string)shell_exec('dig +time=2 +tries=1 '.$args.' 2>/dev/null');
+	};
+	/* the zone's name servers: the nearest name up that has NS records */
+	$ns = array();
+	for ($labels = explode('.', $name); count($labels) >= 2 && !$ns; array_shift($labels)) {
+		$zone = implode('.', $labels);
+		foreach (explode("\n", $dig('+noall +answer NS '.escapeshellarg($zone))) as $l) {
+			$f = preg_split('/\s+/', trim($l));
+			if (count($f) >= 5 && strtoupper($f[3]) === 'NS' && preg_match('/^[a-z0-9.-]+$/i', $f[4]))
+				$ns[] = strtolower($f[4]);
+		}
+	}
+	$ns = array_slice(array_values(array_unique($ns)), 0, 3);
+	$has = function ($out) use ($ip) {
+		return in_array($ip, array_map('trim', explode("\n", $out)), true);
+	};
+	$until = time() + max(0, (int)$wait);
+	do {
+		foreach ($ns as $s)
+			if ($has($dig('+short +norecurse A '.escapeshellarg($name).' @'.escapeshellarg($s))))
+				return true;
+		if (time() >= $until)
+			break;
+		sleep(3);
+	} while (true);
+	return $has($dig('+short A '.escapeshellarg($name)));
+}
+
 /* ---- Shared by app/functions/*.php (web modules, bin/reqad, API) ----------
    The account/database/email operations live in app/functions/ and are called
    from more than one front-end, so nothing in them may assume a web request. */
@@ -12447,7 +12548,9 @@ function transfer_reqad_precheck_account($ssh, $user, array $ctx) {
    chain) and its private key $key, the way the SSL page's "own certificate"
    does: /etc/ssl/certs/<domain>_newcert.pem + _privkey.pem, named in the
    front server's vhost. Checked first (a certificate, not expired, the key
-   fits it); the vhost is put back when the web server refuses the change.
+   fits it); the files and the vhost are put back when the web server refuses
+   the change. ssl_custom_site_install() (ssl_renew.php) checks names and chain
+   first and does the mail part after.
    $reload false: the caller reloads the web server once for several sites.
    Returns '' or why not. */
 function ssl_custom_install($domain, $cert, $key, $reload = true) {
@@ -12484,17 +12587,39 @@ function ssl_custom_install($domain, $cert, $key, $reload = true) {
 	if ($new === $conf && strpos($conf, $crt_file) === false)
 		return "The vhost of $domain names no certificate to replace.";
 
-	$pem = trim((string)$cert)."\n";
-	shell_with_stdin('sudo -n tee '.escapeshellarg($crt_file).' > /dev/null', $pem);
-	shell_with_stdin('sudo -n sh -c '.escapeshellarg('umask 077; cat > '.escapeshellarg($key_file)), trim((string)$key)."\n");
-	shell_exec('sudo -n chmod 600 '.escapeshellarg($key_file).'; sudo -n chmod 644 '.escapeshellarg($crt_file));
-	if ($new !== $conf) {
-		shell_with_stdin('sudo -n tee '.escapeshellarg($vhost).' > /dev/null', $new);
-		exec('sudo -n '.$ws['test'].' 2>&1', $out, $rc);
-		if ($rc !== 0) {
+	/* every file as it was, to put back when the web server refuses the change
+	   (a renewal changes only the two .pem files, so it is always asked) */
+	$old = array();
+	foreach (array($crt_file, $key_file) as $f)
+		$old[$f] = trim((string)shell_exec('sudo -n test -f '.escapeshellarg($f).' && echo y')) === 'y'
+			? (string)shell_exec('sudo -n cat '.escapeshellarg($f)) : null;
+	/* the key never readable by others, not even while it is written; the group
+	   update_email_sni gave it (exim) stays */
+	$write = function ($f, $text) use ($key_file) {
+		shell_with_stdin('sudo -n sh -c '.escapeshellarg($f === $key_file
+			? 'umask 077; touch '.escapeshellarg($f).'; chmod o= '.escapeshellarg($f).'; cat > '.escapeshellarg($f)
+			: 'cat > '.escapeshellarg($f).'; chmod 644 '.escapeshellarg($f)), $text);
+		return (string)shell_exec('sudo -n cat '.escapeshellarg($f).' 2>/dev/null') === $text;
+	};
+	$back = function () use ($old, $write, $vhost, $conf, $new) {
+		foreach ($old as $f => $text)
+			if ($text === null)
+				shell_exec('sudo -n rm -f '.escapeshellarg($f));
+			else
+				$write($f, $text);
+		if ($new !== $conf)
 			shell_with_stdin('sudo -n tee '.escapeshellarg($vhost).' > /dev/null', $conf);
-			return $ws['label'].' refused the change: '.trim(implode(' ', array_slice($out, -2)));
-		}
+	};
+	if (!$write($crt_file, trim((string)$cert)."\n") || !$write($key_file, trim((string)$key)."\n")) {
+		$back();
+		return "The certificate could not be written to $crt_file.";
+	}
+	if ($new !== $conf)
+		shell_with_stdin('sudo -n tee '.escapeshellarg($vhost).' > /dev/null', $new);
+	exec('sudo -n '.$ws['test'].' 2>&1', $out, $rc);
+	if ($rc !== 0) {
+		$back();
+		return $ws['label'].' refused the change: '.trim(implode(' ', array_slice($out, -2)));
 	}
 	if ($reload)
 		shell_exec('sudo -n systemctl reload '.escapeshellarg($ws['service']).' 2>&1');

@@ -87,7 +87,7 @@ fi
 
 echo -e "${GREEN}"
 echo -e "┌──────────────────────────────────────────────────────────────────────────────┐"
-echo -e "│ All ok, proceed to instalation.                                              │"
+echo -e "│ All ok, proceed to installation.                                             │"
 echo -e "└──────────────────────────────────────────────────────────────────────────────┘\n"
 echo -ne "${NC}"
 

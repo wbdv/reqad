@@ -48,6 +48,15 @@
 # And it raises the "too large to scan" cut-off from 100 KB to 512 KB (cPanel's
 # figure): at 100 KB most real mail skipped the scan and got no score at all.
 #
+# SpamAssassin must never hold mail up (the scan runs while the sender waits;
+# s10 lost all mail for hours to a hung clamd on 2026-12-24): spamd_address
+# gets tmo=30s instead of exim's 2 minutes, the scan is skipped while
+# /run/reqad-spamd-paused exists (monit's check from setup_spamd_monit.sh
+# creates it while spamd does not answer), and a message spamd did not answer
+# for is logged "SpamAssassin skipped" and gets no verdict. The verdict no
+# longer comes from $spam_score_int, which exim keeps from the previous
+# message of the same connection (a failed scan used to get the last one's).
+#
 # The script NORMALISES the block rather than patching it: it recognises both
 # the stock config and a config patched by an earlier version of this script,
 # and rewrites either into the current canonical text. So it is idempotent, it
@@ -139,12 +148,33 @@ cat > "$BLOCK" <<'BLOCK_END'
   # empty only for a message that never passed through that ACL.
   warn    set acl_m_sauser = ${if eq{$acl_m_sauser}{}{nobody}{$acl_m_sauser}}
 
-  # Run SpamAssassin, but allow for it to fail or time out; defer_ok means a
-  # dead spamd lets mail through rather than bouncing it.
-  warn    spam       = ${acl_m_sauser}/defer_ok
+  # SpamAssassin must never hold mail up: the scan runs while the sender
+  # waits, and a hung spamd would make every message wait with it.
+  # spamd_address carries tmo=30s (a scan normally takes 1-6 s), and while
+  # monit finds spamd not answering it creates /run/reqad-spamd-paused
+  # (/etc/monit.d/reqad-spamd, setup_spamd_monit.sh): the scan is then skipped
+  # at once instead of costing every message the 30 s.
+  warn    condition  = ${if exists{/run/reqad-spamd-paused}}
+          set acl_m_spam = paused
+          log_message = SpamAssassin skipped: scanning paused, spamd not answering
+  accept  condition  = ${if eq{$acl_m_spam}{paused}}
+          add_header = X-Spam-Note: SpamAssassin paused, message not scanned
+
+  # Scan. ":true" makes the condition true whenever spamd answered, so
+  # acl_m_spam = scanned means exactly that; a failure or timeout DEFERS, and a
+  # deferred warn is only skipped (mail goes on). Never test $spam_score_int
+  # for this: exim keeps it from the previous message of the same connection.
+  # The second spam condition asks again for the verdict, which exim answers
+  # from the result it keeps for this message and user (no second scan).
+  warn    spam       = ${acl_m_sauser}:true
+          set acl_m_spam = scanned
+  warn    condition  = ${if eq{$acl_m_spam}{scanned}}
+          spam       = ${acl_m_sauser}
           set acl_m_spam = yes
 
-  accept  condition  = ${if !def:spam_score_int {1}}
+  warn    condition  = ${if def:acl_m_spam{no}{yes}}
+          log_message = SpamAssassin skipped: spamd failed or did not answer in time, message not scanned
+  accept  condition  = ${if def:acl_m_spam{no}{yes}}
           add_header = X-Spam-Note: SpamAssassin invocation failed
 
   # Over threshold: tag as spam and log the score.
@@ -169,7 +199,7 @@ cat > "$BLOCK" <<'BLOCK_END'
           add_header = X-Spam-Subject: ${sg{$acl_m_spamtag}{_SCORE_}{$spam_score}} ${sg{$rh_Subject:}{\N^[ \t]+\N}{}}
 
   # Under threshold: same headers, ham verdict, still logged.
-  warn    condition  = ${if eq{$acl_m_spam}{yes}{no}{yes}}
+  warn    condition  = ${if eq{$acl_m_spam}{scanned}}
           add_header = X-Spam-Status: No, score=$spam_score
           add_header = X-Spam-Score: $spam_score_int
           add_header = X-Spam-Bar: $spam_bar
@@ -271,7 +301,22 @@ fi
 #    leaving it there makes it look as though the score is already logged.
 perl -0777 -i -pe 's/\n  accept\n          log_message = "SpamAssassin score: \$spam_score"\n/\n  accept\n/' "$CAND"
 
-for want in 'X-Spam-Bar: \$spam_bar' 'spam       = \${acl_m_sauser}/defer_ok' 'set acl_m_rcptuser' 'X-Spam-Level:'; do
+# 6. A time limit for spamd. Exim waits 2 minutes for it by default, with the
+#    sender waiting too; a scan normally takes 1-6 seconds. Only the stock
+#    local address is changed: a spamd elsewhere (hand-set) is left alone.
+if grep -qE '^spamd_address[[:space:]]*=[[:space:]]*127\.0\.0\.1[[:space:]]+783([[:space:]]+tmo=[0-9]+[smh]?)?[[:space:]]*$' "$CAND"; then
+    sed -i -E 's/^spamd_address[[:space:]]*=[[:space:]]*127\.0\.0\.1[[:space:]]+783([[:space:]]+tmo=[0-9]+[smh]?)?[[:space:]]*$/spamd_address = 127.0.0.1 783 tmo=30s/' "$CAND"
+elif ! grep -qE '^spamd_address[[:space:]]*=' "$CAND"; then
+    # not set = exim's default 127.0.0.1 783: say it, with the limit, at the
+    # top (the main section; other scripts keep blocks right before the first
+    # begin, so nothing goes there)
+    { echo "# spamd: a scan normally takes 1-6 s; never wait for it longer than 30 s"
+      echo "spamd_address = 127.0.0.1 783 tmo=30s"; echo; cat "$CAND"; } > "$TMP" && cat "$TMP" > "$CAND"
+else
+    echo "Note: spamd_address is set by hand in $TARGET; add tmo=30s to it yourself (exim waits 2 minutes by default)." >&2
+fi
+
+for want in 'X-Spam-Bar: \$spam_bar' 'spam       = \${acl_m_sauser}:true' 'reqad-spamd-paused' 'set acl_m_rcptuser' 'X-Spam-Level:'; do
     grep -q "$want" "$CAND" || { echo "ERROR: expected '$want' missing from candidate config" >&2; exit 1; }
 done
 

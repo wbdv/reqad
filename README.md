@@ -4,7 +4,7 @@
 
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-EL%208%20%C2%B7%209-2ea043)](https://www.reqad.com/)
-[![Version](https://img.shields.io/badge/version-1.0.53-blue)](https://www.reqad.com/)
+[![Version](https://img.shields.io/badge/version-1.0.54-blue)](https://www.reqad.com/)
 
 Reqad is a free, self-hosted control panel for Rocky Linux, AlmaLinux and RHEL 8 / 9.
 From one dashboard you manage hosting accounts, websites, email, DNS, SSL certificates,

@@ -41,7 +41,8 @@ function ssl_renew_kind($cert) {
 		return '';
 	if (!empty($cert['lets_encrypt']))
 		return 'certbot';
-	return ssl_free_issuer($cert['issuer'] ?? '') ? 'auto' : 'manual';
+	/* keep: its owner renews it (ssl_keep_list()) */
+	return ssl_free_issuer($cert['issuer'] ?? '') && empty($cert['keep']) ? 'auto' : 'manual';
 }
 
 /* When the certificate gets renewed or replaced (unix time), 0 = not here. */
@@ -792,7 +793,7 @@ function ssl_certbot_new_error($domain) {
 		if ($name !== '' && ssl_certbot_renewable($name))
 			return "certbot already keeps the certificate of $domain. Change it with Details on the SSL page (or 'reqad ssl certbot-update').";
 	}
-	if ($c && !$c['expired'] && ssl_renew_kind($c) === 'manual')
+	if ($c && !$c['expired'] && ssl_renew_kind($c) === 'manual' && empty($c['keep']))
 		return "$domain is served with a bought certificate ({$c['issuer']}) that is still valid; it is not replaced with Let's Encrypt.";
 	$owner = scope_domain_owner($domain);
 	if ($owner !== '' && ($e = ssl_free_error($owner)) !== '')
@@ -1172,6 +1173,35 @@ function ssl_certbot_details($domain) {
 	));
 }
 
+/* The same dialog for a certificate certbot does not renew: installed by
+   hand, copied by a transfer, bought. own (true), from, until, issuer, names,
+   file, kind (ssl_renew_kind(), 'auto' only where the package gives free
+   certificates), renew_days, tried (the last failed attempt to replace it:
+   t, e; or null), warnings (names left out, a chain that leads nowhere). */
+function ssl_own_details($domain) {
+	$c = domain_cert_info($domain);
+	if (!$c)
+		return array('own' => false);
+	$cert = domain_cert($domain);
+	$owner = scope_domain_owner($domain);
+	$kind = (string)$cert['renew'];
+	if ($kind === 'auto' && ($owner === '' || ssl_free_error($owner) !== ''))
+		$kind = 'manual';
+	$first = function ($v) { return is_array($v) ? (string)reset($v) : (string)$v; };
+	$o = $first($c['issuer']['O'] ?? '');
+	$cn = $first($c['issuer']['CN'] ?? '');
+	/* the certificate and its chain, which Apache may keep in a file of its own */
+	$pem = (string)shell_exec(server_sudo().'cat '.escapeshellarg($c['_file']).' 2>/dev/null');
+	$vhost = (string)shell_exec(server_sudo().'cat '.escapeshellarg('/etc/httpd/conf.d/'.$domain.'.conf').' 2>/dev/null');
+	if (strpos($vhost, $c['_file']) !== false && preg_match('/^[ \t]*SSLCertificateChainFile[ \t]+"?([^"\s]+)/m', $vhost, $m))
+		$pem .= "\n".shell_exec(server_sudo().'cat '.escapeshellarg($m[1]).' 2>/dev/null');
+	$chk = ssl_custom_check($domain, $pem, null, array('force' => true));
+	return array('own' => true, 'domain' => $domain, 'from' => (int)($c['validFrom_time_t'] ?? 0), 'until' => (int)$c['validTo_time_t'],
+	             'issuer' => $o !== '' && $cn !== '' ? "$o ($cn)" : $o.$cn, 'names' => ssl_x509_names($c), 'file' => $c['_file'],
+	             'kind' => $kind, 'renew_days' => ssl_renew_days(), 'tried' => $kind === 'auto' ? (ssl_renew_state()[$domain] ?? null) : null,
+	             'warnings' => $chk['ok'] ? $chk['warnings'] : array());
+}
+
 /* For a row of the SSL page's list ($c from local_ssl_cert_info()):
    array(lineage, running | failed | ''); lineage '' = not certbot's. */
 function ssl_certbot_row($c) {
@@ -1182,4 +1212,214 @@ function ssl_certbot_row($c) {
 		return array($name, 'running');
 	$e = ssl_certbot_state()[$name] ?? array();
 	return array($name, ($e['result'] ?? '') === 'failed' && (int)($e['t'] ?? 0) >= (int)($c['validFrom_time_t'] ?? 0) ? 'failed' : '');
+}
+
+/* ---- Your own certificate ------------------------------------------------
+ * A certificate got elsewhere, installed for a site (`reqad ssl install`, and
+ * 2087's SSL page: Add or replace > Use your own): checked by
+ * ssl_custom_check(), put in place by core's ssl_custom_install().
+ * The setting ssl-keep (JSON domain => time) marks the sites whose own
+ * certificate is renewed by someone else's system: ssl_renew_kind() then says
+ * 'manual' also for a free issuer, so `reqad ssl renew` never replaces it.
+ * The mark counts only while the site is served with such a file: a site
+ * moved to certbot is certbot's.
+ */
+function ssl_keep_list() {
+	$s = json_decode((string)setting_get('ssl-keep', ''), true);
+	return is_array($s) ? $s : array();
+}
+
+function ssl_keep_set($domain, $on) {
+	global $db, $ini;
+	$domain = strtolower($domain);
+	$old = $s = ssl_keep_list();
+	if ($on)
+		$s[$domain] = time();
+	else
+		unset($s[$domain]);
+	if ($s === $old)
+		return;
+	$s = array_intersect_key($s, array_flip(ssl_domain_list($db, $ini)));	// sites gone since
+	setting_put('ssl-keep', $s ? json_encode($s, JSON_UNESCAPED_SLASHES) : '');
+}
+
+/* The names a parsed certificate covers. */
+function ssl_x509_names(array $p) {
+	if (preg_match_all('/DNS:([^,\s]+)/', (string)($p['extensions']['subjectAltName'] ?? ''), $m))
+		return array_values(array_unique(array_map('strtolower', $m[1])));
+	$cn = $p['subject']['CN'] ?? '';
+	$cn = is_array($cn) ? (string)reset($cn) : (string)$cn;
+	return $cn !== '' ? array(strtolower($cn)) : array();
+}
+
+/* Does the PEM certificate $leaf lead to a certificate authority this server
+   trusts, with the PEM certificates $chain in between? */
+function ssl_chain_trusted($leaf, array $chain) {
+	$bundle = '/etc/pki/tls/certs/ca-bundle.crt';
+	if (!is_file($bundle))
+		return true;
+	if (!$chain)
+		return @openssl_x509_checkpurpose($leaf, X509_PURPOSE_SSL_SERVER, array($bundle)) === true;
+	$tmp = tempnam(sys_get_temp_dir(), 'reqad-chain');
+	if ($tmp === false)
+		return true;
+	file_put_contents($tmp, implode('', $chain));
+	$ok = @openssl_x509_checkpurpose($leaf, X509_PURPOSE_SSL_SERVER, array($bundle), $tmp) === true;
+	unlink($tmp);
+	return $ok;
+}
+
+/* The issuer's certificate, from the address the parsed certificate $p names
+   (Authority Information Access): PEM or ''. */
+function ssl_issuer_fetch(array $p) {
+	if (!preg_match('~CA Issuers - URI:(https?://\S+)~i', (string)($p['extensions']['authorityInfoAccess'] ?? ''), $m))
+		return '';
+	$x = (string)shell_exec('curl -sfL --proto =http,https --proto-redir =http,https --max-time 10 --max-filesize 100000 '.escapeshellarg($m[1]).' 2>/dev/null');
+	if ($x !== '' && strpos($x, '-----BEGIN') === false)
+		$x = "-----BEGIN CERTIFICATE-----\n".chunk_split(base64_encode($x), 64, "\n")."-----END CERTIFICATE-----\n";
+	return @openssl_x509_export($x, $pem) ? $pem : '';
+}
+
+/*
+ * Can the certificate $cert (PEM; its chain may follow, in any order) and the
+ * private key $key (PEM, RSA or EC; null = not looked at yet) serve $domain?
+ * $o: force (also when it does not name the domain), fetch (get a missing
+ * intermediate certificate from its issuer).
+ * data: cert (the site's certificate, then its chain in order), key, issuer,
+ * until, names. Warnings: names left out, a chain that leads nowhere.
+ */
+function ssl_custom_check($domain, $cert, $key = null, array $o = array()) {
+	global $db, $ini;
+	$domain = strtolower(trim((string)$domain));
+	if (!valid_domain($domain) || !ssl_domain_exists($db, $ini, $domain))
+		return result_error("$domain is not a site on this server.");
+	$pool = array();
+	preg_match_all('/-----BEGIN (?:X509 |TRUSTED )?CERTIFICATE-----.*?-----END (?:X509 |TRUSTED )?CERTIFICATE-----/s', (string)$cert, $m);
+	foreach ($m[0] as $pem)
+		if (@openssl_x509_export($pem, $x))
+			$pool[] = $x;
+	if (!$pool || count($pool) !== count($m[0]))
+		return result_error('The certificate could not be read: it must be in PEM form (-----BEGIN CERTIFICATE-----).');
+
+	$at = 0;
+	if ($key !== null) {
+		if (preg_match('/-----BEGIN ENCRYPTED PRIVATE KEY-----|^Proc-Type:.*ENCRYPTED/m', (string)$key))
+			return result_error('The private key is protected with a passphrase; the web server needs it without one.');
+		if (!preg_match('/-----BEGIN ((?:RSA |EC )?)PRIVATE KEY-----.*?-----END \1PRIVATE KEY-----/s', (string)$key, $k)
+		    || !@openssl_pkey_get_private($k[0]))
+			return result_error('The private key could not be read: it must be in PEM form (-----BEGIN PRIVATE KEY-----).');
+		$key = $k[0]."\n";
+		$at = null;
+		foreach ($pool as $i => $x)
+			if (@openssl_x509_check_private_key($x, $key)) {
+				$at = $i;
+				break;
+			}
+		if ($at === null)
+			return result_error('The private key does not belong to the certificate.');
+	}
+	$leaf = $pool[$at];
+	unset($pool[$at]);
+	$p = openssl_x509_parse($leaf);
+	if (!is_array($p))
+		return result_error('The certificate could not be read.');
+	$until = (int)($p['validTo_time_t'] ?? 0);
+	if ($until < time())
+		return result_error('The certificate expired on '.date('Y-m-d', $until).'.');
+	if ((int)($p['validFrom_time_t'] ?? 0) > time() + 300)
+		return result_error('The certificate is valid only from '.date('Y-m-d H:i', (int)$p['validFrom_time_t']).'.');
+	$names = ssl_x509_names($p);
+	$warn = array();
+	if (!domain_cert_covers($names, $domain)) {
+		$e = "The certificate does not name $domain; it was issued for ".($names ? implode(', ', $names) : 'no domain').'.';
+		if (empty($o['force']))
+			return result_error($e);
+		$warn[] = $e;
+	}
+	/* the site's other names; mail.<domain> gets its own (ssl_mail_run()) */
+	$owner = scope_domain_owner($domain);
+	if ($owner !== '' && ($site = domain_site($owner, $domain))) {
+		list($want, $wild) = domain_site_cert_names($owner, $site);
+		$miss = array();
+		foreach (array_merge($want, $wild) as $n)
+			if ($n !== $domain && $n !== 'mail.'.$domain && !domain_cert_covers($names, $n))
+				$miss[] = $n;
+		if ($miss)
+			$warn[] = 'The certificate leaves out '.implode(', ', $miss).': browsers warn there.';
+	}
+
+	/* the chain, each certificate followed by its issuer's; the root stays out */
+	$chain = array();
+	$cur = $p;
+	$cur_pem = $leaf;
+	$fetches = 3;
+	while (count($chain) < 10 && ($cur['issuer'] ?? null) != ($cur['subject'] ?? null)) {
+		$next = '';
+		foreach ($pool as $i => $x) {
+			$xp = openssl_x509_parse($x);
+			if (is_array($xp) && $xp['subject'] == $cur['issuer'] && openssl_x509_verify($cur_pem, $x) === 1) {
+				$next = $x;
+				unset($pool[$i]);
+				break;
+			}
+		}
+		if ($next === '') {
+			if (empty($o['fetch']) || $fetches-- < 1 || ssl_chain_trusted($leaf, $chain) || ($next = ssl_issuer_fetch($cur)) === ''
+			    || openssl_x509_verify($cur_pem, $next) !== 1)
+				break;
+			$xp = openssl_x509_parse($next);
+		}
+		if (!is_array($xp) || $xp['issuer'] == $xp['subject'])
+			break;
+		$chain[] = $next;
+		$cur = $xp;
+		$cur_pem = $next;
+	}
+	if (ssl_is_self_signed($p))
+		$warn[] = 'The certificate is self-signed: browsers warn about it.';
+	elseif (!ssl_chain_trusted($leaf, $chain))
+		$warn[] = 'The certificate does not lead to a certificate authority this server trusts'.($chain ? '' : ' (no intermediate certificate came with it)').': browsers may refuse it.';
+	$issuer = $p['issuer']['O'] ?? ($p['issuer']['CN'] ?? '');
+	return result_ok("The certificate fits $domain.",
+	                 array('domain' => $domain, 'cert' => $leaf.implode('', $chain), 'key' => $key,
+	                       'issuer' => is_array($issuer) ? (string)reset($issuer) : (string)$issuer, 'until' => $until, 'names' => $names), $warn);
+}
+
+/*
+ * Install a certificate got elsewhere for $domain (checked first, see
+ * ssl_custom_check()), also for the domain's mail. $o: force; dry_run (only
+ * check); keep: true = Reqad never replaces it, false = a free one may be
+ * replaced with Let's Encrypt when it nears its end, null = as it was marked.
+ */
+function ssl_custom_site_install($domain, $cert, $key, array $o = array()) {
+	$r = ssl_custom_check($domain, $cert, (string)$key, array('force' => !empty($o['force']), 'fetch' => true));
+	if (!$r['ok'])
+		return $r;
+	$d = $r['data'];
+	$domain = $d['domain'];
+	$pub = array('domain' => $domain, 'issuer' => $d['issuer'], 'until' => $d['until'], 'names' => $d['names']);
+	$what = ($d['issuer'] !== '' ? 'issued by '.$d['issuer'].', ' : '').'valid until '.date('Y-m-d', $d['until']).', for '.implode(', ', $d['names']);
+	if (!empty($o['dry_run']))
+		return result_ok("The certificate fits $domain: $what. Nothing was changed.", $pub, $r['warnings']);
+
+	$was = domain_cert($domain);
+	if (($e = ssl_custom_install($domain, $d['cert'], $d['key'])) !== '')
+		return result_error($e);
+	if (isset($o['keep']))
+		ssl_keep_set($domain, (bool)$o['keep']);
+	ssl_renew_note($domain, '');
+	/* mail.<domain> and <domain> in Dovecot and Exim; it makes the key readable for exim */
+	shell_exec(server_sudo()._PATH.'/scripts/update_email_sni >/dev/null 2>&1'.(server_sudo() === '' ? '' : ' &'));
+	$owner = scope_domain_owner($domain);
+	if ($owner !== '')
+		plugin_hook('ssl.renewed', array('account' => $owner, 'domain' => $domain, 'was' => (string)($was['issuer'] ?? ''), 'ca' => 'own'));
+	$warn = $r['warnings'];
+	$panel = (string)shell_exec(server_sudo().'cat '.escapeshellarg('/etc/reqad/conf.d/'.$domain.'.conf').' 2>/dev/null');
+	if (preg_match('/^[ \t]*ssl_certificate[ \t]/m', $panel) && strpos($panel, $domain.'_newcert.pem') === false)
+		$warn[] = 'The panel (port 2087) keeps the certificate it had.';
+	$msg = "Certificate installed for $domain: $what.";
+	if (ssl_free_issuer($d['issuer']))
+		$msg .= isset(ssl_keep_list()[$domain]) ? ' Reqad will not replace it: install the next one before it expires.'
+			: " Reqad may replace it with its own Let's Encrypt one when fewer than ".ssl_renew_days().' days are left.';
+	return result_ok($msg, $pub, $warn);
 }

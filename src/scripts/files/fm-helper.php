@@ -127,6 +127,15 @@ function exists_l($abs) {
 	return file_exists($abs) || is_link($abs);
 }
 
+/* Why real_in($rel) refused: a path that leads out of the home folder, or
+   one that is simply not there (a deleted folder, an old link) */
+function fail_not_in($rel, $what) {
+	$s = segs($rel);
+	if ($s !== false && !exists_l(HOME.($s ? '/'.rel_of($s) : '')))
+		fail("$what does not exist.", 'missing');
+	fail("$what is not in your home folder.", 'path');
+}
+
 function need_entry($rel, $what = 'That file or folder') {
 	$e = entry($rel);
 	if ($e === false)
@@ -186,7 +195,7 @@ function row($dir, $name) {
 function v_list(array $q) {
 	$real = real_in($q['path'] ?? '');
 	if ($real === false)
-		fail('That folder is not in your home folder.', 'path');
+		fail_not_in($q['path'] ?? '', 'That folder');
 	if (!is_dir($real))
 		fail('That is a file, not a folder.', 'notdir');
 	$h = opendir($real);
@@ -591,7 +600,7 @@ const FM_MAX_USAGE = 300;               // biggest entries of a folder sent back
 function v_usage(array $q) {
 	$real = real_in($q['path'] ?? '');
 	if ($real === false)
-		fail('That folder is not in your home folder.', 'path');
+		fail_not_in($q['path'] ?? '', 'That folder');
 	if (!is_dir($real))
 		fail('That is a file, not a folder.', 'notdir');
 	$err = tmpfile();       // a file, not a pipe: many "cannot read" lines must not block du

@@ -22,21 +22,21 @@
               <div class="col" style="padding-left:22px;">
                 <!-- Page pre-title -->
                 <div class="page-pretitle">
-                  Wordpress Toolkit
+                  WordPress Toolkit
                 </div>
                 <h2 class="page-title">
-                  List of Wordpress Websites
+                  List of WordPress Websites
                 </h2>
               </div>
               <div class="col-auto ms-auto d-print-none">
                 <div class="btn-list flex-column flex-sm-row">
                   <a href="#" class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#modal-wp-install">
                     <svg xmlns="http://www.w3.org/2000/svg" class="icon" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"></path><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-                    Install Wordpress
+                    Install WordPress
                   </a>
                   <a href="#" class="btn btn-white" id="btn-wp-rescan">
                     <svg xmlns="http://www.w3.org/2000/svg" class="icon icon-tabler icons-tabler-outline icon-tabler-refresh" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none" /><path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" /><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" /></svg>
-                    Rescan Wordpress
+                    Rescan WordPress
                   </a>
                 </div>
               </div>
@@ -291,11 +291,11 @@
       	<div class="modal-dialog modal-lg" role="document">
         <div class="modal-content">
           <div class="modal-header">
-            <h5 class="modal-title" style="font-size:16pt;margin:40px 0 15px 0;">Install Wordpress</h5>
+            <h5 class="modal-title" style="font-size:16pt;margin:40px 0 15px 0;">Install WordPress</h5>
             <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
           </div>
           <div class="modal-body">
-		  	<p>You can install Wordpress in just few seconds. Database is created automatically.</p>
+		  	<p>You can install WordPress in a few seconds. Database is created automatically.</p>
 
 			<div class="mb-3">
 				<div class="form-label">Select domain:</div>
@@ -333,7 +333,7 @@
 				<div class="row">
 					<div class="col-lg-12">
 						<label class="form-label">Site title:</label>
-						<input type="text" name="title" value="Default Wordpress Site" class="form-control" placeholder="Default Wordpress Site" required><br/>
+						<input type="text" name="title" value="Default WordPress Site" class="form-control" placeholder="Default WordPress Site" required><br/>
 						<div id="invalid-title" class="invalid-feedback">
 							Please choose a site title.
 						</div>
@@ -391,7 +391,7 @@
             <a href="#" class="btn btn-link link-secondary" data-bs-dismiss="modal">
               Cancel
             </a>
-			<input type="submit" id="submit-btn" class="btn btn-primary" value="Install Wordpress" />
+			<input type="submit" id="submit-btn" class="btn btn-primary" value="Install WordPress" />
           </div>
         </div>
       	</div>
@@ -430,7 +430,7 @@ jQuery(document).ready(function () {
 				
 				$("#wp-install").addClass('was-validated');
 				if($('#wp-install').is(':valid')) {
-					$('#submit-btn').prop('value', 'Installing Wordpress ...');
+					$('#submit-btn').prop('value', 'Installing WordPress ...');
 					$('#submit-btn').prop('disabled', true);
 					$('#wp-install').unbind('submit').submit();
 				}
@@ -592,7 +592,7 @@ jQuery(document).ready(function () {
 	$('#wptk-status, #wptk-core').on('change', function () { wptkPage = 1; wptkDraw(); });
 	if (wptkTotal) wptkDraw();
 
-	// "Rescan Wordpress": scan_for_wordpress runs detached server-side; poll
+	// "Rescan WordPress": scan_for_wordpress runs detached server-side; poll
 	// until it finishes, then reload so the list shows what it found.
 	var rescanBtnHtml = $('#btn-wp-rescan').html();
 	function rescanBusy(busy) {
@@ -609,7 +609,7 @@ jQuery(document).ready(function () {
 			if(r.running) { setTimeout(rescanPoll, 2000); return; }
 			if(r.exit === 0) { location.reload(); return; }
 			rescanBusy(false);
-			alert('Wordpress rescan failed. Check wptoolkit/rescan.log on the server.');
+			alert('WordPress rescan failed. Check wptoolkit/rescan.log on the server.');
 		}).fail(function() { setTimeout(rescanPoll, 5000); });
 	}
 	$('#btn-wp-rescan').on('click', function(e) {
@@ -620,7 +620,7 @@ jQuery(document).ready(function () {
 			setTimeout(rescanPoll, 2000);
 		}).fail(function() {
 			rescanBusy(false);
-			alert('Could not start the Wordpress rescan.');
+			alert('Could not start the WordPress rescan.');
 		});
 	});
 	// Scan already in progress (started from another tab / before a reload)?
